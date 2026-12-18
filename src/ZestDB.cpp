@@ -312,6 +312,26 @@ namespace Zest {
         return this->shardManager->get(key);
     }
 
+    ResultType ZestDB::check(const std::string& key, const std::string* expected) {
+        if (!this->validateKey(key)) {
+            return { ResultType::Code::InvalidKey };
+        }
+        ResultType stored = this->shardManager->peek(key);
+        if (!expected) {
+            if (stored.code == ResultType::Code::KeyNotFound) {
+                return { ResultType::Code::Success };
+            }
+            return { stored.code == ResultType::Code::Success ? ResultType::Code::KeyExists : stored.code };
+        }
+        if (stored.code != ResultType::Code::Success) {
+            return stored;
+        }
+        if (stored.response != *expected) {
+            return { ResultType::Code::ValueMismatch };
+        }
+        return { ResultType::Code::Success, "", 1 };
+    }
+
     ResultType ZestDB::checkWrite(const std::string& key, const std::string& value) const {
         const bool enforce = !this->unchecked();
 

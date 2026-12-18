@@ -20,6 +20,8 @@ Every command returns one JSON object with `code`, `response` and `affectedRows`
 | `keys [<mode> <pattern>] [lim <n>] [after <key>]` | Live keys as a sorted JSON array, or the keys matching the pattern; with `lim`, the `n` smallest ones (e.g. `keys sw user: lim 100`). Values are not read. See [reading page by page](#reading-page-by-page) for `after`. |
 | `setnx <key> "<value>" [ex <seconds>]` | Store a value only if the key does not exist (an expired key counts as absent); otherwise returns code `207`. With `ex`, the key expires after `<seconds>`. |
 | `delif <key> "<expected>"` | Delete a key only if its value equals `<expected>`; otherwise returns code `208`. |
+| `check <key> "<expected>"` | Succeed (code `0`) only if the value equals `<expected>`, byte for byte; otherwise returns code `208`, or `200` if the key does not exist. Changes nothing and does not return the value. |
+| `check <key> absent` | Succeed only if the key does not exist; otherwise returns code `207`. Without quotes: `"absent"` is a value. |
 | `getdel <key>` | Delete a key and return the value it had; code `200` if it does not exist. |
 | `getset <key> "<value>"` | Store a value like `set` (any TTL is removed) and return the one it replaced, or an empty response if there was none. |
 | `cas <key> "<expected>" "<new>"` | Atomically replace the value only if it equals `<expected>`, e.g. `cas balance "100" "80"`; otherwise returns code `208`. The TTL is kept. |
@@ -77,6 +79,8 @@ A stored value that is valid JSON is embedded as is in the response; any other v
 
 - `incr` / `decr` on integer values, `setnx` (write only if the key is absent), `cas` (compare and swap), `delif` (compare and delete), `getdel` (read and delete) and `getset` (read and replace).
 - Each one reads and writes under the shard's exclusive lock, so concurrent clients never lose an update.
+
+`check` only tells what was true when it ran: another client can change the key right after it, and a failed `check` does not stop the next commands of a batch. To write only if a value has not changed, use `cas`, `delif` or `setnx`, which compare and write at once.
 
 ### One-time tokens and simple queues
 

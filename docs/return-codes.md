@@ -54,8 +54,8 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | 204 | `JsonOnly` | `jsonOnly` is enabled and the value is not valid JSON. |
 | 205 | `NotAnInteger` | `incr` / `decr`: the stored value is not a 64-bit integer; it is left unchanged. |
 | 206 | `IntegerOverflow` | `incr` / `decr`: the result would leave the 64-bit integer range; the value is left unchanged. |
-| 207 | `KeyExists` | `setnx`: the key already exists; its value is left unchanged. |
-| 208 | `ValueMismatch` | `cas` / `delif`: the current value differs from the expected one; it is left unchanged. |
+| 207 | `KeyExists` | `setnx`: the key already exists; its value is left unchanged. `check … absent`: the key exists. |
+| 208 | `ValueMismatch` | `cas` / `delif` / `check`: the current value differs from the expected one; it is left unchanged. |
 | 209 | `ArchiveNotFound` | `restore`: no such `.zip` file in `ArchiveStoragePath` (a path, rather than a file name, is refused the same way). |
 | 210 | `InvalidArchive` | `restore`: the file is not a readable zip, holds no `shards/` data, or has an entry that would be written outside the database folder. The database is left unchanged. |
 

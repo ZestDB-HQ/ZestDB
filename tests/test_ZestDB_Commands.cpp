@@ -845,6 +845,36 @@ TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd delif deletes a key only when its va
     REQUIRE(db->execCmd(R"(delif k "v")").code == ResultType::Code::ReadOnly);
 }
 
+TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd check compares a key without changing it", "[commands][check]") {
+    db->execCmd(R"(s k "a \"quoted\" value")");
+    auto same = db->execCmd(R"(check k "a \"quoted\" value")");
+    REQUIRE(same.code == ResultType::Code::Success);
+    REQUIRE(same.response.empty());
+    REQUIRE(same.affectedRows == 1);
+    REQUIRE(db->execCmd(R"(check k "other")").code == ResultType::Code::ValueMismatch);
+    REQUIRE(db->execCmd(R"(check k "")").code == ResultType::Code::ValueMismatch);
+    REQUIRE(db->execCmd(R"(check missing "v")").code == ResultType::Code::KeyNotFound);
+
+    REQUIRE(db->execCmd("check missing absent").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd("CHECK k ABSENT").code == ResultType::Code::KeyExists);
+    db->execCmd(std::format(R"(setexat old {} "v")", nowMs() - 1));
+    REQUIRE(db->execCmd("check old absent").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd(R"(check old "v")").code == ResultType::Code::KeyNotFound);
+    // Between quotes, `absent` is a value like any other
+    db->execCmd(R"(s word "absent")");
+    REQUIRE(db->execCmd(R"(check word "absent")").code == ResultType::Code::Success);
+
+    REQUIRE(db->execCmd("check").code == ResultType::Code::MissingKey);
+    REQUIRE(db->execCmd("check k").code == ResultType::Code::MissingValue);
+    for (const char* cmd : { "check k value", "check k absent extra", R"(check k "v" extra)" }) {
+        INFO(cmd);
+        REQUIRE(db->execCmd(cmd).code == ResultType::Code::InvalidValueFormat);
+    }
+    db->execCmd("scfg readonly true");
+    REQUIRE(db->execCmd(R"(check word "absent")", Role::Read).code == ResultType::Code::Success);
+    REQUIRE(db->get("k").response == R"(a "quoted" value)");
+}
+
 TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd getdel returns the value it deletes", "[commands][getdel]") {
     db->execCmd(R"(s token "user \"42\"")");
     auto taken = db->execCmd("getdel token");

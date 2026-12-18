@@ -308,6 +308,7 @@ namespace Zest {
             { "setnx", { &ZestDB::cmdSetnx, Access::Write, Locking::Shared } },
             { "cas", { &ZestDB::cmdCas, Access::Write, Locking::Shared } },
             { "delif", { &ZestDB::cmdDelif, Access::Write, Locking::Shared } },
+            { "check", { &ZestDB::cmdCheck, Access::Read, Locking::Shared } },
             { "getdel", { &ZestDB::cmdDel, Access::Write, Locking::Shared } },
             { "getset", { &ZestDB::cmdSet, Access::Write, Locking::Shared } },
             { "incr", { &ZestDB::cmdIncr, Access::Write, Locking::Shared } },
@@ -524,6 +525,24 @@ namespace Zest {
             return { ResultType::Code::InvalidValueFormat };
         }
         return this->del(std::string(words[1]), &expected);
+    }
+
+    ResultType ZestDB::cmdCheck(Command& c) {
+        const std::vector<std::string_view>& words = c.words;
+        std::string expected;
+        if (words.size() < 2) {
+            return { ResultType::Code::MissingKey };
+        }
+        if (words.size() < 3) {
+            return { ResultType::Code::MissingValue };
+        }
+        if (words.size() == 3 && toLowerStr(words[2]) == "absent") {
+            return this->check(std::string(words[1]), nullptr);
+        }
+        if (!readLastValue(c.line, words[2], expected)) {
+            return { ResultType::Code::InvalidValueFormat };
+        }
+        return this->check(std::string(words[1]), &expected);
     }
 
     ResultType ZestDB::cmdCas(Command& c) {
@@ -1042,6 +1061,8 @@ namespace Zest {
         oss << "decr <key> [n]                         - Subtract n (default 1) from an integer value" << "\n";
         oss << "cas <key> \"<expected>\" \"<new>\"         - Replace the value only if it equals <expected>" << "\n";
         oss << "setnx <key> \"<value>\" [ex <seconds>]   - Set the value only if the key does not exist, with an optional TTL" << "\n";
+        oss << "check <key> \"<expected>\"               - Succeed only if the value equals <expected>" << "\n";
+        oss << "check <key> absent                     - Succeed only if the key does not exist" << "\n";
         oss << "delif <key> \"<expected>\"               - Delete the key only if its value equals <expected>" << "\n";
         oss << "getdel <key>                           - Delete a key and return the value it had" << "\n";
         oss << "getset <key> \"<value>\"                 - Set the value and return the previous one, empty if there was none" << "\n";

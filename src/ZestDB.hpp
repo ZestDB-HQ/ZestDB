@@ -84,6 +84,9 @@ namespace Zest {
 
         /// Value of `key`. KeyNotFound for a missing or expired key, InvalidKey for a key longer than MaxKeySize.
         ResultType get(const std::string& key);
+        /// Success if the value of `key` equals `expected`, KeyNotFound or ValueMismatch otherwise. With a null `expected`,
+        /// Success if the key does not exist, KeyExists otherwise.
+        ResultType check(const std::string& key, const std::string* expected);
         /// Stores `value` (expiry date in ms, 0 for none), with validation, triggers and WAL.
         /// With `returnOld`, `response` holds the value it replaced, empty if there was none.
         ResultType set(const std::string& key, const std::string& value, uint64_t expiresAt = 0, bool returnOld = false);
@@ -299,6 +302,7 @@ namespace Zest {
         ResultType cmdSetnx(Command& c);
         ResultType cmdCas(Command& c);
         ResultType cmdDelif(Command& c);
+        ResultType cmdCheck(Command& c);
         ResultType cmdIncr(Command& c);
         ResultType cmdDel(Command& c);
         ResultType cmdGetBy(Command& c);

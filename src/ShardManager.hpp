@@ -21,6 +21,8 @@ namespace Zest {
         ~ShardManager();
 
         ResultType get(const std::string& key);
+        /// Like get(), but without caching the value.
+        ResultType peek(const std::string& key);
         ResultType set(const std::string& key, const std::string& value, uint64_t expiresAt = 0, bool returnOld = false);
         ResultType del(const std::string& key, const std::string* expected = nullptr, bool returnOld = false);
 

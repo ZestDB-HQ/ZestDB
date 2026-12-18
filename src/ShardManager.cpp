@@ -34,6 +34,10 @@ namespace Zest {
         return this->shards[static_cast<size_t>(shardId)]->get(key);
     }
 
+    ResultType ShardManager::peek(const std::string& key) {
+        return this->shards[static_cast<size_t>(this->getShardId(key))]->peek(key);
+    }
+
     ResultType ShardManager::set(const std::string& key, const std::string& value, uint64_t expiresAt, bool returnOld) {
         int shardId = this->getShardId(key);
         return this->shards[static_cast<size_t>(shardId)]->set(key, value, expiresAt, returnOld);
@@ -80,7 +84,7 @@ namespace Zest {
                     break;
                 }
                 for (const auto& key : keys) {
-                    ResultType r = this->shards[static_cast<size_t>(this->getShardId(key))]->peek(key);
+                    ResultType r = this->peek(key);
                     if (r.code == ResultType::Code::Success) {
                         rows.push_back(nlohmann::json::object({ { key, std::move(r.response) } }));
                     }

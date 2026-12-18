@@ -50,7 +50,7 @@ Each entry of `users` has a `user`, a `role` and a `tokenHash`:
 
 | Role | Allowed commands |
 | --- | --- |
-| `read` | `get`, `getby`, `ttl`, `exists`, `count`, `keys`, `observe`, `help` |
+| `read` | `get`, `getby`, `ttl`, `exists`, `check`, `count`, `keys`, `observe`, `help` |
 | `write` (the default) | `read` + `set`, `del`, `setby`, `delby`, `setex`, `setexat`, `expire`, `expireat`, `persist`, `incr`, `decr`, `setnx`, `cas`, `delif`, `getdel`, `getset`, `call` |
 | `admin` | `write` + `flush`, `reload`, `scfg`, `gcfg`, `save`, `restore`, `lsaves`, `script` |
 | `replica` | None: only the `replicate` handshake of a replica (see [replication](#replication)) |

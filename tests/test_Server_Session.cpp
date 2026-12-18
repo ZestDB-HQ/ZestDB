@@ -391,6 +391,15 @@ TEST_CASE_METHOD(SessionFixture, "Session runs the first commands of a batch tha
     REQUIRE(db->limiterOf("limited")->refusedCommands() == 4);
 }
 
+TEST_CASE_METHOD(SessionFixture, "A multi counts for each of its commands in the rate limit", "[session][ratelimit][multi]") {
+    Client c;
+    REQUIRE(c.send("Authorization: limited." + sha256("limitedl")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    const std::string reply = c.sendBatch({ "multi\nset a \"1\"\nset b \"2\"\nset c \"3\"", " multi\nset d \"1\"\nset e \"2\"\nset f \"3\"" });
+    REQUIRE(Client::countOf(reply, codeOf(ResultType::Code::RateLimited)) == 1);
+    REQUIRE(db->execCmd("exists c").response == "true");
+    REQUIRE(db->execCmd("exists d").response == "false");
+}
+
 TEST_CASE_METHOD(SessionFixture, "Session shares a user's rate limit between its connections", "[session][ratelimit]") {
     Client a;
     Client b;
@@ -836,6 +845,13 @@ TEST_CASE_METHOD(SessionFixture, "An observer gets the writes of the matching ke
         last = e["seq"];
     }
     const auto deleted = all.event();
+    db->execCmd("multi\nset s:3 \"3\"\nset other \"x\"\ndel s:3");
+    const auto created = all.event();
+    REQUIRE(created["key"] == "s:3");
+    REQUIRE(created["value"] == "3");
+    const auto gone = all.event();
+    REQUIRE(gone["event"] == "del");
+    REQUIRE(gone["seq"] == created["seq"]);
     REQUIRE(deleted["event"] == "del");
     REQUIRE(deleted["key"] == "s:2");
     REQUIRE_FALSE(deleted.contains("value"));

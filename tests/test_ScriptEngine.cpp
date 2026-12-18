@@ -313,6 +313,35 @@ TEST_CASE_METHOD(ScriptFixture, "triggers apply to every write command of their 
     REQUIRE(db->execCmd("g up:nx").response == "B");
 }
 
+TEST_CASE_METHOD(ScriptFixture, "a multi runs the triggers of its writes", "[scripts][triggers][multi]") {
+    REQUIRE(load("multi", R"lua(
+        zest.register_trigger{ name = "upper", phase = "before", event = "set", mode = "sw", pattern = "up:",
+            fn = function(key, value) if value == "bad" then error("refused") end return value:upper() end }
+        zest.register_trigger{ name = "seen", phase = "after", event = "set", mode = "sw", pattern = "up:",
+            fn = function(key, value) if value == "FAIL" then error("after failed") end zest.incr("seen") end }
+        zest.register_trigger{ name = "gone", phase = "after", event = "del", mode = "sw", pattern = "up:",
+            fn = function(key) zest.incr("gone") end }
+    )lua")
+                .code == ResultType::Code::Success);
+
+    REQUIRE(db->execCmd("multi\nset up:a \"a\"\ncheck up:a \"A\"\ndel up:a\ndel up:missing").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd("g seen").response == "1");
+    REQUIRE(db->execCmd("g gone").response == "1");
+
+    const ResultType refused = db->execCmd("multi\nset up:b \"b\"\nset up:c \"bad\"");
+    REQUIRE(refused.code == ResultType::Code::TriggerRejected);
+    REQUIRE(refused.response.find("\"index\":1") != std::string::npos);
+    REQUIRE(refused.response.find("refused") != std::string::npos);
+    REQUIRE(db->execCmd("g up:b").code == ResultType::Code::KeyNotFound);
+
+    // An `after` trigger cannot undo the transaction: its error is in the result of its command
+    const ResultType after = db->execCmd("multi\nset up:d \"fail\"\nset up:e \"e\"");
+    REQUIRE(after.code == ResultType::Code::Success);
+    REQUIRE(after.response.find("\"code\":600") != std::string::npos);
+    REQUIRE(db->execCmd("g up:d").response == "FAIL");
+    REQUIRE(db->execCmd("g up:e").response == "E");
+}
+
 TEST_CASE_METHOD(ScriptFixture, "an after trigger runs once the write is done", "[scripts][triggers]") {
     REQUIRE(load("audit", R"lua(
         zest.register_trigger{ name = "count_orders", phase = "after", event = "set", mode = "sw", pattern = "order:",

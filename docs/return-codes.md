@@ -1,6 +1,6 @@
 # Return codes
 
-Every response carries a numeric `code`: `0` on success, otherwise one of the error codes below. On an error, `response` is empty, except for the script errors `600`, `603` and `604`, where it holds the Lua error message (for example `lib.lua:3: JSON expected`).
+Every response carries a numeric `code`: `0` on success, otherwise one of the error codes below. On an error, `response` is empty, with two exceptions: the script errors `600`, `603` and `604`, where it holds the Lua error message (for example `lib.lua:3: JSON expected`), and a [`multi`](commands.md#transactions) that a command stopped, where it is `{"index":N,"code":N}`, with the Lua message in `message`.
 
 ```json
 {"affectedRows":0,"code":200,"response":""}
@@ -29,7 +29,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | Code | Name | Meaning |
 | ---: | --- | --- |
 | 100 | `NoCommand` | The command is empty or only whitespace. |
-| 101 | `UnknownCommand` | The command name, or the `script` sub-command, does not exist. |
+| 101 | `UnknownCommand` | The command name, or the `script` sub-command, does not exist, or the command cannot be in a `multi`. |
 | 102 | `MissingKey` | The command needs a key. |
 | 103 | `MissingValue` | The command needs a value (or `script load` needs the code). |
 | 104 | `MissingPattern` | `delby` needs a mode and a pattern; `count` / `keys` got a mode without a pattern. |
@@ -58,6 +58,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | 208 | `ValueMismatch` | `cas` / `delif` / `check`: the current value differs from the expected one; it is left unchanged. |
 | 209 | `ArchiveNotFound` | `restore`: no such `.zip` file in `ArchiveStoragePath` (a path, rather than a file name, is refused the same way). |
 | 210 | `InvalidArchive` | `restore`: the file is not a readable zip, holds no `shards/` data, or has an entry that would be written outside the database folder. The database is left unchanged. |
+| 211 | `TransactionConflict` | `multi`: a `check` failed, and nothing was applied. Read the values again and retry. |
 
 ## 3xx - Authentication and permissions
 
@@ -92,7 +93,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | ---: | --- | --- |
 | 500 | `InternalError` | The command raised an unexpected exception. |
 | 501 | `ReadFailed` | The value could not be read from its data segment, failed its checksum (corrupted on disk) or could not be decompressed. |
-| 502 | `WriteFailed` | The value could not be written to a data segment, or a script file could not be written or removed. |
+| 502 | `WriteFailed` | The value could not be written to a data segment (for a `multi`, nothing was applied), or a script file could not be written or removed. |
 | 503 | `WalWriteFailed` | The write was applied but could not be logged in the WAL. For `getdel` / `getset`, `response` still holds the previous value. |
 | 504 | `ArchiveFailed` | `save` could not create the archive (or an archive or a restore is already in progress). |
 | 505 | `RestoreFailed` | `restore` could not extract or swap the files, or an archive or a restore is already in progress. The database keeps its previous data. |

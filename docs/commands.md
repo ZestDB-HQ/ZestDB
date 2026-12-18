@@ -22,6 +22,7 @@ Every command returns one JSON object with `code`, `response` and `affectedRows`
 | `delif <key> "<expected>"` | Delete a key only if its value equals `<expected>`; otherwise returns code `208`. |
 | `check <key> "<expected>"` | Succeed (code `0`) only if the value equals `<expected>`, byte for byte; otherwise returns code `208`, or `200` if the key does not exist. Changes nothing and does not return the value. |
 | `check <key> absent` | Succeed only if the key does not exist; otherwise returns code `207`. Without quotes: `"absent"` is a value. |
+| `multi`, then one command per line | Apply several writes together, or none of them (see [transactions](#transactions)). |
 | `getdel <key>` | Delete a key and return the value it had; code `200` if it does not exist. |
 | `getset <key> "<value>"` | Store a value like `set` (any TTL is removed) and return the one it replaced, or an empty response if there was none. |
 | `cas <key> "<expected>" "<new>"` | Atomically replace the value only if it equals `<expected>`, e.g. `cas balance "100" "80"`; otherwise returns code `208`. The TTL is kept. |
@@ -80,7 +81,47 @@ A stored value that is valid JSON is embedded as is in the response; any other v
 - `incr` / `decr` on integer values, `setnx` (write only if the key is absent), `cas` (compare and swap), `delif` (compare and delete), `getdel` (read and delete) and `getset` (read and replace).
 - Each one reads and writes under the shard's exclusive lock, so concurrent clients never lose an update.
 
-`check` only tells what was true when it ran: another client can change the key right after it, and a failed `check` does not stop the next commands of a batch. To write only if a value has not changed, use `cas`, `delif` or `setnx`, which compare and write at once.
+`check` only tells what was true when it ran: another client can change the key right after it, and a failed `check` does not stop the next commands of a batch. To write only if a value has not changed, use `cas`, `delif` or `setnx`, which compare and write at once, or `check` inside a [transaction](#transactions).
+
+### Transactions
+
+`multi` applies several writes together, or none of them. It is a single command that holds the others, one per line:
+
+```
+multi
+check alice "100"
+check bob "50"
+set alice "80"
+set bob "70"
+```
+
+It accepts `check`, `set`, `setex`, `setexat`, `getset`, `del` and `getdel`; any other command is refused with code `101`. They run in order, and each one sees the changes of the ones before it.
+
+To change values that depend on each other, read them, compute the new ones, then send the writes with one `check` per value read. If another client changed one of them meanwhile, nothing is applied and the answer is code `211`: read again and retry. Nothing is locked between the read and the `multi`.
+
+When the transaction is applied, the code is `0` and `response` holds the result of every command, in order:
+
+```json
+{"affectedRows":4,"code":0,"response":[{"affectedRows":1,"code":0,"response":""},...]}
+```
+
+Otherwise nothing is applied, and `response` says which command stopped it (counted from 0) and with which code:
+
+```json
+{"affectedRows":0,"code":211,"response":{"code":208,"index":1}}
+```
+
+| Code | Meaning |
+| ---: | --- |
+| `211` | A `check` failed, for the reason given by the inner code (`200`, `207` or `208`). Read the values again and retry. |
+| Any other | The inner code is the same: this command is invalid, refused, or rejected by a trigger. Retrying changes nothing. |
+| `502`, `503` | The server could not write. With `502` nothing was applied; with `503` the transaction was applied, but may be lost if the server crashes. |
+
+- A `del` or a `getdel` of a missing key does not stop the transaction: its result has code `200`. Add a `check` to require the key.
+- After a crash, or on a replica, the whole transaction is there, or nothing of it.
+- Other clients never see a key between two steps of a transaction. Two separate reads, or the rows of one `getby`, may still fall on either side of it.
+- `multi` needs the `write` role. It spans several lines, so the server's console cannot send it.
+- Under heavy contention on one key, many transactions have to retry: for a counter, use `incr`.
 
 ### One-time tokens and simple queues
 
@@ -145,7 +186,7 @@ observe re sensor:\d+ on del   # every deletion
 ```
 
 - It needs the `read` role and a client connection: the console and the scripts cannot run it. The connection then only receives events (see [the protocol](protocol.md#observe-stream) for their format), so use a separate one for other commands. `client.observe()` does it in [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py) and [zestdb-js](https://github.com/ZestDB-HQ/zestdb-js), from version 0.3.0 ([examples](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples/observe)).
-- `set` covers every command that writes a value (`set`, `setex`, `setnx`, `cas`, `getset`, `incr`, `decr`, `setby`, a script...), and `del` covers `del`, `delif`, `getdel` and `delby`. `setby` and `delby` send one event per key.
+- `set` covers every command that writes a value (`set`, `setex`, `setnx`, `cas`, `getset`, `incr`, `decr`, `setby`, a script...), and `del` covers `del`, `delif`, `getdel` and `delby`. `setby`, `delby` and `multi` send one event per key written; those of a `multi` have the same `seq`.
 - A key that expires sends nothing, and neither do `expire` and `persist`.
 - Only the changes made after the reply are sent. There is no way to get the ones missed while disconnected: after a reconnection, read the keys again.
 - It works on a replica too, with the writes it receives from its primary.

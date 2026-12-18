@@ -99,6 +99,7 @@ Triggers run for these commands:
 | `setnx`, `cas`, `getset` | ✓ | ✓ |
 | `del`, `delif`, `getdel` | ✓ | ✓ |
 | `setby` / `delby` | ✓ (once per row) | ✓ (once per row) |
+| `multi` | ✓ (once per write) | ✓ (once per write) |
 | `zest.set` / `zest.del` from a script | ✓ | ✓ |
 | `incr` / `decr` | | ✓ (only `after`, since the value is computed under the shard lock) |
 | `expire`, `expireat`, `persist`, keys removed by their TTL | | |
@@ -111,6 +112,7 @@ Some behaviours to know:
 - **A trigger without `mode` and `pattern`** runs Lua on every write of its event.
 - **Each write made by a trigger is logged in the WAL** as its own effect. When the WAL is replayed after a crash, the triggers are not run again.
 - **An `after` trigger cannot undo the write.** If it fails, the command returns its error, but the write stays.
+- **In a `multi`, the `before` triggers run before anything is checked or written.** An error rejects the whole transaction, but what a trigger wrote itself to other keys stays. An `after` trigger that fails only puts its error in the result of its command.
 - **Triggers and `zest.call` that keep firing each other stop after 16 levels**, with code `604`. The count covers both: a function that calls another, whose write fires a trigger, is at level 3.
 
 ## Limits and sandbox

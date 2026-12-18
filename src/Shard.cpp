@@ -334,7 +334,7 @@ namespace Zest {
 
         // The value goes to disk first, then the index points to it: a crash in between leaves an orphan value,
         // never an index entry pointing to nothing
-        IndexEntry entry = this->storageManager->append(value);
+        const IndexEntry entry = this->storeLocked(key, value, expiresAt);
 
         if (entry.segmentId == INVALID_SEGMENT_ID) {
             ZestLog(LogLevel::Error, std::format("Shard::set - FAILED to write key: {} in shard {} "
@@ -346,18 +346,42 @@ namespace Zest {
             return { ResultType::Code::WriteFailed };
         }
 
-        entry.key = key;
-        entry.expiresAt = expiresAt;
-
-        this->indexManager->insert(entry);
-
-        // Only refresh a key that is already cached: writes must not evict the keys that are read often
-        this->cache->update(entry, value);
+        this->applyLocked(entry, value);
 
         auto end = std::chrono::high_resolution_clock::now();
         double latency = std::chrono::duration<double, std::milli>(end - start).count();
         this->perfMonitor.addSetStats(false, latency);
         return { ResultType::Code::Success, "", 1 };
+    }
+
+    IndexEntry Shard::storeLocked(const std::string& key, const std::string& value, uint64_t expiresAt) {
+        IndexEntry entry = this->storageManager->append(value);
+        entry.key = key;
+        entry.expiresAt = expiresAt;
+        return entry;
+    }
+
+    void Shard::applyLocked(const IndexEntry& entry, const std::string& value) {
+        this->indexManager->insert(entry);
+
+        // Only refresh a key that is already cached: writes must not evict the keys that are read often
+        this->cache->update(entry, value);
+    }
+
+    bool Shard::existsLocked(const std::string& key) {
+        const IndexEntry entry = this->indexManager->search(key);
+        return entry.segmentId != INVALID_SEGMENT_ID && !entry.isTombstone;
+    }
+
+    bool Shard::removeLocked(const std::string& key) {
+        this->cache->remove(key);
+        IndexEntry entry = this->indexManager->search(key);
+        if (entry.segmentId == INVALID_SEGMENT_ID || entry.isTombstone) {
+            return false;
+        }
+        entry.isTombstone = true;
+        this->indexManager->update(key, entry);
+        return true;
     }
 
     ResultType Shard::del(const std::string& key, const std::string* expected, bool returnOld) {
@@ -376,15 +400,7 @@ namespace Zest {
             }
         }
 
-        this->cache->remove(key);
-        IndexEntry entry = this->indexManager->search(key);
-
-        if (entry.segmentId != INVALID_SEGMENT_ID && !entry.isTombstone) {
-            entry.isTombstone = true;
-
-            this->indexManager->update(key, entry);
-            this->cache->remove(key);
-
+        if (this->removeLocked(key)) {
             auto end = std::chrono::high_resolution_clock::now();
             double latency = std::chrono::duration<double, std::milli>(end - start).count();
             this->perfMonitor.addDelStats(false, latency);

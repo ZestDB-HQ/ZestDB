@@ -116,6 +116,23 @@ namespace Zest {
             return *this->wal;
         };
 
+        /// For ShardManager::transact(), which holds it on every shard of the transaction while it uses the methods below.
+        std::unique_lock<std::shared_mutex> lockData() {
+            return std::unique_lock<std::shared_mutex>(this->readMtx);
+        }
+
+        /// Reads a value from the cache or the disk, and its expiry date; the caller holds `readMtx`.
+        ResultType readLocked(const std::string& key, uint64_t& expiresAt);
+        /// True if `key` exists, from the index only; the caller holds `readMtx`.
+        bool existsLocked(const std::string& key);
+        /// Writes a value to the segments, where nothing points to it until applyLocked(). The segment id of the entry is
+        /// INVALID_SEGMENT_ID if the write failed. The caller holds `readMtx` exclusively.
+        IndexEntry storeLocked(const std::string& key, const std::string& value, uint64_t expiresAt);
+        /// Makes a stored value the one of its key; the caller holds `readMtx` exclusively.
+        void applyLocked(const IndexEntry& entry, const std::string& value);
+        /// Deletes `key`. @return false if it does not exist. The caller holds `readMtx` exclusively.
+        bool removeLocked(const std::string& key);
+
         /// Held by ZestDB from a write to its WAL record, so the records of this shard are numbered in the order the
         /// writes were applied. Never held while a trigger runs.
         std::mutex& writeOrderMutex() {
@@ -144,8 +161,6 @@ namespace Zest {
         void compactSegments(std::vector<IndexEntry> entries);
         /// Writes a value; the caller holds `readMtx` exclusively.
         ResultType writeLocked(const std::string& key, const std::string& value, uint64_t expiresAt);
-        /// Reads a value from the cache or the disk, and its expiry date; the caller holds `readMtx`.
-        ResultType readLocked(const std::string& key, uint64_t& expiresAt);
 
         std::unique_ptr<WAL> wal;
         std::unique_ptr<IndexManager> indexManager;

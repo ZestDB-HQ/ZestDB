@@ -64,6 +64,7 @@ namespace Zest {
             ValueMismatch = 208,
             ArchiveNotFound = 209,
             InvalidArchive = 210,
+            TransactionConflict = 211,
 
             AuthFailed = 300,
             PermissionDenied = 301,

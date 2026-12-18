@@ -243,6 +243,37 @@ namespace Zest {
         return true;
     }
 
+    /// The commands of a `multi`, one per line. A line break inside a quoted value does not end its command.
+    static std::vector<std::string_view> splitTransaction(std::string_view sv) {
+        constexpr std::string_view BLANKS = " \t\r\n";
+        std::vector<std::string_view> commands;
+        size_t pos = std::min(sv.find_first_of(BLANKS), sv.size()); // after `multi`
+        while ((pos = sv.find_first_not_of(BLANKS, pos)) != std::string_view::npos) {
+            const size_t start = pos;
+            // The name, then the key: a quote in a key does not open a value
+            pos = std::min(sv.find_first_of(BLANKS, pos), sv.size());
+            pos = std::min(sv.find_first_not_of(" \t", pos), sv.size());
+            pos = std::min(sv.find_first_of(BLANKS, pos), sv.size());
+            while (pos < sv.size() && sv[pos] != '\n') {
+                if (sv[pos] != '"' || (sv[pos - 1] != ' ' && sv[pos - 1] != '\t')) {
+                    pos++;
+                } else if (std::string value; !readQuoted(sv, pos, value)) {
+                    pos = sv.size();
+                }
+            }
+            commands.push_back(sv.substr(start, pos - start));
+        }
+        return commands;
+    }
+
+    uint64_t ZestDB::commandCost(std::string_view command) {
+        command.remove_prefix(std::min(command.find_first_not_of(" \t\r\n"), command.size()));
+        if (toLowerStr(command.substr(0, command.find_first_of(" \t\r\n"))) != "multi") {
+            return 1;
+        }
+        return std::max<uint64_t>(1, splitTransaction(command).size());
+    }
+
     bool ZestDB::isObserve(std::string_view command) {
         const std::string head = toLowerStr(command.substr(0, 8));
         return head == "observe" || head == "observe ";
@@ -272,16 +303,21 @@ namespace Zest {
         return { ResultType::Code::Success };
     }
 
-    std::optional<KeyEvent> ZestDB::keyEvent(const ReplicationEvent& event) {
-        // A WAL record: `s <key> "<value>"`, `setexat <key> <ms> "<value>"`, `d <key>`, or a TTL change, which is no event
-        const std::string_view cmd(event.cmd);
-        const size_t nameEnd = cmd.find(' ');
-        const std::string_view name = cmd.substr(0, nameEnd);
-        if (nameEnd == std::string_view::npos || (name != "d" && name != "s" && name != "setexat")) {
-            return std::nullopt;
+    std::vector<KeyEvent> ZestDB::keyEvents(const ReplicationEvent& event) {
+        // A WAL record: `s <key> "<value>"`, `setexat <key> <ms> "<value>"`, `d <key>`, a TTL change, which is no event,
+        // or a `multi` with several of the first three
+        const std::string_view record(event.cmd);
+        std::vector<KeyEvent> events;
+        for (const std::string_view cmd : record.starts_with("multi\n") ? splitTransaction(record) : std::vector{ record }) {
+            const size_t nameEnd = cmd.find(' ');
+            const std::string_view name = cmd.substr(0, nameEnd);
+            if (nameEnd == std::string_view::npos || (name != "d" && name != "s" && name != "setexat")) {
+                continue;
+            }
+            const size_t keyEnd = std::min(cmd.find(' ', nameEnd + 1), cmd.size());
+            events.push_back({ event.seq, name == "d", cmd.substr(nameEnd + 1, keyEnd - nameEnd - 1), cmd.substr(keyEnd) });
         }
-        const size_t keyEnd = std::min(cmd.find(' ', nameEnd + 1), cmd.size());
-        return KeyEvent{ event.seq, name == "d", cmd.substr(nameEnd + 1, keyEnd - nameEnd - 1), cmd.substr(keyEnd) };
+        return events;
     }
 
     std::string KeyEvent::toJson() const {
@@ -308,6 +344,7 @@ namespace Zest {
             { "setnx", { &ZestDB::cmdSetnx, Access::Write, Locking::Shared } },
             { "cas", { &ZestDB::cmdCas, Access::Write, Locking::Shared } },
             { "delif", { &ZestDB::cmdDelif, Access::Write, Locking::Shared } },
+            { "multi", { &ZestDB::cmdMulti, Access::Write, Locking::Shared } },
             { "check", { &ZestDB::cmdCheck, Access::Read, Locking::Shared } },
             { "getdel", { &ZestDB::cmdDel, Access::Write, Locking::Shared } },
             { "getset", { &ZestDB::cmdSet, Access::Write, Locking::Shared } },
@@ -528,21 +565,63 @@ namespace Zest {
     }
 
     ResultType ZestDB::cmdCheck(Command& c) {
+        TransactionOp op;
+        const ResultType::Code parsed = parseTransactionOp(c, op);
+        if (parsed != ResultType::Code::Success) {
+            return { parsed };
+        }
+        return this->check(op.key, op.kind == TransactionOp::Kind::Check ? &op.value : nullptr);
+    }
+
+    ResultType::Code ZestDB::parseTransactionOp(const Command& c, TransactionOp& op) {
+        using Kind = TransactionOp::Kind;
+        static const std::unordered_map<std::string_view, Kind> kinds = {
+            { "check", Kind::Check }, { "s", Kind::Set }, { "setex", Kind::Set }, { "setexat", Kind::Set }, { "getset", Kind::GetSet }, { "d", Kind::Del }, { "getdel", Kind::GetDel },
+        };
         const std::vector<std::string_view>& words = c.words;
-        std::string expected;
+        const auto it = kinds.find(c.name);
+        if (it == kinds.end()) {
+            return ResultType::Code::UnknownCommand;
+        }
+        op.kind = it->second;
         if (words.size() < 2) {
-            return { ResultType::Code::MissingKey };
+            return ResultType::Code::MissingKey;
         }
-        if (words.size() < 3) {
-            return { ResultType::Code::MissingValue };
+        op.key = words[1];
+        if (op.kind == Kind::Del || op.kind == Kind::GetDel) {
+            return ResultType::Code::Success;
         }
-        if (words.size() == 3 && toLowerStr(words[2]) == "absent") {
-            return this->check(std::string(words[1]), nullptr);
+        const bool withTtl = c.name.starts_with("setex");
+        const size_t valueWord = withTtl ? 3 : 2;
+        if (words.size() <= valueWord) {
+            return ResultType::Code::MissingValue;
         }
-        if (!readLastValue(c.line, words[2], expected)) {
-            return { ResultType::Code::InvalidValueFormat };
+        if (withTtl && !parseTTL(words[2], c.name == "setex", op.expiresAt)) {
+            return ResultType::Code::InvalidTtl;
         }
-        return this->check(std::string(words[1]), &expected);
+        if (op.kind == Kind::Check && words.size() == 3 && toLowerStr(words[2]) == "absent") {
+            op.kind = Kind::CheckAbsent;
+            return ResultType::Code::Success;
+        }
+        return readLastValue(c.line, words[valueWord], op.value) ? ResultType::Code::Success : ResultType::Code::InvalidValueFormat;
+    }
+
+    ResultType ZestDB::cmdMulti(Command& c) {
+        const std::vector<std::string_view> commands = splitTransaction(c.line);
+        if (commands.empty()) {
+            return { ResultType::Code::MissingArguments };
+        }
+        std::vector<TransactionOp> ops(commands.size());
+        for (size_t i = 0; i < commands.size(); i++) {
+            const std::string line(commands[i]);
+            Command command;
+            parseCommand(line, command);
+            const ResultType::Code parsed = parseTransactionOp(command, ops[i]);
+            if (parsed != ResultType::Code::Success) {
+                return transactionError(parsed, i, { parsed });
+            }
+        }
+        return this->transact(ops);
     }
 
     ResultType ZestDB::cmdCas(Command& c) {
@@ -1063,6 +1142,7 @@ namespace Zest {
         oss << "setnx <key> \"<value>\" [ex <seconds>]   - Set the value only if the key does not exist, with an optional TTL" << "\n";
         oss << "check <key> \"<expected>\"               - Succeed only if the value equals <expected>" << "\n";
         oss << "check <key> absent                     - Succeed only if the key does not exist" << "\n";
+        oss << "multi, then one command per line       - Apply every set, setex, getset, del and getdel together, or none if a check fails" << "\n";
         oss << "delif <key> \"<expected>\"               - Delete the key only if its value equals <expected>" << "\n";
         oss << "getdel <key>                           - Delete a key and return the value it had" << "\n";
         oss << "getset <key> \"<value>\"                 - Set the value and return the previous one, empty if there was none" << "\n";

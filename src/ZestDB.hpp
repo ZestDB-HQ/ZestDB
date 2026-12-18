@@ -161,8 +161,11 @@ namespace Zest {
         /// connection to push the events on.
         static bool isObserve(std::string_view command);
         ResultType parseObserve(const std::string& command, Role role, Observer& out) const;
-        /// What a write of the replication log changed, nullopt for a TTL change. It points into `event`.
-        static std::optional<KeyEvent> keyEvent(const ReplicationEvent& event);
+        /// What a write of the replication log changed: nothing for a TTL change, several keys for a transaction. The
+        /// events point into `event`.
+        static std::vector<KeyEvent> keyEvents(const ReplicationEvent& event);
+        /// How many commands `command` counts for in the rate limit: those of the transaction for `multi`, 1 otherwise.
+        static uint64_t commandCost(std::string_view command);
 
         /// Parses and runs one command line, after checking that `role` allows it.
         /// @param syncWal  sync the WAL before returning; the server passes false and syncs once per batch (group commit).
@@ -303,6 +306,7 @@ namespace Zest {
         ResultType cmdCas(Command& c);
         ResultType cmdDelif(Command& c);
         ResultType cmdCheck(Command& c);
+        ResultType cmdMulti(Command& c);
         ResultType cmdIncr(Command& c);
         ResultType cmdDel(Command& c);
         ResultType cmdGetBy(Command& c);
@@ -324,6 +328,13 @@ namespace Zest {
         ResultType cmdScript(Command& c);
         ResultType cmdCall(Command& c);
 
+        /// Parses `check` or one write of a `multi`. UnknownCommand for a command that a transaction cannot hold.
+        static ResultType::Code parseTransactionOp(const Command& c, TransactionOp& op);
+        /// Checks and runs the commands of a `multi`, with the triggers and the WAL: all of them, or none.
+        ResultType transact(std::vector<TransactionOp>& ops);
+        /// The result of a `multi` that was not applied: which command stopped it, and why.
+        static ResultType transactionError(ResultType::Code code, size_t index, const ResultType& cause);
+
         /// True when triggers must run: some are loaded and the WAL is not being replayed.
         bool scripted() const;
         /// True while the WAL is replayed or a replicated write runs: the values were checked when first written.
@@ -332,6 +343,10 @@ namespace Zest {
         bool logsRows() const;
         /// Runs the `before set` triggers on `value` (which they may change), then checks the new value again.
         ResultType beforeWrite(const std::string& key, std::string& value);
+        /// Checks a delete: read-only mode and key size.
+        ResultType checkDel(const std::string& key) const;
+        /// Runs the `before del` triggers.
+        ResultType beforeDel(const std::string& key);
         /// After a successful write: appends `walCommand` to the WAL. Called under the shard's write order lock, so the
         /// records are numbered in the order the writes were applied. Returns `result`, or WalWriteFailed.
         ResultType logWrite(const std::string& key, const std::string& walCommand, ResultType result);

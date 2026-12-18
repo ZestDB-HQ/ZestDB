@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <shared_mutex>
 #include <string>
@@ -10,6 +11,23 @@
 #include "ThreadPool.hpp"
 
 namespace Zest {
+
+    /// `check` or one write of a transaction (`multi`), already parsed.
+    struct TransactionOp {
+        enum class Kind {
+            Check,
+            CheckAbsent,
+            Set,
+            GetSet,
+            Del,
+            GetDel
+        };
+        Kind kind = Kind::Check;
+        std::string key;
+        std::string value;      // the new one, or the expected one for Check
+        uint64_t expiresAt = 0; // in ms, 0 for none
+        std::string record;     // the WAL record of a write
+    };
 
     /// Owns the shards, sends each key to its shard, and runs the pattern commands on every shard in parallel.
     /// Single-key methods return their shard's result unchanged; see Shard for what each one does.
@@ -60,6 +78,13 @@ namespace Zest {
         void clearAllWAL();
         /// Reads the WAL of every shard, replays all the records through `execCmdFunc` in sequence order, then flushes.
         void replayAllWAL(const std::function<std::string(const std::string&)>& execCmdFunc);
+        /// `stored` is the result of a read: Success if its value equals `expected`, KeyNotFound or ValueMismatch
+        /// otherwise. With a null `expected`, Success if the key does not exist, KeyExists otherwise.
+        static ResultType compare(ResultType stored, const std::string* expected);
+        /// Runs `ops` in order as one change: nothing is applied unless every check passes.
+        /// `log` gets the WAL record before anything is applied: WriteFailed cancels the transaction, any other code lets
+        /// it go on and is returned. `results` receives one result per op, up to the one that stopped the transaction.
+        ResultType::Code transact(const std::vector<TransactionOp>& ops, const std::function<ResultType::Code(const std::string& key, const std::string& record)>& log, std::vector<ResultType>& results);
         /// Appends `command` to the WAL of `key`'s shard (buffered, see syncWAL()).
         bool appendToWAL(const std::string& key, const std::string& command, uint64_t* seq = nullptr);
         /// The write order lock of `key`'s shard (see Shard::writeOrderMutex()).
@@ -68,6 +93,8 @@ namespace Zest {
         std::vector<std::unique_lock<std::mutex>> lockAllWrites();
         /// Syncs the WAL of every shard. @return false if one of them failed.
         bool syncWAL();
+        /// Syncs the WAL of `key`'s shard only.
+        bool syncWAL(const std::string& key);
 
         /// The sorted matching keys of every shard, at most `valid.limit` of them (the smallest ones).
         std::vector<std::string> firstMatchingKeys(const ValidationRule& valid, Shard::AddStats addStats = nullptr);

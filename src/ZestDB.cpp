@@ -316,20 +316,7 @@ namespace Zest {
         if (!this->validateKey(key)) {
             return { ResultType::Code::InvalidKey };
         }
-        ResultType stored = this->shardManager->peek(key);
-        if (!expected) {
-            if (stored.code == ResultType::Code::KeyNotFound) {
-                return { ResultType::Code::Success };
-            }
-            return { stored.code == ResultType::Code::Success ? ResultType::Code::KeyExists : stored.code };
-        }
-        if (stored.code != ResultType::Code::Success) {
-            return stored;
-        }
-        if (stored.response != *expected) {
-            return { ResultType::Code::ValueMismatch };
-        }
-        return { ResultType::Code::Success, "", 1 };
+        return ShardManager::compare(this->shardManager->peek(key), expected);
     }
 
     ResultType ZestDB::checkWrite(const std::string& key, const std::string& value) const {
@@ -573,7 +560,7 @@ namespace Zest {
         return this->shardManager->getTTL(key);
     }
 
-    ResultType ZestDB::del(const std::string& key, const std::string* expected, bool returnOld) {
+    ResultType ZestDB::checkDel(const std::string& key) const {
         const bool enforce = !this->unchecked();
 
         if (enforce && this->settings.readOnly) {
@@ -583,19 +570,105 @@ namespace Zest {
         if (enforce && !this->validateKey(key)) {
             return { ResultType::Code::InvalidKey };
         }
+        return { ResultType::Code::Success };
+    }
 
-        if (this->scripted()) {
-            std::string unused;
-            ResultType before = this->scriptEngine->before(TriggerEvent::Del, key, unused);
-            if (before.code != ResultType::Code::Success) {
-                return before;
-            }
+    ResultType ZestDB::beforeDel(const std::string& key) {
+        if (!this->scripted()) {
+            return { ResultType::Code::Success };
+        }
+        std::string unused;
+        return this->scriptEngine->before(TriggerEvent::Del, key, unused);
+    }
+
+    ResultType ZestDB::del(const std::string& key, const std::string* expected, bool returnOld) {
+        ResultType check = this->checkDel(key);
+        if (check.code != ResultType::Code::Success) {
+            return check;
+        }
+        ResultType before = this->beforeDel(key);
+        if (before.code != ResultType::Code::Success) {
+            return before;
         }
         std::unique_lock<std::mutex> order = this->shardManager->lockWrites(key);
         ResultType result = this->shardManager->del(key, expected, returnOld);
         result = this->logWrite(key, std::format("d {}", key), result);
         order.unlock();
         return this->afterWrite(TriggerEvent::Del, key, "", result);
+    }
+
+    ResultType ZestDB::transactionError(ResultType::Code code, size_t index, const ResultType& cause) {
+        json where = { { "index", index }, { "code", static_cast<int>(cause.code) } };
+        if (!cause.response.empty()) {
+            where["message"] = cause.response;
+        }
+        return { code, where.dump(-1, ' ', false, json::error_handler_t::replace) };
+    }
+
+    ResultType ZestDB::transact(std::vector<TransactionOp>& ops) {
+        using Kind = TransactionOp::Kind;
+        const auto isSet = [](const TransactionOp& op) { return op.kind == Kind::Set || op.kind == Kind::GetSet; };
+        const auto isDel = [](const TransactionOp& op) { return op.kind == Kind::Del || op.kind == Kind::GetDel; };
+
+        // Every command is checked before the first trigger runs: what a trigger writes itself is not undone
+        for (size_t i = 0; i < ops.size(); i++) {
+            const TransactionOp& op = ops[i];
+            ResultType check = { ResultType::Code::Success };
+            if (isSet(op)) {
+                check = this->checkWrite(op.key, op.value);
+            } else if (isDel(op)) {
+                check = this->checkDel(op.key);
+            } else if (!this->validateKey(op.key)) {
+                check.code = ResultType::Code::InvalidKey;
+            }
+            if (check.code != ResultType::Code::Success) {
+                return transactionError(check.code, i, check);
+            }
+        }
+        for (size_t i = 0; i < ops.size(); i++) {
+            TransactionOp& op = ops[i];
+            ResultType before = { ResultType::Code::Success };
+            if (isSet(op)) {
+                before = this->beforeWrite(op.key, op.value);
+                op.record = setCommand(op.key, op.value, op.expiresAt);
+            } else if (isDel(op)) {
+                before = this->beforeDel(op.key);
+                op.record = "d " + op.key;
+            }
+            if (before.code != ResultType::Code::Success) {
+                return transactionError(before.code, i, before);
+            }
+        }
+
+        const auto log = [this](const std::string& key, const std::string& record) {
+            if (!this->appendToWAL(key, record)) {
+                return ResultType::Code::WriteFailed;
+            }
+            // On disk before the first change: the index writes as it goes, so a crash could otherwise keep a part of the
+            // transaction without the record that completes it
+            return this->replaying.load() || this->shardManager->syncWAL(key) ? ResultType::Code::Success : ResultType::Code::WalWriteFailed;
+        };
+        std::vector<ResultType> results;
+        const ResultType::Code code = this->shardManager->transact(ops, log, results);
+        if (code == ResultType::Code::WriteFailed) {
+            return { code };
+        }
+        if (code != ResultType::Code::Success && code != ResultType::Code::WalWriteFailed) {
+            return transactionError(code, results.size() - 1, results.back());
+        }
+
+        long long affectedRows = 0;
+        std::string all;
+        for (size_t i = 0; i < ops.size(); i++) {
+            affectedRows += results[i].affectedRows;
+            if (isSet(ops[i])) {
+                results[i] = this->afterWrite(TriggerEvent::Set, ops[i].key, ops[i].value, results[i]);
+            } else if (isDel(ops[i])) {
+                results[i] = this->afterWrite(TriggerEvent::Del, ops[i].key, "", results[i]);
+            }
+            all += (all.empty() ? "[" : ",") + responseToJson(results[i]);
+        }
+        return { code, all + "]", affectedRows };
     }
 
     ResultType ZestDB::getBy(ValidationRule& valid) {

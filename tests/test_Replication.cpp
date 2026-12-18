@@ -92,6 +92,13 @@ TEST_CASE("A replica follows its primary across restarts of both", "[replication
         REQUIRE(replica.db->getReplicator() != nullptr);
         CHECK(replica.db->getReplicator()->connected());
 
+        // A transaction arrives whole
+        REQUIRE(primary.db->execCmd("multi\ncheck a \"one\"\nset m1 \"1\"\nsetex m2 100 \"x\ny\"\ndel a\nset a \"one\"").code == ResultType::Code::Success);
+        CHECK(replica.eventuallyHas("m1", "1"));
+        CHECK(replica.eventuallyHas("m2", "x\ny"));
+        CHECK(replica.eventuallyHas("a", "one"));
+        CHECK(replica.db->execCmd("multi\nset a \"two\"").code == ResultType::Code::ReplicaReadOnly);
+
         // The replica resumes from its saved position
         replica.stop();
         REQUIRE(primary.db->execCmd(R"(s b "two")").code == ResultType::Code::Success);

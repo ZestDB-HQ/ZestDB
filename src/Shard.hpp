@@ -29,12 +29,14 @@ namespace Zest {
         /// Value of `key` from the cache, or from disk (then cached). KeyNotFound for a missing or expired key.
         ResultType get(const std::string& key);
         /// Stores `value`; `expiresAt` is an absolute date in ms, 0 for no expiry.
-        ResultType set(const std::string& key, const std::string& value, uint64_t expiresAt = 0);
+        /// With `returnOld`, `response` holds the value it replaced, empty if there was none.
+        ResultType set(const std::string& key, const std::string& value, uint64_t expiresAt = 0, bool returnOld = false);
         /// Value of `key` without adding it to the cache, for the bulk reads, which would evict the keys read often.
         ResultType peek(const std::string& key);
         /// Appends a tombstone for `key`. KeyNotFound if it does not exist.
         /// With `expected`, deletes it only if its value equals it; ValueMismatch otherwise.
-        ResultType del(const std::string& key, const std::string* expected = nullptr);
+        /// With `returnOld`, `response` holds the deleted value.
+        ResultType del(const std::string& key, const std::string* expected = nullptr, bool returnOld = false);
 
         /// Sets or (with 0) removes the expiry date of an existing key, without rewriting its value.
         ResultType setTTL(const std::string& key, uint64_t expiresAt);

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <catch2/catch_all.hpp>
 #include <chrono>
 #include <filesystem>
@@ -844,7 +845,78 @@ TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd delif deletes a key only when its va
     REQUIRE(db->execCmd(R"(delif k "v")").code == ResultType::Code::ReadOnly);
 }
 
-TEST_CASE("ZestDB replays setnx with a TTL and delif from the WAL", "[commands][setnx][delif]") {
+TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd getdel returns the value it deletes", "[commands][getdel]") {
+    db->execCmd(R"(s token "user \"42\"")");
+    auto taken = db->execCmd("getdel token");
+    REQUIRE(taken.code == ResultType::Code::Success);
+    REQUIRE(taken.response == R"(user "42")");
+    REQUIRE(taken.affectedRows == 1);
+    REQUIRE(db->get("token").code == ResultType::Code::KeyNotFound);
+    REQUIRE(db->execCmd("getdel token").code == ResultType::Code::KeyNotFound);
+
+    db->execCmd(R"(s k "v")");
+    REQUIRE(db->execCmd("del k").response.empty());
+    db->execCmd(std::format(R"(setexat old {} "v")", nowMs() - 1));
+    REQUIRE(db->execCmd("getdel old").code == ResultType::Code::KeyNotFound);
+
+    REQUIRE(db->execCmd("getdel").code == ResultType::Code::MissingKey);
+    db->execCmd(R"(s k "v")");
+    REQUIRE(db->execCmd("getdel k", Role::Read).code == ResultType::Code::PermissionDenied);
+    db->execCmd("scfg readonly true");
+    REQUIRE(db->execCmd("getdel k").code == ResultType::Code::ReadOnly);
+    REQUIRE(db->get("k").response == "v");
+}
+
+TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd getset returns the value it replaces", "[commands][getset]") {
+    auto created = db->execCmd(R"(getset k "first")");
+    REQUIRE(created.code == ResultType::Code::Success);
+    REQUIRE(created.response.empty());
+    REQUIRE(created.affectedRows == 1);
+
+    db->execCmd("expire k 60");
+    REQUIRE(db->execCmd(R"(GETSET k "a \"new\" one")").response == "first");
+    REQUIRE(db->get("k").response == R"(a "new" one)");
+    REQUIRE(db->execCmd("ttl k").response == "-1");
+    REQUIRE(db->execCmd(R"(set k "v")").response.empty());
+
+    db->execCmd(std::format(R"(setexat old {} "v")", nowMs() - 1));
+    REQUIRE(db->execCmd(R"(getset old "new")").response.empty());
+
+    REQUIRE(db->execCmd("getset").code == ResultType::Code::MissingKey);
+    REQUIRE(db->execCmd("getset k").code == ResultType::Code::MissingValue);
+    REQUIRE(db->execCmd("getset k new").code == ResultType::Code::InvalidValueFormat);
+    REQUIRE(db->execCmd(R"(getset k "")").code == ResultType::Code::EmptyValue);
+    REQUIRE(db->execCmd(R"(getset k "w")", Role::Read).code == ResultType::Code::PermissionDenied);
+    REQUIRE(db->get("k").response == "v");
+}
+
+TEST_CASE_METHOD(ZestDBCmdFixture, "Concurrent getdel hands each key to exactly one caller", "[commands][getdel]") {
+    constexpr int KEYS = 200;
+    for (int i = 0; i < KEYS; i++) {
+        db->execCmd(std::format(R"(s job:{} "{}")", i, i));
+    }
+    std::atomic<int> taken{ 0 };
+    std::atomic<int> sum{ 0 };
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 8; t++) {
+        workers.emplace_back([&] {
+            for (int i = 0; i < KEYS; i++) {
+                const ResultType r = db->execCmd(std::format("getdel job:{}", i));
+                if (r.code == ResultType::Code::Success) {
+                    taken++;
+                    sum += std::stoi(r.response);
+                }
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+    REQUIRE(taken == KEYS);
+    REQUIRE(sum == KEYS * (KEYS - 1) / 2);
+}
+
+TEST_CASE("ZestDB replays setnx with a TTL, delif, getdel and getset from the WAL", "[commands][setnx][delif][getdel][getset]") {
     TempDbDir tmp("zestdb_test_lock_wal", "", 29569);
     const fs::path crashed = tmp.dir / "crashed";
     {
@@ -854,6 +926,10 @@ TEST_CASE("ZestDB replays setnx with a TTL and delif from the WAL", "[commands][
         db.execCmd(R"(s gone "v")");
         db.execCmd(R"(delif kept "other")");
         db.execCmd(R"(delif gone "v")");
+        db.execCmd(R"(s taken "v")");
+        db.execCmd("getdel taken");
+        db.execCmd(R"(getset swapped "old")");
+        db.execCmd(R"(getset swapped "new")");
         // The files as a crash would leave them: closing the database flushes and empties the WAL
         fs::copy(tmp.dir / "db", crashed, fs::copy_options::recursive);
     }
@@ -865,6 +941,8 @@ TEST_CASE("ZestDB replays setnx with a TTL and delif from the WAL", "[commands][
     REQUIRE(std::stoi(db.execCmd("ttl lock").response) > 0);
     REQUIRE(db.get("kept").response == "v");
     REQUIRE(db.get("gone").code == ResultType::Code::KeyNotFound);
+    REQUIRE(db.get("taken").code == ResultType::Code::KeyNotFound);
+    REQUIRE(db.get("swapped").response == "new");
 }
 
 TEST_CASE("ZestDB journals a successful setnx as a set, and nothing when the key exists", "[commands][setnx]") {

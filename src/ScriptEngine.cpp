@@ -754,6 +754,27 @@ namespace Zest {
             return r.code == ResultType::Code::Success;
         });
 
+        zest.set_function("getdel", [this, requireRun](sol::this_state ts, const std::string& key) {
+            requireRun("getdel");
+            ResultType r = this->db.del(key, nullptr, true);
+            if (r.code == ResultType::Code::KeyNotFound) {
+                return sol::make_object(ts, sol::lua_nil);
+            }
+            if (r.code != ResultType::Code::Success) {
+                fail(r);
+            }
+            return sol::make_object(ts, r.response);
+        });
+
+        zest.set_function("getset", [this, requireRun, expiryOf](sol::this_state ts, const std::string& key, const std::string& value, const sol::optional<int64_t>& ttl) {
+            requireRun("getset");
+            ResultType r = this->db.set(key, value, expiryOf("getset", ttl), true);
+            if (r.code != ResultType::Code::Success) {
+                fail(r);
+            }
+            return r.response.empty() ? sol::make_object(ts, sol::lua_nil) : sol::make_object(ts, r.response);
+        });
+
         zest.set_function("count", [this, requireRun, ruleFrom](const sol::optional<std::string>& mode, const sol::optional<std::string>& pattern) {
             requireRun("count");
             ResultType r = this->db.count(ruleFrom(mode, pattern));

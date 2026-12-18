@@ -85,9 +85,11 @@ namespace Zest {
         /// Value of `key`. KeyNotFound for a missing or expired key, InvalidKey for a key longer than MaxKeySize.
         ResultType get(const std::string& key);
         /// Stores `value` (expiry date in ms, 0 for none), with validation, triggers and WAL.
-        ResultType set(const std::string& key, const std::string& value, uint64_t expiresAt = 0);
+        /// With `returnOld`, `response` holds the value it replaced, empty if there was none.
+        ResultType set(const std::string& key, const std::string& value, uint64_t expiresAt = 0, bool returnOld = false);
         /// Deletes `key`, with the `del` triggers and WAL. With `expected`, only if its value equals it; ValueMismatch otherwise.
-        ResultType del(const std::string& key, const std::string* expected = nullptr);
+        /// With `returnOld`, `response` holds the deleted value.
+        ResultType del(const std::string& key, const std::string* expected = nullptr, bool returnOld = false);
 
         /// Sets (absolute date in ms) or removes (0) the expiry of an existing key. Logged in the WAL; runs no trigger.
         ResultType setTTL(const std::string& key, uint64_t expiresAt);

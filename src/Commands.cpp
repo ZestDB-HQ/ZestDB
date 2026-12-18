@@ -308,6 +308,8 @@ namespace Zest {
             { "setnx", { &ZestDB::cmdSetnx, Access::Write, Locking::Shared } },
             { "cas", { &ZestDB::cmdCas, Access::Write, Locking::Shared } },
             { "delif", { &ZestDB::cmdDelif, Access::Write, Locking::Shared } },
+            { "getdel", { &ZestDB::cmdDel, Access::Write, Locking::Shared } },
+            { "getset", { &ZestDB::cmdSet, Access::Write, Locking::Shared } },
             { "incr", { &ZestDB::cmdIncr, Access::Write, Locking::Shared } },
             { "decr", { &ZestDB::cmdIncr, Access::Write, Locking::Shared } },
             { "d", { &ZestDB::cmdDel, Access::Write, Locking::Shared } },
@@ -419,7 +421,7 @@ namespace Zest {
         } else if (!readLastValue(sv, words[2], value)) {
             result.code = ResultType::Code::InvalidValueFormat;
         } else {
-            result = this->set(std::string(words[1]), value);
+            result = this->set(std::string(words[1]), value, 0, c.name == "getset");
         }
         return result;
     }
@@ -569,7 +571,7 @@ namespace Zest {
         if (words.size() < 2) {
             result.code = ResultType::Code::MissingKey;
         } else {
-            result = this->del(std::string(words[1]));
+            result = this->del(std::string(words[1]), nullptr, c.name == "getdel");
         }
         return result;
     }
@@ -1041,6 +1043,8 @@ namespace Zest {
         oss << "cas <key> \"<expected>\" \"<new>\"         - Replace the value only if it equals <expected>" << "\n";
         oss << "setnx <key> \"<value>\" [ex <seconds>]   - Set the value only if the key does not exist, with an optional TTL" << "\n";
         oss << "delif <key> \"<expected>\"               - Delete the key only if its value equals <expected>" << "\n";
+        oss << "getdel <key>                           - Delete a key and return the value it had" << "\n";
+        oss << "getset <key> \"<value>\"                 - Set the value and return the previous one, empty if there was none" << "\n";
         oss << "getby <mode> <pattern> [lim <n>] [after <key>] - Get keys matching "
                "pattern"
             << "\n";

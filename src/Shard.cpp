@@ -292,9 +292,21 @@ namespace Zest {
         return { ResultType::Code::KeyNotFound };
     }
 
-    ResultType Shard::set(const std::string& key, const std::string& value, uint64_t expiresAt) {
+    ResultType Shard::set(const std::string& key, const std::string& value, uint64_t expiresAt, bool returnOld) {
         std::unique_lock<std::shared_mutex> lock(this->readMtx);
-        return this->writeLocked(key, value, expiresAt);
+        ResultType old;
+        if (returnOld) {
+            uint64_t unused = 0;
+            old = this->readLocked(key, unused);
+            if (old.code != ResultType::Code::Success && old.code != ResultType::Code::KeyNotFound) {
+                return old;
+            }
+        }
+        ResultType written = this->writeLocked(key, value, expiresAt);
+        if (written.code == ResultType::Code::Success) {
+            written.response = std::move(old.response);
+        }
+        return written;
     }
 
     ResultType Shard::setnx(const std::string& key, const std::string& value, uint64_t expiresAt) {
@@ -348,17 +360,18 @@ namespace Zest {
         return { ResultType::Code::Success, "", 1 };
     }
 
-    ResultType Shard::del(const std::string& key, const std::string* expected) {
+    ResultType Shard::del(const std::string& key, const std::string* expected, bool returnOld) {
         auto start = std::chrono::high_resolution_clock::now();
         std::unique_lock<std::shared_mutex> lock(this->readMtx);
 
-        if (expected) {
+        ResultType stored;
+        if (expected || returnOld) {
             uint64_t expiresAt = 0;
-            ResultType stored = this->readLocked(key, expiresAt);
+            stored = this->readLocked(key, expiresAt);
             if (stored.code != ResultType::Code::Success) {
                 return stored;
             }
-            if (stored.response != *expected) {
+            if (expected && stored.response != *expected) {
                 return { ResultType::Code::ValueMismatch };
             }
         }
@@ -375,7 +388,7 @@ namespace Zest {
             auto end = std::chrono::high_resolution_clock::now();
             double latency = std::chrono::duration<double, std::milli>(end - start).count();
             this->perfMonitor.addDelStats(false, latency);
-            return { ResultType::Code::Success, "", 1 };
+            return { ResultType::Code::Success, returnOld ? std::move(stored.response) : "", 1 };
         }
 
         auto end = std::chrono::high_resolution_clock::now();

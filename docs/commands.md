@@ -20,6 +20,8 @@ Every command returns one JSON object with `code`, `response` and `affectedRows`
 | `keys [<mode> <pattern>] [lim <n>] [after <key>]` | Live keys as a sorted JSON array, or the keys matching the pattern; with `lim`, the `n` smallest ones (e.g. `keys sw user: lim 100`). Values are not read. See [reading page by page](#reading-page-by-page) for `after`. |
 | `setnx <key> "<value>" [ex <seconds>]` | Store a value only if the key does not exist (an expired key counts as absent); otherwise returns code `207`. With `ex`, the key expires after `<seconds>`. |
 | `delif <key> "<expected>"` | Delete a key only if its value equals `<expected>`; otherwise returns code `208`. |
+| `getdel <key>` | Delete a key and return the value it had; code `200` if it does not exist. |
+| `getset <key> "<value>"` | Store a value like `set` (any TTL is removed) and return the one it replaced, or an empty response if there was none. |
 | `cas <key> "<expected>" "<new>"` | Atomically replace the value only if it equals `<expected>`, e.g. `cas balance "100" "80"`; otherwise returns code `208`. The TTL is kept. |
 | `incr <key> [n]` / `decr <key> [n]` | Atomically add or subtract `n` (default 1) to an integer value and return the result; a missing key counts as 0, the TTL is kept. |
 | `getby <mode> <pattern> [lim <n>] [after <key>]` / `gb ...` | Get all entries whose key matches the rule, in no particular order. With `lim`, the `n` smallest matching keys, sorted. |
@@ -73,8 +75,21 @@ A stored value that is valid JSON is embedded as is in the response; any other v
 
 ## Atomic operations
 
-- `incr` / `decr` on integer values, `setnx` (write only if the key is absent), `cas` (compare and swap) and `delif` (compare and delete).
+- `incr` / `decr` on integer values, `setnx` (write only if the key is absent), `cas` (compare and swap), `delif` (compare and delete), `getdel` (read and delete) and `getset` (read and replace).
 - Each one reads and writes under the shard's exclusive lock, so concurrent clients never lose an update.
+
+### One-time tokens and simple queues
+
+`getdel` gives a value to one client only, even if several ask for it at once:
+
+```
+setex token:8f3a 600 "user:42"    # valid for 10 minutes
+getdel token:8f3a                 # "user:42" for the first client, 200 for the others
+```
+
+For a queue, list the waiting jobs with `keys sw job: lim 10`, then take one with `getdel`. On code `200` another client already took it: try the next one.
+
+The value is gone once it is returned: if the client crashes before using it, or its connection drops before the reply arrives, the job is lost. An `after` trigger that fails also replaces the value with its error.
 
 ### Locks
 
@@ -126,7 +141,7 @@ observe re sensor:\d+ on del   # every deletion
 ```
 
 - It needs the `read` role and a client connection: the console and the scripts cannot run it. The connection then only receives events (see [the protocol](protocol.md#observe-stream) for their format), so use a separate one for other commands. `client.observe()` does it in [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py) and [zestdb-js](https://github.com/ZestDB-HQ/zestdb-js), from version 0.3.0 ([examples](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples/observe)).
-- `set` covers every command that writes a value (`set`, `setex`, `setnx`, `cas`, `incr`, `decr`, `setby`, a script...), and `del` covers `del`, `delif` and `delby`. `setby` and `delby` send one event per key.
+- `set` covers every command that writes a value (`set`, `setex`, `setnx`, `cas`, `getset`, `incr`, `decr`, `setby`, a script...), and `del` covers `del`, `delif`, `getdel` and `delby`. `setby` and `delby` send one event per key.
 - A key that expires sends nothing, and neither do `expire` and `persist`.
 - Only the changes made after the reply are sent. There is no way to get the ones missed while disconnected: after a reconnection, read the keys again.
 - It works on a replica too, with the writes it receives from its primary.

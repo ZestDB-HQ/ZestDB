@@ -3,7 +3,7 @@
 ZestDB is a sharded key-value store written in C++20. Each of its 32 shards has its own write-ahead log, append-only data segments, in-memory index and LRU cache, and the server answers over a length-prefixed TCP protocol (optionally TLS).
 
 - `get` / `set` / `del`, plus `setex`, `expire`, `ttl` and `persist` for keys that expire
-- Atomic `incr` / `decr`, `setnx`, `cas` and `delif`
+- Atomic `incr` / `decr`, `setnx`, `cas`, `delif`, `getdel` and `getset`
 - Pattern commands: `getby`, `setby`, `delby`, `count` and `keys` by exact key, prefix, suffix, substring or regex, with `lim`, and `after` to read `keys` and `getby` page by page
 - Change notifications: `observe` pushes every write or deletion of the matching keys to a client
 - Lua scripting: functions called in one round trip, and triggers that validate, transform or react to writes, in a sandbox

@@ -437,7 +437,7 @@ namespace Zest {
 
     ResultType ZestDB::logWrite(const std::string& key, const std::string& walCommand, ResultType result) {
         if (result.code == ResultType::Code::Success && !this->appendToWAL(key, walCommand)) {
-            return { ResultType::Code::WalWriteFailed, "", result.affectedRows };
+            return { ResultType::Code::WalWriteFailed, result.response, result.affectedRows }; // getdel: the only copy left of the value
         }
         return result;
     }
@@ -455,7 +455,7 @@ namespace Zest {
         return result;
     }
 
-    ResultType ZestDB::set(const std::string& key, const std::string& value, uint64_t expiresAt) {
+    ResultType ZestDB::set(const std::string& key, const std::string& value, uint64_t expiresAt, bool returnOld) {
         ResultType check = this->checkWrite(key, value);
         if (check.code != ResultType::Code::Success) {
             return check;
@@ -466,7 +466,7 @@ namespace Zest {
             return before;
         }
         std::unique_lock<std::mutex> order = this->shardManager->lockWrites(key);
-        ResultType result = this->shardManager->set(key, stored, expiresAt);
+        ResultType result = this->shardManager->set(key, stored, expiresAt, returnOld);
         result = this->logWrite(key, setCommand(key, stored, expiresAt), result);
         order.unlock();
         return this->afterWrite(TriggerEvent::Set, key, stored, result);
@@ -553,7 +553,7 @@ namespace Zest {
         return this->shardManager->getTTL(key);
     }
 
-    ResultType ZestDB::del(const std::string& key, const std::string* expected) {
+    ResultType ZestDB::del(const std::string& key, const std::string* expected, bool returnOld) {
         const bool enforce = !this->unchecked();
 
         if (enforce && this->settings.readOnly) {
@@ -572,7 +572,7 @@ namespace Zest {
             }
         }
         std::unique_lock<std::mutex> order = this->shardManager->lockWrites(key);
-        ResultType result = this->shardManager->del(key, expected);
+        ResultType result = this->shardManager->del(key, expected, returnOld);
         result = this->logWrite(key, std::format("d {}", key), result);
         order.unlock();
         return this->afterWrite(TriggerEvent::Del, key, "", result);

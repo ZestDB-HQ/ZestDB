@@ -34,9 +34,9 @@ namespace Zest {
         return this->shards[static_cast<size_t>(shardId)]->get(key);
     }
 
-    ResultType ShardManager::set(const std::string& key, const std::string& value, uint64_t expiresAt) {
+    ResultType ShardManager::set(const std::string& key, const std::string& value, uint64_t expiresAt, bool returnOld) {
         int shardId = this->getShardId(key);
-        return this->shards[static_cast<size_t>(shardId)]->set(key, value, expiresAt);
+        return this->shards[static_cast<size_t>(shardId)]->set(key, value, expiresAt, returnOld);
     }
 
     ResultType ShardManager::setnx(const std::string& key, const std::string& value, uint64_t expiresAt) {
@@ -64,9 +64,9 @@ namespace Zest {
         return this->shards[static_cast<size_t>(shardId)]->getTTL(key);
     }
 
-    ResultType ShardManager::del(const std::string& key, const std::string* expected) {
+    ResultType ShardManager::del(const std::string& key, const std::string* expected, bool returnOld) {
         int shardId = this->getShardId(key);
-        return this->shards[static_cast<size_t>(shardId)]->del(key, expected);
+        return this->shards[static_cast<size_t>(shardId)]->del(key, expected, returnOld);
     }
 
     ResultType ShardManager::getBy(ValidationRule& valid) {

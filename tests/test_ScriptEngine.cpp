@@ -298,9 +298,15 @@ TEST_CASE_METHOD(ScriptFixture, "triggers apply to every write command of their 
     REQUIRE(load("upper", R"lua(
         zest.register_trigger{ name = "upper", phase = "before", event = "set", mode = "sw", pattern = "up:",
             fn = function(key, value) return value:upper() end }
+        zest.register_trigger{ name = "keep", phase = "before", event = "del", mode = "eq", pattern = "up:kept",
+            fn = function(key) error("protected") end }
     )lua")
                 .code == ResultType::Code::Success);
 
+    REQUIRE(db->execCmd(R"(getset up:kept "a")").response.empty());
+    REQUIRE(db->execCmd(R"(getset up:kept "b")").response == "A");
+    REQUIRE(db->execCmd("getdel up:kept").code == ResultType::Code::TriggerRejected);
+    REQUIRE(db->execCmd("g up:kept").response == "B");
     REQUIRE(db->execCmd(R"(setex up:ttl 60 "a")").code == ResultType::Code::Success);
     REQUIRE(db->execCmd("g up:ttl").response == "A");
     REQUIRE(db->execCmd(R"(setnx up:nx "b")").code == ResultType::Code::Success);
@@ -461,6 +467,9 @@ TEST_CASE_METHOD(ScriptFixture, "the zest API maps to the database commands", "[
             assert(zest.delif("nx-ttl", "other") == false and zest.exists("nx-ttl"))
             assert(zest.delif("nx-ttl", "v") == true and not zest.exists("nx-ttl"))
             assert(zest.delif("nx-ttl", "v") == false)
+            assert(zest.getset("gs", "1") == nil and zest.getset("gs", "2", 60) == "1")
+            assert(zest.ttl("gs") > 0)
+            assert(zest.getdel("gs") == "2" and zest.getdel("gs") == nil)
             assert(zest.cas("a", "1", "3") == true)
             assert(zest.get("a") == "3")
             zest.set("t", "x", 60)

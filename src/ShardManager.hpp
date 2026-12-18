@@ -21,8 +21,8 @@ namespace Zest {
         ~ShardManager();
 
         ResultType get(const std::string& key);
-        ResultType set(const std::string& key, const std::string& value, uint64_t expiresAt = 0);
-        ResultType del(const std::string& key, const std::string* expected = nullptr);
+        ResultType set(const std::string& key, const std::string& value, uint64_t expiresAt = 0, bool returnOld = false);
+        ResultType del(const std::string& key, const std::string* expected = nullptr, bool returnOld = false);
 
         ResultType setTTL(const std::string& key, uint64_t expiresAt);
         ResultType getTTL(const std::string& key);

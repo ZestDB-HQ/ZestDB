@@ -22,7 +22,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 
 | Code | Name | Meaning |
 | ---: | --- | --- |
-| 0 | `Success` | The command succeeded. `response` holds the data it returns (value, `getby` results, `ttl`, `gcfg`, `help`), or is empty. `affectedRows` counts the entries read or modified. |
+| 0 | `Success` | The command succeeded. `response` holds the data it returns (value, previous value for `getdel` / `getset`, `getby` results, `ttl`, `gcfg`, `help`), or is empty. `affectedRows` counts the entries read or modified. |
 
 ## 1xx - Malformed command or request
 
@@ -93,7 +93,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | 500 | `InternalError` | The command raised an unexpected exception. |
 | 501 | `ReadFailed` | The value could not be read from its data segment, failed its checksum (corrupted on disk) or could not be decompressed. |
 | 502 | `WriteFailed` | The value could not be written to a data segment, or a script file could not be written or removed. |
-| 503 | `WalWriteFailed` | The write was applied but could not be logged in the WAL. |
+| 503 | `WalWriteFailed` | The write was applied but could not be logged in the WAL. For `getdel` / `getset`, `response` still holds the previous value. |
 | 504 | `ArchiveFailed` | `save` could not create the archive (or an archive or a restore is already in progress). |
 | 505 | `RestoreFailed` | `restore` could not extract or swap the files, or an archive or a restore is already in progress. The database keeps its previous data. |
 

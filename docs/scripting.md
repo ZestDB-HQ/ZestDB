@@ -64,6 +64,8 @@ While a file is being loaded, it may only call `register_function` and `register
 | `zest.setnx(key, value [, ttl])` | `true` if the key was created; `ttl` is a positive number of seconds |
 | `zest.cas(key, expected, value)` | `true` if the value was replaced |
 | `zest.delif(key, expected)` | `true` if the key held `expected` and was deleted |
+| `zest.getdel(key)` | The value of the deleted key, or `nil` if it did not exist |
+| `zest.getset(key, value [, ttl])` | The value it replaced, or `nil` if there was none; without `ttl`, the key has no TTL |
 | `zest.count([mode, pattern])` | The number of live keys |
 | `zest.keys([mode, pattern [, lim]])` | A table of keys, sorted; with `lim` (a positive number), the `lim` smallest ones |
 | `zest.call(name, ...)` | Runs the function `name`, which another script may have registered, as `call name ...` does: the arguments are converted with `tostring`, and the result is the response, a string (`""` for `nil`). An unknown function fails with code `602`. Calls nested more than 16 levels stop with `604`. |
@@ -94,8 +96,8 @@ Triggers run for these commands:
 | Command | `before` | `after` |
 | --- | --- | --- |
 | `s`, `setex`, `setexat` | ✓ | ✓ |
-| `setnx`, `cas` | ✓ | ✓ |
-| `del`, `delif` | ✓ | ✓ |
+| `setnx`, `cas`, `getset` | ✓ | ✓ |
+| `del`, `delif`, `getdel` | ✓ | ✓ |
 | `setby` / `delby` | ✓ (once per row) | ✓ (once per row) |
 | `zest.set` / `zest.del` from a script | ✓ | ✓ |
 | `incr` / `decr` | | ✓ (only `after`, since the value is computed under the shard lock) |

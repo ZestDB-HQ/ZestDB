@@ -2,12 +2,12 @@
 
 | Page | Content |
 | --- | --- |
-| [Commands](commands.md) | Every command, quoted values, TTL, atomic and pattern commands, `scfg` parameters |
+| [Commands](commands.md) | Every command, quoted values, TTL, atomic and pattern commands, observing keys, `scfg` parameters |
 | [Configuration](configuration.md) | `config.yaml` settings, users, roles and token hashes, replication |
-| [Network protocol](protocol.md) | Framing, authentication, replication link, response format, connection limits, TLS |
+| [Network protocol](protocol.md) | Framing, authentication, replication link, observe stream, response format, connection limits, TLS |
 | [Lua scripting](scripting.md) | Functions, triggers, the `zest` API, sandbox and limits |
 | [Return codes](return-codes.md) | Every response code and its meaning |
 | [Operations](operations.md) | Running the server, Docker, archives and restore, replication, HTTP monitoring, Prometheus metrics, logging |
-| [Architecture](architecture.md) | Layers, threads, sharding, storage, index, cache, WAL, replication, on-disk formats |
+| [Architecture](architecture.md) | Layers, threads, sharding, storage, index, cache, WAL, replication, observers, on-disk formats |
 | [Building and testing](building.md) | Requirements, dependencies, build on Linux and Windows, tests, CI, branches and rulesets, project structure |
 | [Benchmarks](benchmarks.md) | How to run the benchmarks, full results and analysis |

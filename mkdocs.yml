@@ -1,0 +1,56 @@
+site_name: ZestDB
+site_description: Documentation of ZestDB, a sharded key-value store with Lua scripting and replication
+site_url: https://zestdb-hq.github.io/ZestDB/
+repo_url: https://github.com/ZestDB-HQ/ZestDB
+repo_name: ZestDB-HQ/ZestDB
+
+theme:
+  name: material
+  font: false # no request to Google Fonts
+  icon:
+    logo: material/fruit-citrus
+  features:
+    - content.code.copy
+    - navigation.top
+    - search.highlight
+    - search.suggest
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo # yellow links are unreadable on white
+      accent: indigo
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: yellow
+      accent: amber
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+
+nav:
+  - Home: README.md
+  - Using ZestDB:
+      - Commands: commands.md
+      - Configuration: configuration.md
+      - Lua scripting: scripting.md
+      - Operations: operations.md
+      - Return codes: return-codes.md
+  - Network protocol: protocol.md
+  - Internals:
+      - Architecture: architecture.md
+      - Building and testing: building.md
+      - Benchmarks: benchmarks.md
+  - Clients:
+      - Python: https://github.com/ZestDB-HQ/zestdb-py
+      - JavaScript: https://github.com/ZestDB-HQ/zestdb-js
+
+markdown_extensions:
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - mdx_truly_sane_lists # lists nested with 2 spaces, as GitHub reads them
+  - toc:
+      permalink: true
+      slugify: !!python/object/apply:pymdownx.slugs.slugify { kwds: { case: lower } } # the same anchors as GitHub

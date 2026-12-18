@@ -1,6 +1,6 @@
 # ZestDB Benchmarks
 
-The scripts in [`benchmark/`](../benchmark/) (Python 3.11+) measure a running ZestDB server through the official Python client, [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py). Install it with `pip install -r benchmark/requirements.txt`.
+The scripts in [`benchmark/`](https://github.com/ZestDB-HQ/ZestDB/tree/main/benchmark) (Python 3.11+) measure a running ZestDB server through the official Python client, [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py). Install it with `pip install -r benchmark/requirements.txt`.
 
 - [Scripts](#scripts)
 - [Running a full benchmark](#running-a-full-benchmark)

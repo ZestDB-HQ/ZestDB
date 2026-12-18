@@ -43,6 +43,7 @@ A replica opens an ordinary session, authenticates as a user that has the `repli
 ```
 replicate <historyId> <fromSeq>
 ```
+
 - `historyId` is the history the replica last synced with (`-` for none), and `fromSeq` the sequence number of the first write it still needs.
 - The primary refuses the replica with code `310` if its address does not match `allowedReplicas`, and with code `311` if it is itself a replica. Any other user gets code `301`.
 - On success, the response is `{"mode":"stream"|"fullsync","historyId":"...","nextSeq":N}`:
@@ -59,6 +60,7 @@ In `stream` mode, the primary pushes frames on the link, right after the handsha
 4 bytes      frame length (network byte order)
 N bytes      events, each a 4-byte length followed by `<seq> <command>`
 ```
+
 - The events come in sequence order, from `fromSeq` on, up to 1024 per frame. The sequence numbers may skip a number, taken by a write whose WAL append failed.
 - The commands are the WAL records: the effect of each write (`s`, `setexat`, `expireat`, `persist`, `d`), with one record per key for `setby` / `delby`.
 - An empty frame (length `0`) is a heartbeat, sent every second when there is nothing else: a replica that gets nothing for a few seconds can take the link as dead.
@@ -68,6 +70,7 @@ N bytes      events, each a 4-byte length followed by `<seq> <command>`
 ## Full sync
 
 In `fullsync` mode, the primary first archives its database, as `save` does (a flush, then a zip, while writes wait), into `<ArchiveStoragePath>/.replication/`. It then sends:
+
 1. A frame holding one item, `<seq> snapshot <bytes>`: the archive's size, and the sequence number of the first write it does not hold.
 2. The `<bytes>` of the zip archive, raw, without framing.
 3. The replication stream from `<seq>` on, as in `stream` mode.
@@ -85,6 +88,7 @@ After a successful `observe` (see [observing keys](commands.md#observing-keys)),
 {"event":"set","key":"sensor:12","seq":1042,"value":"21.5"}
 {"event":"del","key":"sensor:12","seq":1043}
 ```
+
 - `seq` grows with each write, with gaps for the writes that do not match. It starts over when the server restarts.
 - `value` is always a string, even when it holds JSON (unlike the response of `get`). Bytes that are not valid UTF-8 are replaced, as in every response.
 - An empty line is a heartbeat, sent every second when there is nothing else: a client that gets nothing for a few seconds can take the link as dead.
@@ -98,6 +102,7 @@ Each command yields one JSON object:
 ```json
 {"affectedRows":1,"code":0,"response":"Bob"}
 ```
+
 - `code`: `0` on success, otherwise the error code. Every code is listed in [return codes](return-codes.md).
 - `response`: the data returned by the command (a string, or a JSON array/object for bulk operations); empty when the command returns no data, and on errors, except script errors, where it holds the error message.
 - `affectedRows`: number of affected entries.

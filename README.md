@@ -65,6 +65,8 @@ These results are from one run on a single machine, with client and server side 
 
 ## Documentation
 
+Also as a website with search: **<https://zestdb-hq.github.io/ZestDB/>**
+
 | | |
 | --- | --- |
 | [Commands](docs/commands.md) | Every command and its options |

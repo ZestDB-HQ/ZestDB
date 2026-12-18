@@ -195,6 +195,6 @@ The branch must be up to date with its target, and only merge commits are allowe
 │   ├── main.cpp                  # entry point, REPL, signal handling
 │   └── lib/                      # vendored third-party headers
 ├── tests/                        # Catch2 unit tests
-├── examples/                     # Lua scripts, Docker Compose examples (app, monitoring, replication, full)
+├── examples/                     # Lua scripts, Docker Compose examples (app, monitoring, replication, full), observe scripts
 └── benchmark/                    # Python benchmark scripts and results
 ```

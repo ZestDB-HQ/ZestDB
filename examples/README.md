@@ -4,6 +4,7 @@
 | --- | --- |
 | [`lua-scripts/`](lua-scripts/) | Lua functions and triggers for real cases: validation, audit, secondary index, bank transfers, rate limits, sessions, locks, and an API built from them with `zest.call` |
 | [`app/`](app/) | A FastAPI web app on ZestDB (a link shortener), with its Docker Compose file |
+| [`observe/`](observe/) | Two short Python scripts on `observe`: print the changes of some keys, and keep a local copy of them up to date |
 | [`monitoring/`](monitoring/) | ZestDB scraped by Prometheus, with a ready-made Grafana dashboard |
 | [`replication/`](replication/) | One primary and two replicas |
 | [`full/`](full/) | All of it together: a shop that uses almost every command, an admin panel that watches and queries the replicas, Prometheus and Grafana |
@@ -33,6 +34,24 @@ cd app
 pip install -r requirements.txt
 uvicorn main:app --reload        # ZEST_HOST, ZEST_PORT, ZEST_USER and ZEST_PASSWORD override the defaults
 ```
+
+## observe
+
+Python scripts (3.11+) for `observe`, through [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py). They need a server that has the command, on `127.0.0.1:7321` with the user `bob`/`bob` of the repository's [`config.yaml`](../config.yaml) (`ZEST_HOST`, `ZEST_PORT`, `ZEST_USER` and `ZEST_PASSWORD` override them).
+
+```bash
+cd observe
+pip install -r requirements.txt
+python watch.py sw config:       # prints each change of the keys starting with config:
+python mirror.py                 # answers from a local copy of the config: keys
+```
+
+Then change some keys from the server's REPL, such as `s config:theme "dark"`.
+
+- [`watch.py`](observe/watch.py): the basic loop. `--on set` or `--on del` keeps one kind of event.
+- [`mirror.py`](observe/mirror.py): a thread keeps a `dict` up to date, so reads cost no round trip. It observes before it reads the keys, and does both again after a lost connection, because the changes made meanwhile are not sent again.
+
+The admin panel of [`full/`](#full) shows the same thing in a web app.
 
 ## monitoring
 
@@ -86,6 +105,7 @@ The shop writes to the primary as `shop` (role `write`) and reads its catalog fr
 - **Shop:** accounts (`setnx`), sessions renewed on every page (`expire`), a cart of counters (`incr`, `decr`, `persist`, `delby`), sales that expire (`setex`, `ttl`). Orders go through [`shop.lua`](full/app/shop.lua): `call checkout` takes the stock of every line or of none, and its triggers check prices and sales, delete a product's keys with it, and audit each order.
 - **Admin panel** (`/admin`):
   - Replication: the state of each node, refreshed every second (role, link, `nextSeq`, lag). A test writes 1, 1000 or 10000 keys on the primary (or 1 key 20 times), then shows how long each replica took to catch up.
+  - A live feed of every change of the products, prices, stocks, sales and orders: one `observe` on the primary, sent on to each open page as server-sent events.
   - A console that sends any command to any node, as admin. A write on a replica gives code `312`.
   - A key browser by node and prefix (`keys`, `count`), with values and TTLs.
   - Products (`setnx`, `cas` on the price, `setexat`, `expireat`), orders (`setby`, `delby`), the database (`save`, `lsaves`, `restore`, `flush`, `reload`, `readOnly` through `scfg`), users (`user add`, `passwd`, `role`, `del`) and the script (`script load`, `unload`).

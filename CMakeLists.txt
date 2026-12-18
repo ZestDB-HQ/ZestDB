@@ -10,6 +10,13 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON) # compile_commands.json, read by clang-tidy
 
+# Reuses the objects of earlier builds when ccache is installed
+find_program(CCACHE_PROGRAM ccache)
+if(CCACHE_PROGRAM AND NOT MSVC)
+    set(CMAKE_C_COMPILER_LAUNCHER ${CCACHE_PROGRAM})
+    set(CMAKE_CXX_COMPILER_LAUNCHER ${CCACHE_PROGRAM})
+endif()
+
 # Debugging builds (GCC / Clang): ZESTDB_SANITIZE=address,undefined or thread, ZESTDB_COVERAGE=ON
 set(ZESTDB_SANITIZE "" CACHE STRING "Sanitizers to build with, e.g. address,undefined or thread")
 option(ZESTDB_COVERAGE "Instrument zestcore for code coverage (gcov)" OFF)
@@ -130,6 +137,8 @@ list(REMOVE_ITEM ZEST_SOURCES ${CMAKE_SOURCE_DIR}/src/main.cpp)
 
 add_library(zestcore STATIC ${ZEST_SOURCES})
 target_include_directories(zestcore PUBLIC src)
+# PUBLIC: it changes the layout of httplib's classes, so every file must agree on it
+target_compile_definitions(zestcore PUBLIC CPPHTTPLIB_OPENSSL_SUPPORT)
 if(ZESTDB_COVERAGE)
     if(MSVC)
         message(FATAL_ERROR "ZESTDB_COVERAGE needs GCC or Clang")

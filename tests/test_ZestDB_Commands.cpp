@@ -13,6 +13,7 @@
 
 #include "WAL.hpp"
 #include "ZestDB.hpp"
+#include "lib/httplib.hpp"
 #include "lib/json.hpp"
 
 using namespace Zest;

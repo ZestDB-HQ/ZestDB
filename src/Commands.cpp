@@ -20,7 +20,6 @@
 #include "Logger.hpp"
 #include "ZestDB.hpp"
 #include "lib/json.hpp"
-#include "lib/node.hpp"
 
 namespace Zest {
 

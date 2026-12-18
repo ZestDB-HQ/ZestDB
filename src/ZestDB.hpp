@@ -1,7 +1,5 @@
 #pragma once
 
-#define CPPHTTPLIB_OPENSSL_SUPPORT
-
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -18,7 +16,11 @@
 #include "Server.hpp"
 #include "Settings.hpp"
 #include "ShardManager.hpp"
-#include "lib/httplib.hpp"
+
+// lib/httplib.hpp takes seconds to compile: only the files that use the HTTP server include it
+namespace httplib {
+    class Server;
+}
 
 // Fixed at compile time: the shard of a key depends on it, so changing it makes an existing database unreadable
 #define NUM_SHARDS 32

@@ -28,8 +28,10 @@ make
 The resulting binary is placed in `bin/zestdb`. `make` is a thin wrapper around CMake; the equivalent direct commands are:
 ```bash
 cmake -S . -B build/Release -DCMAKE_BUILD_TYPE=Release
-cmake --build build/Release --parallel
+cmake --build build/Release --parallel 6
 ```
+
+`make` compiles 6 files at a time, each taking up to 1.5 GB of memory: set another number with `make JOBS=12`. When [ccache](https://ccache.dev) is installed, CMake uses it (except with MSVC), so a file that did not change is not compiled again after a `make clean` or a branch switch. If you install it later, configure again: `cmake -S . -B build/Release`.
 
 Debug build:
 ```bash

@@ -8,6 +8,7 @@
 
 #include "Logger.hpp"
 #include "ZestDB.hpp"
+#include "lib/httplib.hpp"
 
 /// Demo load started by `zestdb pop`: writes one million keys (`key_<i>` = `val_<i>`) and logs how long it took.
 void populate(Zest::ZestDB* db) {

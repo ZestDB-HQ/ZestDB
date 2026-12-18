@@ -21,8 +21,8 @@
 
 #include "IndexManager.hpp"
 #include "Logger.hpp"
+#include "lib/httplib.hpp"
 #include "lib/json.hpp"
-#include "lib/node.hpp"
 
 namespace Zest {
 

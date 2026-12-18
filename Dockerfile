@@ -8,7 +8,7 @@ WORKDIR /src
 COPY CMakeLists.txt ./
 COPY src ./src
 RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DZESTDB_BUILD_TESTS=OFF \
-    && cmake --build build --target zestdb --parallel
+    && cmake --build build --target zestdb --parallel 6
 
 FROM ubuntu:26.04
 

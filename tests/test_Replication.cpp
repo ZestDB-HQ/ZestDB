@@ -107,6 +107,20 @@ TEST_CASE("A replica follows its primary across restarts of both", "[replication
         CHECK(replica.eventuallyHas("a", "one"));
         CHECK(replica.eventuallyHas("b", "two"));
 
+        // The writes a replica applies reach its own observers
+        replica.db->startReplicationLog();
+        const uint64_t from = replica.db->getReplicationLog().nextSeq();
+        REQUIRE(primary.db->execCmd(R"(s observed "v")").code == ResultType::Code::Success);
+        CHECK(replica.eventuallyHas("observed", "v"));
+        std::vector<ReplicationEvent> events;
+        // Readable a moment before it is logged
+        for (int i = 0; i < 100 && events.empty(); i++) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            REQUIRE(replica.db->getReplicationLog().since(from, events, 10));
+        }
+        REQUIRE(events.size() == 1);
+        CHECK(events[0].cmd == R"(s observed "v")");
+
         REQUIRE(primary.db->execCmd("d a").code == ResultType::Code::Success);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
         while (replica.db->execCmd("g a").code != ResultType::Code::KeyNotFound && std::chrono::steady_clock::now() < deadline) {
@@ -190,8 +204,14 @@ TEST_CASE("info and /metrics show the replication state", "[replication][e2e]") 
         REQUIRE(primary.db->execCmd(R"(s a "one")").code == ResultType::Code::Success);
         CHECK(replica.eventuallyHas("a", "one"));
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-        // The replica saves its position just after it restores the snapshot that holds `a`
-        while ((info(primary).at("replicas") != 1 || info(replica).at("nextSeq") != info(primary).at("nextSeq")) && std::chrono::steady_clock::now() < deadline) {
+        while (info(primary).at("replicas") != 1 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        // Streamed, not in the snapshot: the replica logs it in its own WAL, whose counter both nodes share in this process
+        REQUIRE(primary.db->execCmd(R"(s b "two")").code == ResultType::Code::Success);
+        CHECK(replica.eventuallyHas("b", "two"));
+        // The replica saves its position just after it applies the write
+        while (info(replica).at("nextSeq") != info(primary).at("nextSeq") && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
 

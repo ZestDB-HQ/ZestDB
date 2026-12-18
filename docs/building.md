@@ -28,8 +28,10 @@ make
 The resulting binary is placed in `bin/zestdb`. `make` is a thin wrapper around CMake; the equivalent direct commands are:
 ```bash
 cmake -S . -B build/Release -DCMAKE_BUILD_TYPE=Release
-cmake --build build/Release --parallel
+cmake --build build/Release --parallel 6
 ```
+
+`make` compiles 6 files at a time, each taking up to 1.5 GB of memory: set another number with `make JOBS=12`. When [ccache](https://ccache.dev) is installed, CMake uses it (except with MSVC), so a file that did not change is not compiled again after a `make clean` or a branch switch. If you install it later, configure again: `cmake -S . -B build/Release`.
 
 Debug build:
 ```bash
@@ -68,7 +70,7 @@ The project ships a test suite built with Catch2, covering every subsystem:
 | Performance monitoring | `tests/test_PerfMonitoring.cpp` |
 | Logger | `tests/test_Logger.cpp` |
 | Server protocol | `tests/test_Server_Protocol.cpp` |
-| Server sessions (auth, limits, the primary's replication stream) | `tests/test_Server_Session.cpp` |
+| Server sessions (auth, limits, the primary's replication stream, `observe`) | `tests/test_Server_Session.cpp` |
 | ZestDB commands | `tests/test_ZestDB_Commands.cpp` |
 | ZestDB utilities | `tests/test_ZestDB_Utils.cpp` |
 | ZestDB validation | `tests/test_ZestDB_Validation.cpp` |
@@ -109,11 +111,11 @@ clang-tidy -p build/Release --extra-arg=-Wno-unknown-warning-option src/*.cpp
 `ZESTDB_SANITIZE` builds everything, dependencies included, with the given sanitizers; the first error stops the test run.
 ```bash
 cmake -S . -B build/asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DZESTDB_SANITIZE=address,undefined
-cmake --build build/asan --parallel && ./build/asan/zestdb_tests
+cmake --build build/asan --parallel 6 && ./build/asan/zestdb_tests
 ```
 ```bash
 cmake -S . -B build/tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DZESTDB_SANITIZE=thread
-cmake --build build/tsan --parallel && TSAN_OPTIONS=halt_on_error=1 ./build/tsan/zestdb_tests
+cmake --build build/tsan --parallel 6 && TSAN_OPTIONS=halt_on_error=1 ./build/tsan/zestdb_tests
 ```
 On a recent kernel, TSan may stop with `unexpected memory mapping`: run `sudo sysctl vm.mmap_rnd_bits=28` first.
 
@@ -121,7 +123,7 @@ On a recent kernel, TSan may stop with `unexpected memory mapping`: run `sudo sy
 
 ```bash
 cmake -S . -B build/coverage -DCMAKE_BUILD_TYPE=Debug -DZESTDB_COVERAGE=ON
-cmake --build build/coverage --parallel && (cd build/coverage && ./zestdb_tests)
+cmake --build build/coverage --parallel 6 && (cd build/coverage && ./zestdb_tests)
 gcovr --root . --filter src/ --exclude src/lib/ --gcov-ignore-errors=no_working_dir_found --gcov-ignore-parse-errors=negative_hits.warn_once_per_file --html-details coverage/index.html build/coverage
 ```
 In CI, the summary is shown on the run's page and the HTML report is attached as the `coverage` artifact. There is no minimum.
@@ -173,10 +175,10 @@ The branch must be up to date with its target, and only merge commits are allowe
 │   ├── Auth.cpp                  # tokens, roles, lockout, address filter
 │   ├── Metrics.cpp               # Prometheus metrics served at /metrics
 │   ├── RateLimiter.{hpp,cpp}     # per-user token buckets (rate and bandwidth limits)
-│   ├── ReplicationLog.{hpp,cpp}  # primary: in-memory history of writes for the replicas
+│   ├── ReplicationLog.{hpp,cpp}  # in-memory history of writes for the replicas and observers
 │   ├── Replicator.{hpp,cpp}      # replica: link to the primary, full sync, stream
 │   ├── ScriptEngine.{hpp,cpp}    # Lua scripts, functions and triggers
-│   ├── Server.{hpp,cpp}          # Asio TCP/SSL server and protocol
+│   ├── Server.{hpp,cpp}          # Asio TCP/SSL server, protocol and observers
 │   ├── Settings.hpp              # settings, result codes, validation rules
 │   ├── ShardManager.{hpp,cpp}    # shard routing and parallel bulk ops
 │   ├── Shard.{hpp,cpp}           # per-shard storage engine + compactor
@@ -193,6 +195,6 @@ The branch must be up to date with its target, and only merge commits are allowe
 │   ├── main.cpp                  # entry point, REPL, signal handling
 │   └── lib/                      # vendored third-party headers
 ├── tests/                        # Catch2 unit tests
-├── examples/                     # Lua scripts, Docker Compose examples (app, monitoring, replication, full)
+├── examples/                     # Lua scripts, Docker Compose examples (app, monitoring, replication, full), observe scripts
 └── benchmark/                    # Python benchmark scripts and results
 ```

@@ -96,7 +96,7 @@ jobs:
     - name: configure
       run: cmake -S . -B build/${{ matrix.name }} -DCMAKE_BUILD_TYPE=RelWithDebInfo -DZESTDB_SANITIZE=${{ matrix.sanitizers }}
     - name: build
-      run: cmake --build build/${{ matrix.name }} --parallel
+      run: cmake --build build/${{ matrix.name }} --parallel 6
     - name: run tests
       working-directory: build/${{ matrix.name }}
       env:
@@ -121,7 +121,7 @@ jobs:
     - name: configure
       run: cmake -S . -B build/coverage -DCMAKE_BUILD_TYPE=Debug -DZESTDB_COVERAGE=ON
     - name: build
-      run: cmake --build build/coverage --parallel
+      run: cmake --build build/coverage --parallel 6
     - name: run tests
       working-directory: build/coverage
       run: ./zestdb_tests

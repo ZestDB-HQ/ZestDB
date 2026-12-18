@@ -3,11 +3,13 @@
 - The catalog is read from the replicas (role `read`), the cart, orders and accounts from the primary (role `write`).
 - The checkout is a Lua function (`call checkout`), and triggers guard prices and discounts (see shop.lua).
 - The admin panel (role `admin`) shows the replicas, runs commands on any node, measures how fast a write reaches the
-  replicas, and manages products, orders, archives, settings, users and scripts.
+  replicas, and manages products, orders, archives, settings, users and scripts. Its live feed comes from `observe`.
 """
+import asyncio
 import dataclasses
 import hashlib
 import itertools
+import json
 import os
 import re
 import secrets
@@ -20,9 +22,10 @@ from typing import Any, TypedDict
 from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
+from zestdb import ConnectionError as ZestConnectionError
 from zestdb import FunctionNotFoundError, Match, ScriptingError, ZestError
 
 from zest import Node, trace
@@ -122,11 +125,34 @@ def seed() -> None:
     shop.setnx("account:admin", {"salt": salt, "hash": digest, "admin": True})
 
 
+# The keys of the live feed. Never `.*`: it would send the sessions and the password hashes to the browser
+LIVE_KEYS = "(product|price|stock|sale|order|status):.*"
+live_pages: set[asyncio.Queue[str]] = set()  # one queue per open live feed
+
+
+def publish(message: str) -> None:
+    for page in live_pages:
+        if not page.full():  # a browser that reads too slowly misses events
+            page.put_nowait(message)
+
+
+def follow_changes(loop: asyncio.AbstractEventLoop) -> None:
+    """Runs in a thread: one observer on the primary feeds every page."""
+    while True:
+        try:
+            with shop.observe(Match.REGEX, LIVE_KEYS) as stream:
+                for event in stream:
+                    loop.call_soon_threadsafe(publish, json.dumps(dataclasses.asdict(event)))
+        except ZestConnectionError:
+            time.sleep(1)  # the primary restarted or was restored
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     wait_for_primary()
     load_script()
     seed()
+    threading.Thread(target=follow_changes, args=(asyncio.get_running_loop(),), daemon=True).start()
     yield
 
 
@@ -482,6 +508,21 @@ def api_console(body: ConsoleCommand, _: SessionUser = Depends(require_admin)) -
     reply = admins[body.node].execute_command(body.command)
     return {"code": int(reply.code), "response": reply.response, "affectedRows": reply.affected_rows,
             "node": body.node, "ms": round((time.perf_counter() - start) * 1000, 2)}
+
+
+@app.get("/admin/api/live")
+async def api_live(_: SessionUser = Depends(require_admin)) -> StreamingResponse:
+    """The changes of the shop's keys, as server-sent events."""
+    async def messages() -> AsyncIterator[str]:
+        page: asyncio.Queue[str] = asyncio.Queue(maxsize=1000)
+        live_pages.add(page)
+        try:
+            yield ": connected\n\n"
+            while True:
+                yield f"data: {await page.get()}\n\n"
+        finally:
+            live_pages.discard(page)
+    return StreamingResponse(messages(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/admin/api/keys")

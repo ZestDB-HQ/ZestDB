@@ -33,9 +33,9 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | 102 | `MissingKey` | The command needs a key. |
 | 103 | `MissingValue` | The command needs a value (or `script load` needs the code). |
 | 104 | `MissingPattern` | `delby` needs a mode and a pattern; `count` / `keys` got a mode without a pattern. |
-| 105 | `MissingArguments` | Not enough arguments (`getby`, `expire`, `scfg`, `restore`, `script`, `call`...). |
-| 106 | `InvalidMode` | `delby` mode is not `re`, `sw`, `ct` or `ew`. |
-| 107 | `InvalidRegex` | `getby` / `setby` / `count` / `keys`: invalid mode, or regex invalid, too complex or using back-references. |
+| 105 | `MissingArguments` | Not enough arguments (`getby`, `observe`, `expire`, `scfg`, `restore`, `script`, `call`...). |
+| 106 | `InvalidMode` | `delby` mode is not `re`, `eq`, `sw`, `ct` or `ew`; `observe`: something other than `on set` or `on del` follows the pattern. |
+| 107 | `InvalidRegex` | `getby` / `setby` / `count` / `keys` / `observe`: invalid mode, or regex invalid, too complex or using back-references. |
 | 108 | `InvalidLimit` | `lim` is not followed by a whole number. |
 | 109 | `InvalidTtl` | The TTL is not a positive integer (`setex`, `expire`, `setexat`, `expireat`). |
 | 110 | `MalformedBatch` | A command length in the batch frame does not match its content. |

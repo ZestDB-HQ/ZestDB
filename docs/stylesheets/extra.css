@@ -1,0 +1,4 @@
+/* Without a logo of its own, the theme shows a default icon next to the site name */
+.md-logo {
+  display: none !important;
+}

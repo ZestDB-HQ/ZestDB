@@ -126,7 +126,7 @@ observe re sensor:\d+ on del   # every deletion
 ```
 
 - It needs the `read` role and a client connection: the console and the scripts cannot run it. The connection then only receives events (see [the protocol](protocol.md#observe-stream) for their format), so use a separate one for other commands. `client.observe()` does it in [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py) and [zestdb-js](https://github.com/ZestDB-HQ/zestdb-js), from version 0.3.0 ([examples](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples/observe)).
-- `set` covers every command that writes a value (`set`, `setex`, `setnx`, `cas`, `incr`, `decr`, `setby`, a script...), and `del` covers `del` and `delby`. `setby` and `delby` send one event per key.
+- `set` covers every command that writes a value (`set`, `setex`, `setnx`, `cas`, `incr`, `decr`, `setby`, a script...), and `del` covers `del`, `delif` and `delby`. `setby` and `delby` send one event per key.
 - A key that expires sends nothing, and neither do `expire` and `persist`.
 - Only the changes made after the reply are sent. There is no way to get the ones missed while disconnected: after a reconnection, read the keys again.
 - It works on a replica too, with the writes it receives from its primary.

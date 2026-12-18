@@ -75,11 +75,12 @@ The project ships a test suite built with Catch2, covering every subsystem:
 | ZestDB utilities | `tests/test_ZestDB_Utils.cpp` |
 | ZestDB validation | `tests/test_ZestDB_Validation.cpp` |
 | Lua scripting, including every file of `examples/lua-scripts/` | `tests/test_ScriptEngine.cpp` |
+| Stopping the real server: `SIGTERM`, `quit`, end of input (not on Windows) | `tests/shutdown.sh` |
 
 ```bash
 make tests
 ```
-All test files are compiled into a single executable, `build/Release/zestdb_tests` (`build/Debug/` with `DEBUG=1`), and `make tests` runs each test case through `ctest`. To run a subset directly, use Catch2 tags or names:
+All the C++ test files are compiled into a single executable, `build/Release/zestdb_tests` (`build/Debug/` with `DEBUG=1`), and `make tests` runs each test case through `ctest`. To run a subset directly, use Catch2 tags or names:
 ```bash
 ./build/Release/zestdb_tests "[shard]"
 ```

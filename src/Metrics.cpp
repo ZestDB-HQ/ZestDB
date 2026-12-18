@@ -6,7 +6,6 @@
 #include <string>
 #include <string_view>
 
-#include "WAL.hpp"
 #include "ZestDB.hpp"
 #include "lib/json.hpp"
 
@@ -97,7 +96,7 @@ namespace Zest {
                 { "role", "replica" }, { "primary", std::format("{}:{}", this->settings.replication.primaryHost, this->settings.replication.primaryPort) }, { "connected", this->replicator->connected() }, { "nextSeq", this->replicator->nextSeq() }
             };
         } else {
-            out["replication"] = { { "role", "primary" }, { "historyId", this->getHistoryId() }, { "nextSeq", WAL::nextSequence() }, { "replicas", this->replicationLog->replicaCount() } };
+            out["replication"] = { { "role", "primary" }, { "historyId", this->getHistoryId() }, { "nextSeq", this->primaryNextSeq() }, { "replicas", this->replicationLog->replicaCount() } };
         }
 
         return { ResultType::Code::Success, out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), 1 };
@@ -162,7 +161,7 @@ namespace Zest {
         std::format_to(std::back_inserter(out), "zestdb_connections {}\n", this->socket ? this->socket->connections() : 0);
 
         family(out, "zestdb_replication_next_seq", "gauge", "On a primary, the sequence number of its next write; on a replica, of the next write it expects from its primary.");
-        std::format_to(std::back_inserter(out), "zestdb_replication_next_seq {}\n", this->replicator ? this->replicator->nextSeq() : WAL::nextSequence());
+        std::format_to(std::back_inserter(out), "zestdb_replication_next_seq {}\n", this->replicator ? this->replicator->nextSeq() : this->primaryNextSeq());
         if (this->replicator) {
             family(out, "zestdb_replication_connected", "gauge", "1 while the replica's link to its primary is up, 0 otherwise.");
             std::format_to(std::back_inserter(out), "zestdb_replication_connected {}\n", this->replicator->connected() ? 1 : 0);

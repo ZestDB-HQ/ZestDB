@@ -204,8 +204,14 @@ TEST_CASE("info and /metrics show the replication state", "[replication][e2e]") 
         REQUIRE(primary.db->execCmd(R"(s a "one")").code == ResultType::Code::Success);
         CHECK(replica.eventuallyHas("a", "one"));
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-        // The replica saves its position just after it restores the snapshot that holds `a`
-        while ((info(primary).at("replicas") != 1 || info(replica).at("nextSeq") != info(primary).at("nextSeq")) && std::chrono::steady_clock::now() < deadline) {
+        while (info(primary).at("replicas") != 1 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        // Streamed, not in the snapshot: the replica logs it in its own WAL, whose counter both nodes share in this process
+        REQUIRE(primary.db->execCmd(R"(s b "two")").code == ResultType::Code::Success);
+        CHECK(replica.eventuallyHas("b", "two"));
+        // The replica saves its position just after it applies the write
+        while (info(replica).at("nextSeq") != info(primary).at("nextSeq") && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
 

@@ -16,6 +16,7 @@
 #include "Server.hpp"
 #include "Settings.hpp"
 #include "ShardManager.hpp"
+#include "WAL.hpp"
 
 // lib/httplib.hpp takes seconds to compile: only the files that use the HTTP server include it
 namespace httplib {
@@ -191,6 +192,12 @@ namespace Zest {
 
         ReplicationLog& getReplicationLog() {
             return *this->replicationLog;
+        }
+
+        /// On a primary, the sequence number of its next write, as its replicas count it. The WAL's own counter is only
+        /// right until the log starts: it also counts failed WAL writes, and any other ZestDB of the same process.
+        uint64_t primaryNextSeq() const {
+            return this->replicationLog->active() ? this->replicationLog->nextSeq() : WAL::nextSequence();
         }
 
         /// Random id of the current history of writes: sequence numbers only mean something within one history id.

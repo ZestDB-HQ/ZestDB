@@ -50,7 +50,7 @@ Each entry of `users` has a `user`, a `role` and a `tokenHash`:
 
 | Role | Allowed commands |
 | --- | --- |
-| `read` | `get`, `getby`, `ttl`, `exists`, `count`, `keys`, `help` |
+| `read` | `get`, `getby`, `ttl`, `exists`, `count`, `keys`, `observe`, `help` |
 | `write` (the default) | `read` + `set`, `del`, `setby`, `delby`, `setex`, `setexat`, `expire`, `expireat`, `persist`, `incr`, `decr`, `setnx`, `cas`, `call` |
 | `admin` | `write` + `flush`, `reload`, `scfg`, `gcfg`, `save`, `restore`, `lsaves`, `script` |
 | `replica` | None: only the `replicate` handshake of a replica (see [replication](#replication)) |
@@ -117,7 +117,7 @@ replication:
 | `user` / `password` | | Replica only, required: the primary's user it logs in as. |
 | `primaryCA` | "" | Replica only: with `useSSL`, the primary's certificate is checked against this CA file, host name included. Unset, the certificate is not checked, and a warning is logged. |
 | `allowedReplicas` | ".*" | Primary only: a regex the replicas' IP addresses must match (code `310` otherwise). |
-| `historySize` | 100000 | Primary only: how many writes it keeps in memory for the replicas that reconnect. A replica further behind gets a full sync. |
+| `historySize` | 100000 | How many writes are kept in memory for the replicas that reconnect (a replica further behind gets a full sync) and for [`observe`](commands.md#observing-keys), on a replica too. |
 
 - The block is read at startup only: a `reload` that changes it fails with code `402`.
 - The link uses TLS when `useSSL` is set, on both sides.

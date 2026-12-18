@@ -69,7 +69,7 @@ While a file is being loaded, it may only call `register_function` and `register
 | `zest.caller()` | The client that sent the command, as `{ user = "bob", role = "write" }`, or `nil` for a write the server makes on its own. Commands typed in the server's REPL come from `{ user = "ZestLocalAdmin", role = "admin" }`. It cannot be called while loading. |
 | `zest.log(message [, level])` / `print(...)` | Writes to the server log. The `level` is `debug`, `info` (default), `warning` or `error`; `print` logs at info. |
 
-`mode` and `pattern` take the same modes as `getby`: `sw`, `ct`, `ew` or `re`.
+`mode` and `pattern` take the same modes as `getby`: `eq`, `sw`, `ct`, `ew` or `re`.
 
 A failed call (read-only mode, invalid key, value too large, rejected by a trigger...) raises a Lua error whose message is `the command failed with code <code>: <details>`. You can catch it with `pcall`.
 

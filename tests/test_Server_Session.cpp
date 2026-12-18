@@ -597,6 +597,38 @@ public:
         return events;
     }
 
+    /// The next line an observer gets (empty for a heartbeat), or nullopt if none came within `timeout` or the link closed.
+    std::optional<std::string> line(std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
+        while (pending.find('\n') == std::string::npos) {
+            if (!fill(pending.size() + 1, timeout)) {
+                return std::nullopt;
+            }
+        }
+        std::string text = pending.substr(0, pending.find('\n'));
+        pending.erase(0, text.size() + 1);
+        return text;
+    }
+
+    /// The next event of an observer, skipping the heartbeats.
+    nlohmann::json event() {
+        std::optional<std::string> text;
+        do {
+            text = line();
+            REQUIRE(text.has_value());
+        } while (text->empty());
+        return nlohmann::json::parse(*text);
+    }
+
+    /// True once the server closes the link, whatever it sends before.
+    bool closes() {
+        for (int lines = 0; lines < 100000; lines++) {
+            if (!line()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// The next `n` raw bytes (the snapshot of a full sync).
     std::string raw(size_t n) {
         REQUIRE(fill(n, std::chrono::seconds(10)));
@@ -776,4 +808,103 @@ TEST_CASE_METHOD(SessionFixture, "A restore on the primary starts a new history 
         closed = !r.nextFrame(std::chrono::seconds(3)).has_value();
     }
     REQUIRE(closed);
+}
+
+/// A client logged in with the read role, observing `what`.
+static void startObserving(ReplicaClient& c, const std::string& what) {
+    REQUIRE(c.request("Authorization: reader." + sha256("readerr")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(c.request("observe " + what).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+}
+
+TEST_CASE_METHOD(SessionFixture, "An observer gets the writes of the matching keys, in order", "[session][observe]") {
+    REQUIRE(db->execCmd(R"(s s:0 "before")").code == ResultType::Code::Success);
+    ReplicaClient all;
+    startObserving(all, "sw s:");
+    ReplicaClient dels;
+    startObserving(dels, "eq s:2 on del");
+
+    for (const char* cmd : { R"(s s:1 "1")", R"(s other "x")", "incr s:1 4", R"(setex s:2 100 "b")", "expire s:1 50", R"(cas s:1 "5" "6")", R"(sb sw s:1 "z")", "db eq s:2", "d missing" }) {
+        db->execCmd(cmd);
+    }
+    uint64_t last = 0;
+    for (const auto& [key, value] : std::vector<std::pair<std::string, std::string>>{ { "s:1", "1" }, { "s:1", "5" }, { "s:2", "b" }, { "s:1", "6" }, { "s:1", "z" } }) {
+        const auto e = all.event();
+        REQUIRE(e["event"] == "set");
+        REQUIRE(e["key"] == key);
+        REQUIRE(e["value"] == value);
+        REQUIRE(e["seq"] > last);
+        last = e["seq"];
+    }
+    const auto deleted = all.event();
+    REQUIRE(deleted["event"] == "del");
+    REQUIRE(deleted["key"] == "s:2");
+    REQUIRE_FALSE(deleted.contains("value"));
+    REQUIRE(dels.event() == deleted);
+
+    // Not replicas: `info` must not count them as such
+    REQUIRE(nlohmann::json::parse(db->execCmd("info").response)["replication"]["replicas"] == 0);
+}
+
+TEST_CASE_METHOD(SessionFixture, "An observer finds its key among thousands of other writes", "[session][observe]") {
+    ReplicaClient c;
+    startObserving(c, "eq wanted");
+    for (int i = 0; i < 4000; i++) {
+        REQUIRE(db->execCmd(std::format(R"(s k{} "v")", i), Role::Write, false).code == ResultType::Code::Success);
+    }
+    REQUIRE(db->execCmd(R"(s wanted "v")", Role::Write, false).code == ResultType::Code::Success);
+    REQUIRE(c.event()["key"] == "wanted");
+}
+
+TEST_CASE_METHOD(SessionFixture, "An idle observer gets empty lines, outlives IdleTimeout and may send nothing", "[session][observe]") {
+    ReplicaClient c;
+    startObserving(c, "sw k");
+    for (int i = 0; i < 4; i++) { // IdleTimeout is 2 s
+        REQUIRE(c.line() == "");
+    }
+    REQUIRE(db->execCmd(R"(s k "v")").code == ResultType::Code::Success);
+    REQUIRE(c.event()["key"] == "k");
+    asio::write(c.sock, asio::buffer(be32(7) + be32(3) + "g k"));
+    REQUIRE(c.closes());
+}
+
+TEST_CASE_METHOD(SessionFixture, "observe is refused without a valid pattern, for a replica, or twice", "[session][observe]") {
+    Client reader;
+    REQUIRE(reader.send("Authorization: reader." + sha256("readerr")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(reader.send("observe").find(codeOf(ResultType::Code::MissingArguments)) != std::string::npos);
+    REQUIRE(reader.send("observe re (").find(codeOf(ResultType::Code::InvalidRegex)) != std::string::npos);
+    REQUIRE_FALSE(db->getReplicationLog().active());
+    REQUIRE(reader.send("count").find(codeOf(ResultType::Code::Success)) != std::string::npos); // still an ordinary session
+    const std::string twice = reader.sendBatch({ "observe sw a", "observe sw b" });
+    REQUIRE(twice.find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(twice.find(codeOf(ResultType::Code::PermissionDenied)) != std::string::npos);
+
+    Client repl;
+    REQUIRE(repl.send("Authorization: repl." + sha256("replp")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(repl.send("observe sw a").find(codeOf(ResultType::Code::PermissionDenied)) != std::string::npos);
+}
+
+TEST_CASE_METHOD(SessionFixture, "An observer that falls more than historySize writes behind is disconnected", "[session][observe]") {
+    ReplicaClient c;
+    startObserving(c, "sw big");
+    const std::string value(9000, 'x');
+    for (int i = 0; i < 7000; i++) {
+        REQUIRE(db->execCmd(std::format(R"(s big{} "{}")", i, value), Role::Write, false).code == ResultType::Code::Success);
+    }
+    REQUIRE(c.closes());
+}
+
+TEST_CASE_METHOD(SessionFixture, "A restore and a deleted user close the observers", "[session][observe]") {
+    ReplicaClient c;
+    startObserving(c, "sw k");
+    REQUIRE(db->execCmd("save", Role::Admin).code == ResultType::Code::Success);
+    const std::string zipname = nlohmann::json::parse(db->execCmd("lsaves", Role::Admin).response).at(0);
+    REQUIRE(db->execCmd("restore " + zipname, Role::Admin).code == ResultType::Code::Success);
+    REQUIRE(c.closes());
+
+    ReplicaClient again;
+    startObserving(again, "sw k");
+    REQUIRE(db->execCmd(R"(s k "v")").code == ResultType::Code::Success);
+    REQUIRE(again.event()["key"] == "k");
+    REQUIRE(db->execCmd("user del reader", Role::Admin).code == ResultType::Code::Success);
+    REQUIRE(again.closes());
 }

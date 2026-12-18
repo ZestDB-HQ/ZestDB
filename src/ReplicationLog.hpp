@@ -17,9 +17,9 @@ namespace Zest {
         std::string cmd;
     };
 
-    /// The last `capacity` writes of the primary, shared by every replica sender, which each keep their own cursor.
+    /// The last `capacity` writes, shared by every replica sender and observer, which each keep their own cursor.
     ///
-    /// Inactive (and free) until a replica needs it. Once active, every WAL record is kept here too, in sequence
+    /// Inactive (and free) until a replica or an observer needs it. Once active, every WAL record is kept here too, in sequence
     /// order: the caller holds lock() from the numbering of the record to push().
     class ReplicationLog {
     public:
@@ -51,10 +51,10 @@ namespace Zest {
         uint64_t nextSeq();
 
         /// Registers `wake`, called after each new event (it must only schedule work, not do it). @return its id.
-        uint64_t subscribe(std::function<void()> wake);
+        uint64_t subscribe(std::function<void()> wake, bool replica = true);
         void unsubscribe(uint64_t id);
-        /// The replicas streaming from this log.
-        size_t subscriberCount();
+        /// The replicas streaming from this log (the observers are not counted).
+        size_t replicaCount();
         /// Calls every subscriber; ZestDB calls it after push(), once lock() is released.
         void notify();
 
@@ -66,8 +66,13 @@ namespace Zest {
         uint64_t horizon = 0;                // every successful write numbered from here on is in `events`
         uint64_t next = 0;                   // one past the last kept event, or `horizon`
 
+        struct Subscriber {
+            std::function<void()> wake;
+            bool replica;
+        };
+
         std::mutex subscribersMtx;
-        std::unordered_map<uint64_t, std::function<void()>> subscribers;
+        std::unordered_map<uint64_t, Subscriber> subscribers;
         uint64_t nextSubscriber = 1;
     };
 

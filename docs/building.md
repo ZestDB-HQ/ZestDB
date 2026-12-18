@@ -68,7 +68,7 @@ The project ships a test suite built with Catch2, covering every subsystem:
 | Performance monitoring | `tests/test_PerfMonitoring.cpp` |
 | Logger | `tests/test_Logger.cpp` |
 | Server protocol | `tests/test_Server_Protocol.cpp` |
-| Server sessions (auth, limits, the primary's replication stream) | `tests/test_Server_Session.cpp` |
+| Server sessions (auth, limits, the primary's replication stream, `observe`) | `tests/test_Server_Session.cpp` |
 | ZestDB commands | `tests/test_ZestDB_Commands.cpp` |
 | ZestDB utilities | `tests/test_ZestDB_Utils.cpp` |
 | ZestDB validation | `tests/test_ZestDB_Validation.cpp` |

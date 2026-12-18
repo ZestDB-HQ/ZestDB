@@ -57,7 +57,7 @@ To add a replica (see [configuration](configuration.md#replication)):
 Then:
 - `info` shows the state of each side, and `/metrics` shows `zestdb_replication_next_seq`, `zestdb_replicas` and `zestdb_replication_connected`. A replica's lag is its primary's `zestdb_replication_next_seq` minus its own.
 - A replica that loses its primary keeps serving reads and retries every 1 to 30 seconds. It resumes the stream if the primary still holds the writes it missed. Otherwise, or if the primary restarted, it gets a full sync.
-- A `restore` on the primary closes every replication link: each replica then gets a full sync.
+- A `restore` on the primary closes every replication link: each replica then gets a full sync. The `observe` connections are closed too, on both sides.
 - There is no automatic failover. To promote a replica, stop the primary, set `role: primary` on the replica (or remove its `replication` block), restart it, and point the other replicas and the clients to it. The other replicas then get a full sync.
 - Writes acknowledged by the primary but not yet sent are lost if the primary is lost: replication is asynchronous.
 

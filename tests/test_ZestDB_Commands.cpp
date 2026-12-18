@@ -1610,6 +1610,57 @@ TEST_CASE("ZestDB keeps its writes for the replicas once the replication log is 
     REQUIRE(db.execCmd("g u:1").code == ResultType::Code::KeyNotFound);
 }
 
+TEST_CASE("The eq mode matches one exact key", "[commands]") {
+    TempDbDir tmp("zestdb_test_eq", "", 29617);
+    ZestDB db;
+    for (const char* cmd : { R"(s user:1 "a")", R"(s user:12 "b")", R"(s xuser:1 "c")" }) {
+        REQUIRE(db.execCmd(cmd).code == ResultType::Code::Success);
+    }
+    REQUIRE(db.execCmd("count eq user:1").response == "1");
+    REQUIRE(db.execCmd("count eq user").response == "0");
+    REQUIRE(db.execCmd("delby eq user:1").affectedRows == 1);
+    REQUIRE(db.execCmd("count").response == "2");
+}
+
+TEST_CASE("ZestDB turns the replication log into the events an observer asked for", "[commands][observe]") {
+    TempDbDir tmp("zestdb_test_observe", "", 29617);
+    ZestDB db;
+    auto observer = [&db](const std::string& cmd) {
+        Observer o;
+        REQUIRE(db.parseObserve(cmd, Role::Read, o).code == ResultType::Code::Success);
+        return o;
+    };
+    auto observed = [](const Observer& o, const ReplicationEvent& e) {
+        const auto event = ZestDB::keyEvent(e);
+        return event && o.wants(*event) ? event->toJson() : std::string();
+    };
+    const Observer all = observer("OBSERVE sw k");
+    REQUIRE(observed(all, { 7, R"(s k "say \"hi\" \\ bye")" }) == R"({"event":"set","key":"k","seq":7,"value":"say \"hi\" \\ bye"})"
+                                                                  "\n");
+    REQUIRE(observed(all, { 8, R"(setexat k 1800000000000 "v")" }) == R"({"event":"set","key":"k","seq":8,"value":"v"})"
+                                                                      "\n");
+    REQUIRE(observed(all, { 9, "d k" }) == R"({"event":"del","key":"k","seq":9})"
+                                           "\n");
+    REQUIRE(observed(all, { 10, "expireat k 1800000000000" }).empty());
+    REQUIRE(observed(all, { 11, "persist k" }).empty());
+    REQUIRE(observed(all, { 12, R"(s other "k")" }).empty());
+    REQUIRE_FALSE(observed(all, { 13, "s k \"\xff\"" }).empty()); // not UTF-8
+
+    REQUIRE(observed(observer("observe eq k on set"), { 1, "d k" }).empty());
+    REQUIRE(observed(observer("observe eq k ON DEL"), { 1, R"(s k "v")" }).empty());
+    REQUIRE_FALSE(observed(observer("observe re k\\d+ on del"), { 1, "d k12" }).empty());
+
+    Observer o;
+    REQUIRE(db.parseObserve("observe sw", Role::Read, o).code == ResultType::Code::MissingArguments);
+    REQUIRE(db.parseObserve("observe xx k", Role::Read, o).code == ResultType::Code::InvalidRegex);
+    REQUIRE(db.parseObserve("observe re (", Role::Read, o).code == ResultType::Code::InvalidRegex);
+    for (const char* cmd : { "observe sw k on", "observe sw k on get", "observe sw k set", "observe sw k on set del" }) {
+        REQUIRE(db.parseObserve(cmd, Role::Read, o).code == ResultType::Code::InvalidMode);
+    }
+    REQUIRE(db.parseObserve("observe sw k", Role::Replica, o).code == ResultType::Code::PermissionDenied);
+    REQUIRE(db.execCmd("observe sw k").code == ResultType::Code::UnknownCommand); // console, scripts
+}
+
 TEST_CASE("ZestDB keeps the replication log in sequence order under concurrent writes", "[commands][replication]") {
     TempDbDir tmp("zestdb_test_repl_log_order", "fsyncOnWrite: false\n", 29619);
     ZestDB db;

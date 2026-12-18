@@ -46,6 +46,8 @@ void cmd(Zest::ZestDB* db, asio::executor_work_guard<asio::io_context::executor_
             workGuard->reset();
             db->stop();
             break;
+        } else if (Zest::ZestDB::isObserve(line)) {
+            Zest::ZestLog(Zest::LogLevel::Warning, "observe needs a client connection: it cannot run in the console");
         } else {
             try {
                 std::cout << Zest::ZestDB::responseToJson(db->execCmd(line, Zest::Role::Admin, true, "ZestLocalAdmin")) << '\n' << std::flush;

@@ -24,6 +24,7 @@ Every command returns one JSON object with `code`, `response` and `affectedRows`
 | `getby <mode> <pattern> [lim <n>]` / `gb ...` | Get all entries whose key matches the rule. |
 | `setby <mode> <pattern> "<value>" [lim <n>]` / `sb ...` | Update the value of all matching keys; each key keeps its TTL. With `lim`, the `n` smallest matching keys. |
 | `delby <mode> <pattern> [lim <n>]` / `db ...` | Delete all matching keys. |
+| `observe <mode> <pattern> [on set\|del]` | Push every change of the matching keys to this connection (see [observing keys](#observing-keys)). |
 | `script load <name> "<lua code>"` | Save a Lua script and register its functions and triggers (see [scripting](scripting.md)). |
 | `script reload [<name>]` | Reload `<DbPath>/scripts/<name>.lua` after editing it on disk, or every script of the folder without a name. |
 | `script del <name>` / `script ls` | Remove a script with its functions and triggers / list the scripts, functions and triggers as JSON. |
@@ -79,12 +80,30 @@ A stored value that is valid JSON is embedded as is in the response; any other v
 `getby`, `setby`, `delby`, `count` and `keys` select keys with a matching rule:
 
 - `re` - regex match on the full key (ECMAScript syntax via `std::regex`).
+- `eq` - key equals the pattern.
 - `sw` - key starts with the pattern.
 - `ct` - key contains the pattern.
 - `ew` - key ends with the pattern.
 - `lim <n>` - global cap on the number of matched/affected entries, enforced across all shards.
 
 Bulk operations are executed in parallel across shards and the results are merged.
+
+## Observing keys
+
+`observe` turns a client connection into a stream of the changes made to the matching keys, with the same modes as `getby`:
+
+```
+observe eq user:123            # every change of one key
+observe sw sensor: on set      # every value written
+observe re sensor:\d+ on del   # every deletion
+```
+
+- It needs the `read` role and a client connection: the console and the scripts cannot run it. The connection then only receives events (see [the protocol](protocol.md#observe-stream) for their format), so use a separate one for other commands.
+- `set` covers every command that writes a value (`set`, `setex`, `setnx`, `cas`, `incr`, `decr`, `setby`, a script...), and `del` covers `del` and `delby`. `setby` and `delby` send one event per key.
+- A key that expires sends nothing, and neither do `expire` and `persist`.
+- Only the changes made after the reply are sent. There is no way to get the ones missed while disconnected: after a reconnection, read the keys again.
+- It works on a replica too, with the writes it receives from its primary.
+- The first `observe` makes the server keep its last `historySize` writes in memory, until it restarts. From then on, `setby` and `delby` are logged key by key, which makes them slower on many keys.
 
 ## Example session
 

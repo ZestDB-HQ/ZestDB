@@ -78,6 +78,20 @@ The archive file is deleted once it is sent, or when the link closes. If another
 
 An instance with `replication: role: replica` runs this client on its own thread. It restores the snapshot of a full sync in place of its database. Then it applies each frame's writes. Once no more frames are waiting (or after 4096 writes), it syncs its WAL and saves its position (`<historyId> <nextSeq>`) in `<DbPath>/replication.state`, so a restart resumes the stream. A link that fails, or stays silent for 5 seconds, is closed and retried after 1 second, then 2, up to 30. A replica refuses every write, `call` and `restore` from its own clients with code `312`. Reads are served from its local copy. With `useSSL`, the primary's certificate is checked against `primaryCA`. If `primaryCA` is not set, the certificate is not checked and a warning is logged.
 
+## Observe stream
+
+After a successful `observe` (see [observing keys](commands.md#observing-keys)), the server pushes one JSON object per line, each ending with `\n`, right after the reply:
+```json
+{"event":"set","key":"sensor:12","seq":1042,"value":"21.5"}
+{"event":"del","key":"sensor:12","seq":1043}
+```
+- `seq` grows with each write, with gaps for the writes that do not match. It starts over when the server restarts.
+- `value` is always a string, even when it holds JSON (unlike the response of `get`). Bytes that are not valid UTF-8 are replaced, as in every response.
+- An empty line is a heartbeat, sent every second when there is nothing else: a client that gets nothing for a few seconds can take the link as dead.
+- The idle timeout no longer applies. The client sends nothing more: any request, even a second `observe`, closes the link. In the same batch, a second `observe` gets code `301`.
+- The server closes the link when events would be missing: the client has more than 16 MiB of events to read, the server itself fell more than `historySize` writes behind, or a `restore` (on a replica, a full sync) replaced the data. Deleting the user or changing its password closes it too.
+- Under load, events are sent in groups, every 5 ms. As for replication, an event may be sent just before its write is synced to disk.
+
 ## Response format
 
 Each command yields one JSON object:

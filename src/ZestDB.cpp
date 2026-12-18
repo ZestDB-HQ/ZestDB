@@ -390,7 +390,7 @@ namespace Zest {
             this->historyId = std::format("{:08x}{:08x}{:08x}{:08x}", rd(), rd(), rd(), rd());
         }
         if (this->socket) {
-            this->socket->closeReplicas();
+            this->socket->closeStreams();
         }
     }
 
@@ -415,7 +415,7 @@ namespace Zest {
     }
 
     void ZestDB::startReplicationLog() {
-        if (this->settings.replication.replica) {
+        if (this->replicationLog->active()) {
             return;
         }
         // With every write order lock held, no write is between its change and its WAL record: the log misses none

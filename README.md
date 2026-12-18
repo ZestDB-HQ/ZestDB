@@ -71,4 +71,4 @@ These results are from one run on a single machine, with client and server side 
 
 ## License
 
-See [LICENSE](LICENSE).
+[MIT](LICENSE)

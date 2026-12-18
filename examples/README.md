@@ -4,6 +4,7 @@
 | --- | --- |
 | [`lua-scripts/`](lua-scripts/) | Lua functions and triggers for real cases: validation, audit, secondary index, bank transfers, rate limits, sessions, locks, and an API built from them with `zest.call` |
 | [`app/`](app/) | A FastAPI web app on ZestDB (a link shortener), with its Docker Compose file |
+| [`observe/`](observe/) | Two short Python scripts on `observe`: print the changes of some keys, and keep a local copy of them up to date |
 | [`monitoring/`](monitoring/) | ZestDB scraped by Prometheus, with a ready-made Grafana dashboard |
 | [`replication/`](replication/) | One primary and two replicas |
 | [`full/`](full/) | All of it together: a shop that uses almost every command, an admin panel that watches and queries the replicas, Prometheus and Grafana |
@@ -24,15 +25,33 @@ A link shortener: `link:<code>` holds the URL, `clicks:<code>` counts the redire
 
 - http://localhost:8000: the web page.
 - http://localhost:8000/docs: the JSON API (`POST /api/links`, `GET /api/links/{code}`, `DELETE ...`, `GET /api/stats` for `info`).
-- [`zest.py`](app/zest.py) is a minimal client: framing, authentication, batches, quoting and reconnection, in 70 lines.
+- It talks to ZestDB through the official Python client, [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py): one connection, typed commands and pipelines.
 
-To run the app without Docker, against a server on `127.0.0.1:7321` with the user of [`app/zestdb.yaml`](app/zestdb.yaml):
+To run the app without Docker, against a server on `127.0.0.1:7321` with the user of [`app/zestdb.yaml`](app/zestdb.yaml) (Python 3.11+):
 
 ```bash
 cd app
 pip install -r requirements.txt
 uvicorn main:app --reload        # ZEST_HOST, ZEST_PORT, ZEST_USER and ZEST_PASSWORD override the defaults
 ```
+
+## observe
+
+Python scripts (3.11+) for `observe`, through [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py). They need a server that has the command, on `127.0.0.1:7321` with the user `bob`/`bob` of the repository's [`config.yaml`](../config.yaml) (`ZEST_HOST`, `ZEST_PORT`, `ZEST_USER` and `ZEST_PASSWORD` override them).
+
+```bash
+cd observe
+pip install -r requirements.txt
+python watch.py sw config:       # prints each change of the keys starting with config:
+python mirror.py                 # answers from a local copy of the config: keys
+```
+
+Then change some keys from the server's REPL, such as `s config:theme "dark"`.
+
+- [`watch.py`](observe/watch.py): the basic loop. `--on set` or `--on del` keeps one kind of event.
+- [`mirror.py`](observe/mirror.py): a thread keeps a `dict` up to date, so reads cost no round trip. It observes before it reads the keys, and does both again after a lost connection, because the changes made meanwhile are not sent again.
+
+The admin panel of [`full/`](#full) shows the same thing in a web app.
 
 ## monitoring
 
@@ -41,6 +60,9 @@ uvicorn main:app --reload        # ZEST_HOST, ZEST_PORT, ZEST_USER and ZEST_PASS
 
 To put some load on it, from the repository root (user `demo`/`demo`):
 
+```bash
+pip install -r benchmark/requirements.txt
+```
 ```bash
 python benchmark/bench_kv.py --user demo --password demo --entries 100000 --batches 1000
 ```
@@ -78,11 +100,12 @@ A coffee gear shop on one primary and two replicas, with Prometheus and Grafana.
 | `grafana` | http://localhost:3000, home dashboard: the cluster |
 | `prometheus` | http://localhost:9090 |
 
-The shop writes to the primary as `shop` (role `write`) and reads its catalog from a replica as `reader` (role `read`), in turn. Each page ends with the list of ZestDB commands it sent, with the node, the code and the time of each.
+The shop writes to the primary as `shop` (role `write`) and reads its catalog from a replica as `reader` (role `read`), in turn. It uses [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py), and [`zest.py`](full/app/zest.py) records each of its calls: each page ends with the list of calls it made, with the node, the code and the time of each.
 
 - **Shop:** accounts (`setnx`), sessions renewed on every page (`expire`), a cart of counters (`incr`, `decr`, `persist`, `delby`), sales that expire (`setex`, `ttl`). Orders go through [`shop.lua`](full/app/shop.lua): `call checkout` takes the stock of every line or of none, and its triggers check prices and sales, delete a product's keys with it, and audit each order.
 - **Admin panel** (`/admin`):
   - Replication: the state of each node, refreshed every second (role, link, `nextSeq`, lag). A test writes 1, 1000 or 10000 keys on the primary (or 1 key 20 times), then shows how long each replica took to catch up.
+  - A live feed of every change of the products, prices, stocks, sales and orders: one `observe` on the primary, sent on to each open page as server-sent events.
   - A console that sends any command to any node, as admin. A write on a replica gives code `312`.
   - A key browser by node and prefix (`keys`, `count`), with values and TTLs.
   - Products (`setnx`, `cas` on the price, `setexat`, `expireat`), orders (`setby`, `delby`), the database (`save`, `lsaves`, `restore`, `flush`, `reload`, `readOnly` through `scfg`), users (`user add`, `passwd`, `role`, `del`) and the script (`script load`, `unload`).

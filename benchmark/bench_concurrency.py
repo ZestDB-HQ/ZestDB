@@ -1,54 +1,82 @@
 #!/usr/bin/env python3
 
-import json
+import argparse
 import multiprocessing as mp
 import sys
 import time
+from multiprocessing.queues import Queue
+from multiprocessing.synchronize import Barrier
+from typing import TypeAlias, TypedDict
 
-from zest_client import ZestClient, base_parser, conn_args, connect, count_errors, int_list, summarize, write_json
+import zestdb
+from zestdb import Match
+
+from common import ConnArgs, Stats, base_parser, conn_args, connect, connect_with, int_list, summarize, timed, write_json
 
 
 HOT_PREFIX = "bench_conc_hot_"
 
+WorkerResult: TypeAlias = tuple[float, float, list[float], int]
+"""Start and end time, latency of each batch in ms, errors."""
 
-def command(workload: str, wid: int, i: int, read_pct: int, hot_keys: int) -> str:
+
+class Result(TypedDict):
+    clients: int
+    ops: int
+    batch_size: int
+    workload: str
+    read_pct: int
+    errors: int
+    lost: int
+    wall_time: float
+    throughput: float
+    per_batch_ms: Stats
+
+
+def command(pipe: zestdb.Pipeline, workload: str, wid: int, i: int, read_pct: int, hot_keys: int) -> None:
     if workload == "incr":
         # Every client increments the same few counters: measures contention on the shard locks
-        return f"incr {HOT_PREFIX}{i % hot_keys}"
+        pipe.incr(f"{HOT_PREFIX}{i % hot_keys}")
+        return
     k = f"bench_conc_{wid}_{i}"
-    return f"g {k}" if i % 100 < read_pct else f's {k} "v{i}"'
+    if i % 100 < read_pct:
+        pipe.get(k)
+    else:
+        pipe.set(k, f"v{i}")
 
 
-def worker(client_args: tuple, wid: int, ops: int, batch_size: int, read_pct: int, workload: str, hot_keys: int, barrier, results) -> None:
-    client = ZestClient(*client_args)
+def worker(client_args: ConnArgs, wid: int, ops: int, batch_size: int, read_pct: int, workload: str, hot_keys: int, barrier: Barrier, results: "Queue[WorkerResult]") -> None:
+    client = connect_with(*client_args)
+    pipe = client.pipeline(raise_on_error=False)
     if workload == "getset":
-        keys = [f"bench_conc_{wid}_{i}" for i in range(ops)]
-        for start in range(0, ops, 10_000):
-            client.send([f's {k} "v"' for k in keys[start:start + 10_000]])
+        for i in range(ops):
+            pipe.set(f"bench_conc_{wid}_{i}", "v")
+            if len(pipe) >= 10_000 or i == ops - 1:
+                pipe.execute()
     barrier.wait()
 
-    latencies, errors, batch = [], 0, []
+    latencies: list[float] = []
+    errors = 0
     t_start = time.perf_counter()
     for i in range(ops):
-        batch.append(command(workload, wid, i, read_pct, hot_keys))
-        if len(batch) >= batch_size or i == ops - 1:
-            ms, reply = client.timed(batch)
+        command(pipe, workload, wid, i, read_pct, hot_keys)
+        if len(pipe) >= batch_size or i == ops - 1:
+            ms, replies = timed(pipe)
             latencies.append(ms)
-            errors += count_errors(reply)
-            batch = []
+            errors += sum(1 for r in replies if isinstance(r, zestdb.ZestError))
     results.put((t_start, time.perf_counter(), latencies, errors))
     client.close()
 
 
-def hot_total(client) -> int:
-    rows = json.loads(client.send([f"gb sw {HOT_PREFIX}"]))["response"]
-    return sum(int(value) for row in rows for value in row.values())
+def hot_total(client: zestdb.Client) -> int:
+    return sum(v for v in client.get_by(Match.PREFIX, HOT_PREFIX).values() if isinstance(v, int))
 
 
-def run(args, client, clients: int) -> dict:
+def run(args: argparse.Namespace, client: zestdb.Client, clients: int) -> Result:
     if args.workload == "incr":
-        client.send([f"db sw {HOT_PREFIX}"])
-    barrier, results = mp.Barrier(clients), mp.Queue()
+        client.delete_by(Match.PREFIX, HOT_PREFIX)
+    barrier = mp.Barrier(clients)
+    results: "Queue[WorkerResult]" = mp.Queue()
     procs = [mp.Process(target=worker, args=(conn_args(args), w, args.ops, args.batch, args.read_pct, args.workload, args.hot_keys, barrier, results)) for w in range(clients)]
     for proc in procs:
         proc.start()
@@ -84,14 +112,14 @@ def main() -> None:
     args = p.parse_args()
 
     client = connect(args)
-    results = []
+    results: list[Result] = []
     for n in args.clients:
         sys.stdout.write(f"{n:>3} client(s) ... ")
         sys.stdout.flush()
         results.append(run(args, client, n))
         print(f"{results[-1]['throughput']:,.0f} ops/s")
 
-    client.send(["db sw bench_conc_"])
+    client.delete_by(Match.PREFIX, "bench_conc_")
     client.close()
 
     title = f"INCR on {args.hot_keys} shared counters" if args.workload == "incr" else f"{args.read_pct}% GET / {100 - args.read_pct}% SET"

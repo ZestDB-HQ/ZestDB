@@ -19,14 +19,10 @@
 #include "IndexManager.hpp"
 #include "Logger.hpp"
 #include "ZestDB.hpp"
-#include "lib/json.hpp"
-#include "lib/node.hpp"
 
 namespace Zest {
 
     namespace fs = std::filesystem;
-
-    using json = nlohmann::json;
 
     std::string sha256(const std::string& str) {
         EVP_MD_CTX* context = EVP_MD_CTX_new();

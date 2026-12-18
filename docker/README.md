@@ -4,7 +4,8 @@ ZestDB is a sharded key-value store written in C++20. Each of its 32 shards has 
 
 - `get` / `set` / `del`, plus `setex`, `expire`, `ttl` and `persist` for keys that expire
 - Atomic `incr` / `decr`, `setnx` and `cas`
-- Pattern commands: `getby`, `setby`, `delby`, `count` and `keys` by prefix, suffix, substring or regex, with `lim`
+- Pattern commands: `getby`, `setby`, `delby`, `count` and `keys` by exact key, prefix, suffix, substring or regex, with `lim`
+- Change notifications: `observe` pushes every write or deletion of the matching keys to a client
 - Lua scripting: functions called in one round trip, and triggers that validate, transform or react to writes, in a sandbox
 - Replication: a primary streams its writes to replicas, which catch up after a disconnection or get a full sync
 - Users with `read`, `write`, `admin` or `replica` roles, auth lockout, idle and auth timeouts
@@ -65,7 +66,7 @@ Compute the hash with:
 printf %s "$(printf %s "<user><password>" | sha256sum | cut -d' ' -f1)" | sha256sum | cut -d' ' -f1
 ```
 
-Clients then authenticate with `Authorization: alice.<sha256("alice" + password)>`. See [the protocol](https://github.com/ZestDB-HQ/ZestDB/blob/main/docs/protocol.md), and the [reference Python client](https://github.com/ZestDB-HQ/ZestDB/blob/main/benchmark/zest_client.py).
+Clients then authenticate with `Authorization: alice.<sha256("alice" + password)>`. See [the protocol](https://github.com/ZestDB-HQ/ZestDB/blob/main/docs/protocol.md), and the official clients: [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py) for Python and [zestdb-js](https://github.com/ZestDB-HQ/zestdb-js) for JavaScript.
 
 The image's default configuration differs from the repository's:
 

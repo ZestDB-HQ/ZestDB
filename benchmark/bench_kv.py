@@ -2,46 +2,72 @@
 
 import sys
 import time
+from collections.abc import Callable
+from typing import Any, TypeAlias, TypedDict
 
-from zest_client import connect, base_parser, count_errors, int_list, summarize, write_json
+import zestdb
 
-# (name, command for key number i out of n, expected response code), run in this order: each mode relies on the state the previous ones left
-MODES = [
-    ("set", lambda p, i, n: f's {p}{i} "v_{i}"', 0),
-    ("get", lambda p, i, n: f"g {p}{i}", 0),
+from common import Stats, base_parser, connect, int_list, summarize, timed, write_json
+
+ANY = ...  # any result, as long as the command did not fail
+
+Command: TypeAlias = Callable[[zestdb.Pipeline, str, int, int], zestdb.Pipeline]
+"""Queues the command for key number i out of n: (pipeline, prefix, i, n)."""
+
+
+class Result(TypedDict):
+    mode: str
+    num: int
+    batch_size: int
+    requests: int
+    errors: int
+    total_time: float
+    throughput: float
+    per_batch_ms: Stats
+    per_cmd_ms: Stats
+
+
+# (name, queues the command for key number i out of n, expected result), run in this order: each mode relies on the state the previous ones left
+MODES: list[tuple[str, Command, object]] = [
+    ("set", lambda pipe, p, i, n: pipe.set(f"{p}{i}", f"v_{i}"), None),
+    ("get", lambda pipe, p, i, n: pipe.get(f"{p}{i}"), ANY),
     # As many reads as get, cycling over 1% of the keys: the case a cache is for
-    ("get-hot", lambda p, i, n: f"g {p}{i % max(1, n // 100)}", 0),
-    ("get-miss", lambda p, i, n: f"g {p}missing{i}", 200),
-    ("exists", lambda p, i, n: f"exists {p}{i}", 0),
-    ("exists-miss", lambda p, i, n: f"exists {p}missing{i}", 0),
-    ("setnx-new", lambda p, i, n: f'setnx {p}nx{i} "v"', 0),
-    ("setnx-existing", lambda p, i, n: f'setnx {p}nx{i} "w"', 207),
-    ("cas-match", lambda p, i, n: f'cas {p}{i} "v_{i}" "w_{i}"', 0),
-    ("cas-mismatch", lambda p, i, n: f'cas {p}{i} "v_{i}" "x"', 208),
-    ("incr-new", lambda p, i, n: f"incr {p}c{i}", 0),
-    ("incr-existing", lambda p, i, n: f"incr {p}c{i} 5", 0),
-    ("decr", lambda p, i, n: f"decr {p}c{i}", 0),
-    ("setex", lambda p, i, n: f'setex {p}t{i} 3600 "v"', 0),
-    ("ttl", lambda p, i, n: f"ttl {p}t{i}", 0),
-    ("expire", lambda p, i, n: f"expire {p}{i} 3600", 0),
-    ("persist", lambda p, i, n: f"persist {p}{i}", 0),
-    ("del", lambda p, i, n: f"d {p}{i}", 0),
-    ("del-miss", lambda p, i, n: f"d {p}{i}", 200),
+    ("get-hot", lambda pipe, p, i, n: pipe.get(f"{p}{i % max(1, n // 100)}"), ANY),
+    ("get-miss", lambda pipe, p, i, n: pipe.get(f"{p}missing{i}"), None),
+    ("exists", lambda pipe, p, i, n: pipe.exists(f"{p}{i}"), True),
+    ("exists-miss", lambda pipe, p, i, n: pipe.exists(f"{p}missing{i}"), False),
+    ("setnx-new", lambda pipe, p, i, n: pipe.setnx(f"{p}nx{i}", "v"), True),
+    ("setnx-existing", lambda pipe, p, i, n: pipe.setnx(f"{p}nx{i}", "w"), False),
+    ("cas-match", lambda pipe, p, i, n: pipe.cas(f"{p}{i}", f"v_{i}", f"w_{i}"), True),
+    ("cas-mismatch", lambda pipe, p, i, n: pipe.cas(f"{p}{i}", f"v_{i}", "x"), False),
+    ("incr-new", lambda pipe, p, i, n: pipe.incr(f"{p}c{i}"), 1),
+    ("incr-existing", lambda pipe, p, i, n: pipe.incr(f"{p}c{i}", 5), 6),
+    ("decr", lambda pipe, p, i, n: pipe.decr(f"{p}c{i}"), 5),
+    ("setex", lambda pipe, p, i, n: pipe.set(f"{p}t{i}", "v", ttl=3600), None),
+    ("ttl", lambda pipe, p, i, n: pipe.ttl(f"{p}t{i}"), ANY),
+    ("expire", lambda pipe, p, i, n: pipe.expire(f"{p}{i}", 3600), True),
+    ("persist", lambda pipe, p, i, n: pipe.persist(f"{p}{i}"), True),
+    ("del", lambda pipe, p, i, n: pipe.delete(f"{p}{i}"), True),
+    ("del-miss", lambda pipe, p, i, n: pipe.delete(f"{p}{i}"), False),
 ]
 
 
-def run(client, mode: str, command, expected: int, num: int, batch_size: int, prefix: str) -> dict:
+def count_errors(results: list[Any], expected: object) -> int:
+    """Count the failed commands and the results that differ from the expected one (some modes expect a refusal, e.g. False)."""
+    return sum(1 for r in results if isinstance(r, zestdb.ZestError) or (expected is not ANY and r != expected))
+
+
+def run(client: zestdb.Client, mode: str, command: Command, expected: object, num: int, batch_size: int, prefix: str) -> Result:
     latencies: list[float] = []
     errors = 0
-    batch: list[str] = []
+    pipe = client.pipeline(raise_on_error=False)
     t_start = time.perf_counter()
     for i in range(num):
-        batch.append(command(prefix, i, num))
-        if len(batch) >= batch_size or i == num - 1:
-            ms, reply = client.timed(batch)
+        command(pipe, prefix, i, num)
+        if len(pipe) >= batch_size or i == num - 1:
+            ms, results = timed(pipe)
             latencies.append(ms)
-            errors += count_errors(reply, expected)
-            batch = []
+            errors += count_errors(results, expected)
     total = time.perf_counter() - t_start
 
     stats = summarize(latencies)
@@ -49,7 +75,7 @@ def run(client, mode: str, command, expected: int, num: int, batch_size: int, pr
         "mode": mode.upper(),
         "num": num,
         "batch_size": batch_size,
-        "requests": stats["count"],
+        "requests": int(stats["count"]),
         "errors": errors,
         "total_time": total,
         "throughput": num / total,
@@ -58,7 +84,7 @@ def run(client, mode: str, command, expected: int, num: int, batch_size: int, pr
     }
 
 
-def print_card(r: dict) -> None:
+def print_card(r: Result) -> None:
     b, c = r["per_batch_ms"], r["per_cmd_ms"]
     print("=" * 62)
     print(f"  {r['mode']} — {r['num']:,} entries | batch={r['batch_size']:,}")
@@ -81,19 +107,19 @@ def main() -> None:
     p.add_argument("--batches", type=int_list, default=[1, 100, 1_000, 10_000, 100_000, 250_000], help="comma-separated batch sizes")
     p.add_argument("--modes", type=lambda s: s.split(","), default=names, help=f"comma-separated modes, run in this order (default: all): {','.join(names)}")
     p.add_argument("--prefix", default="tk_", help="key prefix (default: tk_)")
-    p.add_argument("--cleanup", action="store_true", help="delete the benchmark keys at the end (db sw <prefix>)")
+    p.add_argument("--cleanup", action="store_true", help="delete the benchmark keys at the end (delete_by prefix)")
     args = p.parse_args()
     unknown = [m for m in args.modes if m not in names]
     if unknown:
         p.error(f"unknown mode(s): {', '.join(unknown)}")
 
     client = connect(args)
-    results = []
+    results: list[Result] = []
     for num in args.entries:
         for batch_size in args.batches:
             if batch_size > num:
                 continue
-            client.send([f"db sw {args.prefix}"])
+            client.delete_by(zestdb.Match.PREFIX, args.prefix)
             for mode, command, expected in MODES:
                 if mode not in args.modes:
                     continue
@@ -105,7 +131,7 @@ def main() -> None:
                 results.append(r)
 
     if args.cleanup:
-        client.send([f"db sw {args.prefix}"])
+        client.delete_by(zestdb.Match.PREFIX, args.prefix)
     client.close()
 
     print("=" * 94)

@@ -1,57 +1,80 @@
 #!/usr/bin/env python3
 
-import json
 import sys
+from collections.abc import Callable
+from typing import TypeAlias, TypedDict
 
-from zest_client import connect, base_parser, summarize, write_json
+import zestdb
+from zestdb import Match
+
+from common import Stats, base_parser, connect, summarize, timed, write_json
 
 POPULATE_BATCH = 10_000
 
+Queue: TypeAlias = Callable[[zestdb.Pipeline], zestdb.Pipeline]
+"""Queues the measured command in a pipeline."""
 
-def populate(client, num: int) -> None:
-    batch: list[str] = []
+
+class Result(TypedDict):
+    scenario: str
+    rows: int
+    latency_ms: Stats
+
+
+def populate(client: zestdb.Client, num: int) -> None:
+    pipe = client.pipeline()
     for i in range(num):
         prefix = "bench_user:" if i % 2 == 0 else "bench_order:"
-        batch.append(f's {prefix}{i} "v_{i}"')
-        if len(batch) >= POPULATE_BATCH or i == num - 1:
-            client.send(batch)
-            batch = []
+        pipe.set(f"{prefix}{i}", f"v_{i}")
+        if len(pipe) >= POPULATE_BATCH or i == num - 1:
+            pipe.execute()
 
 
-def scenarios() -> list[tuple[str, str]]:
+def scenarios() -> list[tuple[str, Queue]]:
+    """delete_by runs once, the others --repeat times."""
     return [
-        ("count all", "count"),
-        ("count prefix", "count sw bench_user:"),
-        ("count regex", r"count re bench_user:\d*8"),
-        ("count no match", "count sw nothing:"),
-        ("keys prefix, lim 100", "keys sw bench_user: lim 100"),
-        ("keys all, lim 1000", "keys lim 1000"),
-        ("keys prefix, all", "keys sw bench_user:"),
-        ("keys regex", r"keys re bench_user:\d*8"),
-        ("getby prefix, lim 100", "gb sw bench_user: lim 100"),
-        ("getby prefix, all", "gb sw bench_user:"),
-        ("getby contains", "gb ct :12"),
-        ("getby suffix", "gb ew 99"),
-        ("getby regex", r"gb re bench_user:\d*8"),
-        ("getby regex, no match", "gb re (a+)+$"),
-        ("setby prefix, lim 1000", 'sb sw bench_order: "updated" lim 1000'),
-        ("setby prefix, all", 'sb sw bench_order: "updated"'),
-        ("delby prefix, lim 1000", "db sw bench_order: lim 1000"),
-        ("delby prefix, all", "db sw bench_"),
+        ("count all", lambda p: p.count()),
+        ("count prefix", lambda p: p.count(Match.PREFIX, "bench_user:")),
+        ("count regex", lambda p: p.count(Match.REGEX, r"bench_user:\d*8")),
+        ("count no match", lambda p: p.count(Match.PREFIX, "nothing:")),
+        ("keys prefix, lim 100", lambda p: p.keys(Match.PREFIX, "bench_user:", limit=100)),
+        ("keys all, lim 1000", lambda p: p.keys(limit=1000)),
+        ("keys prefix, all", lambda p: p.keys(Match.PREFIX, "bench_user:")),
+        ("keys regex", lambda p: p.keys(Match.REGEX, r"bench_user:\d*8")),
+        ("getby prefix, lim 100", lambda p: p.get_by(Match.PREFIX, "bench_user:", limit=100)),
+        ("getby prefix, all", lambda p: p.get_by(Match.PREFIX, "bench_user:")),
+        ("getby contains", lambda p: p.get_by(Match.CONTAINS, ":12")),
+        ("getby suffix", lambda p: p.get_by(Match.SUFFIX, "99")),
+        ("getby regex", lambda p: p.get_by(Match.REGEX, r"bench_user:\d*8")),
+        ("getby regex, no match", lambda p: p.get_by(Match.REGEX, "(a+)+$")),
+        ("setby prefix, lim 1000", lambda p: p.set_by(Match.PREFIX, "bench_order:", "updated", limit=1000)),
+        ("setby prefix, all", lambda p: p.set_by(Match.PREFIX, "bench_order:", "updated")),
+        ("delby prefix, lim 1000", lambda p: p.delete_by(Match.PREFIX, "bench_order:", limit=1000)),
+        ("delby prefix, all", lambda p: p.delete_by(Match.PREFIX, "bench_")),
     ]
 
 
-def measure(client, name: str, cmd: str, runs: int) -> dict:
-    latencies, resp = [], {}
+def rows(result: object) -> int:
+    """Keys read or changed: a count, or the size of the returned keys or entries."""
+    if isinstance(result, int):
+        return result
+    return len(result) if isinstance(result, (list, dict)) else 0
+
+
+def measure(client: zestdb.Client, name: str, queue: Queue, runs: int) -> Result:
+    latencies: list[float] = []
+    result: object = None
+    pipe = client.pipeline()
     for _ in range(runs):
-        ms, reply = client.timed([cmd])
-        resp = json.loads(reply)
-        if resp["code"] != 0:
-            sys.exit(f"{cmd!r} failed with code {resp['code']} (see returncodes.md)")
+        queue(pipe)
+        try:
+            ms, (result,) = timed(pipe)
+        except zestdb.ZestError as e:
+            sys.exit(f"{name!r} failed: {e}")
         latencies.append(ms)
-    result = {"scenario": name, "command": cmd, "rows": resp["affectedRows"], "latency_ms": summarize(latencies), "response": resp["response"]}
-    print(f"  {name:<26} {result['rows']:>8,} rows  {result['latency_ms']['med']:>10.2f} ms (median)")
-    return result
+    out: Result = {"scenario": name, "rows": rows(result), "latency_ms": summarize(latencies)}
+    print(f"  {name:<26} {out['rows']:>8,} rows  {out['latency_ms']['med']:>10.2f} ms (median)")
+    return out
 
 
 def main() -> None:
@@ -67,17 +90,14 @@ def main() -> None:
     populate(client, args.entries)
     print("done")
 
-    results = []
+    results: list[Result] = []
     if args.archive:
-        results.append(measure(client, "save", "save", 1))
-        results.append(measure(client, "lsaves", "lsaves", args.repeat))
-        latest = results[-1]["response"][-1]
-        results.append(measure(client, "restore", f"restore {latest}", 1))
-    for name, cmd in scenarios():
-        results.append(measure(client, name, cmd, 1 if cmd.startswith("db") else args.repeat))
-    for r in results:
-        del r["response"]
-
+        results.append(measure(client, "save", lambda p: p.admin.save(), 1))
+        results.append(measure(client, "lsaves", lambda p: p.admin.list_saves(), args.repeat))
+        latest = client.admin.list_saves()[-1]
+        results.append(measure(client, "restore", lambda p: p.admin.restore(latest), 1))
+    for name, queue in scenarios():
+        results.append(measure(client, name, queue, 1 if name.startswith("delby") else args.repeat))
     client.close()
 
     print("\n" + "=" * 92)

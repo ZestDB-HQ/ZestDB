@@ -1,7 +1,5 @@
 #pragma once
 
-#define CPPHTTPLIB_OPENSSL_SUPPORT
-
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -18,12 +16,39 @@
 #include "Server.hpp"
 #include "Settings.hpp"
 #include "ShardManager.hpp"
-#include "lib/httplib.hpp"
+#include "WAL.hpp"
+
+// lib/httplib.hpp takes seconds to compile: only the files that use the HTTP server include it
+namespace httplib {
+    class Server;
+}
 
 // Fixed at compile time: the shard of a key depends on it, so changing it makes an existing database unreadable
 #define NUM_SHARDS 32
 
 namespace Zest {
+
+    /// A write as the observers see it: a key got a value, or was deleted.
+    struct KeyEvent {
+        uint64_t seq;
+        bool del;
+        std::string_view key;
+        std::string_view rest; // what follows the key in the WAL record: the quoted value is in it
+
+        /// The JSON line sent to the observers.
+        std::string toJson() const;
+    };
+
+    /// What an `observe` connection asked for.
+    struct Observer {
+        ValidationRule rule;
+        bool onSet = true;
+        bool onDel = true;
+
+        bool wants(const KeyEvent& event) const {
+            return (event.del ? this->onDel : this->onSet) && this->rule.func(event.key);
+        }
+    };
 
     /// A matching rule built from a mode and a pattern; `result` is false when the mode or the pattern is invalid.
     struct CreationValidationRuleResult {
@@ -123,9 +148,16 @@ namespace Zest {
         /// Runs a function registered by a script; its return value is the response.
         ResultType call(const std::string& name, const std::vector<std::string>& args);
 
-        /// Builds the key matcher of a mode (`sw`, `ct`, `ew`, `re`) and a pattern. A regex is refused when it is invalid,
+        /// Builds the key matcher of a mode (`eq`, `sw`, `ct`, `ew`, `re`) and a pattern. A regex is refused when it is invalid,
         /// uses back-references or looks too expensive (see isRegexTooComplex in ZestDB.cpp).
         CreationValidationRuleResult createValidationRule(std::string_view mode, std::string_view pattern) const;
+
+        /// Parses `observe <mode> <pattern> [on set|del]` into `out`. Only a Session runs this command: it needs a
+        /// connection to push the events on.
+        static bool isObserve(std::string_view command);
+        ResultType parseObserve(const std::string& command, Role role, Observer& out) const;
+        /// What a write of the replication log changed, nullopt for a TTL change. It points into `event`.
+        static std::optional<KeyEvent> keyEvent(const ReplicationEvent& event);
 
         /// Parses and runs one command line, after checking that `role` allows it.
         /// @param syncWal  sync the WAL before returning; the server passes false and syncs once per batch (group commit).
@@ -154,12 +186,18 @@ namespace Zest {
         /// the shards. Does nothing the second time.
         void stop();
 
-        /// Starts keeping the writes for the replicas (see ReplicationLog), from the next one on. Does nothing on a
-        /// replica, or the second time.
+        /// Starts keeping the writes for the replicas and the observers (see ReplicationLog), from the next one on.
+        /// Does nothing the second time.
         void startReplicationLog();
 
         ReplicationLog& getReplicationLog() {
             return *this->replicationLog;
+        }
+
+        /// On a primary, the sequence number of its next write, as its replicas count it. The WAL's own counter is only
+        /// right until the log starts: it also counts failed WAL writes, and any other ZestDB of the same process.
+        uint64_t primaryNextSeq() const {
+            return this->replicationLog->active() ? this->replicationLog->nextSeq() : WAL::nextSequence();
         }
 
         /// Random id of the current history of writes: sequence numbers only mean something within one history id.
@@ -370,7 +408,7 @@ namespace Zest {
         std::filesystem::path configDir;
         std::string historyId;
         mutable std::mutex historyMtx;
-        /// Draws a new historyId and closes the replication links: the data changed without numbered writes (restore).
+        /// Draws a new historyId and closes the replication and observer links: the data changed without numbered writes (restore).
         void newHistory();
         std::unique_ptr<ScriptEngine> scriptEngine; // declared after shardManager, so it is destroyed first
         std::unique_ptr<Server> socket;

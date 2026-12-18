@@ -43,6 +43,18 @@ TEST_CASE("ReplicationLog serves the events from a sequence number on", "[replic
     REQUIRE_FALSE(log.since(10, out, 100));
 }
 
+TEST_CASE("ReplicationLog wakes the observers but counts only the replicas", "[replication]") {
+    ReplicationLog log(3);
+    int woken = 0;
+    const uint64_t replica = log.subscribe([&woken] { woken++; });
+    log.subscribe([&woken] { woken++; }, false);
+    log.notify();
+    REQUIRE(woken == 2);
+    REQUIRE(log.replicaCount() == 1);
+    log.unsubscribe(replica);
+    REQUIRE(log.replicaCount() == 0);
+}
+
 TEST_CASE("ReplicationLog drops the oldest events beyond its capacity", "[replication]") {
     ReplicationLog log(3);
     log.activate(0);

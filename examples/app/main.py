@@ -3,25 +3,47 @@
 Keys: `link:<code>` holds the URL, `clicks:<code>` its click counter; both expire together when the link has a TTL.
 """
 import html
-import json
 import os
 import re
 import secrets
+import time
+import warnings
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, Form, HTTPException
+import zestdb
+from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
+from zestdb import Match, ZestError
 
-from zest import Zest, ZestError, quote
-
-KEY_NOT_FOUND = 200
-KEY_EXISTS = 207
 CODE = re.compile(r"[A-Za-z0-9_-]{1,32}")  # codes come from URLs: nothing else may reach a command
 
-db = Zest(os.environ.get("ZEST_HOST", "127.0.0.1"), int(os.environ.get("ZEST_PORT", "7321")),
-          os.environ.get("ZEST_USER", "app"), os.environ.get("ZEST_PASSWORD", "app-secret"))
-app = FastAPI(title="ZestDB link shortener")
+# The app talks to ZestDB over the Compose network, without TLS
+warnings.filterwarnings("ignore", category=zestdb.InsecureConnectionWarning)
+db: zestdb.Client
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    global db
+    deadline = time.time() + 60
+    while True:  # the server may still be starting
+        try:
+            db = zestdb.connect(os.environ.get("ZEST_HOST", "127.0.0.1"), port=int(os.environ.get("ZEST_PORT", "7321")),
+                                username=os.environ.get("ZEST_USER", "app"), password=os.environ.get("ZEST_PASSWORD", "app-secret"))
+            break
+        except zestdb.ConnectionError:
+            if time.time() > deadline:
+                raise
+            time.sleep(1)
+    yield
+    db.close()
+
+
+app = FastAPI(title="ZestDB link shortener", lifespan=lifespan)
 
 
 class NewLink(BaseModel):
@@ -46,58 +68,54 @@ def create(url: str, ttl: int | None) -> str:
     check_url(url)
     if ttl is not None and ttl <= 0:
         raise HTTPException(422, "the TTL must be a positive number of seconds")
-    while True:
+    code = secrets.token_urlsafe(4)
+    while not db.setnx(f"link:{code}", url):
         code = secrets.token_urlsafe(4)
-        if db.run(f"setnx link:{code} {quote(url)}", ok=(0, KEY_EXISTS))["code"] == 0:
-            break
     if ttl:
-        db.batch([f"expire link:{code} {ttl}", f'setex clicks:{code} {ttl} "0"'])
+        db.pipeline().expire(f"link:{code}", ttl).set(f"clicks:{code}", 0, ttl=ttl).execute()
     else:
-        db.run(f'set clicks:{code} "0"')
+        db.set(f"clicks:{code}", 0)
     return code
 
 
-def describe(code: str) -> dict:
+def describe(code: str) -> dict[str, Any]:
     check_code(code)
-    url, clicks, ttl = db.batch([f"get link:{code}", f"get clicks:{code}", f"ttl link:{code}"])
-    if url["code"] == KEY_NOT_FOUND:
+    url, clicks, ttl = db.pipeline().get(f"link:{code}", raw=True).get(f"clicks:{code}", 0).ttl(f"link:{code}").execute()
+    if url is None:
         raise HTTPException(404, "no such link")
-    return {"code": code, "url": url["response"], "clicks": int(clicks["response"] or 0), "ttl": int(ttl["response"])}
+    return {"code": code, "url": url, "clicks": clicks, "ttl": ttl}
 
 
 def codes(limit: int = 50) -> list[str]:
-    keys = db.run(f"keys sw link: lim {limit}")["response"]
-    keys = json.loads(keys) if isinstance(keys, str) else keys
-    return [k.removeprefix("link:") for k in keys or []]
+    return [k.removeprefix("link:") for k in db.keys(Match.PREFIX, "link:", limit=limit)]
 
 
 @app.post("/api/links", status_code=201)
-def api_create(link: NewLink) -> dict:
+def api_create(link: NewLink) -> dict[str, Any]:
     return describe(create(link.url, link.ttl))
 
 
 @app.get("/api/links")
-def api_list() -> list[dict]:
+def api_list() -> list[dict[str, Any]]:
     return [describe(code) for code in codes()]
 
 
 @app.get("/api/links/{code}")
-def api_get(code: str) -> dict:
+def api_get(code: str) -> dict[str, Any]:
     return describe(code)
 
 
 @app.delete("/api/links/{code}", status_code=204)
 def api_delete(code: str) -> None:
     check_code(code)
-    if db.batch([f"del link:{code}", f"del clicks:{code}"])[0]["code"] == KEY_NOT_FOUND:
+    if not db.pipeline().delete(f"link:{code}").delete(f"clicks:{code}").execute()[0]:
         raise HTTPException(404, "no such link")
 
 
 @app.get("/api/stats")
-def api_stats() -> dict:
+def api_stats() -> dict[str, Any]:
     """The database summary, replication state included."""
-    info = db.run("info")["response"]
-    return json.loads(info) if isinstance(info, str) else info
+    return db.info().raw
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -136,13 +154,13 @@ def form_create(url: str = Form(...), ttl: str = Form("")) -> RedirectResponse:
 @app.get("/{code}")
 def follow(code: str) -> RedirectResponse:
     check_code(code)
-    url = db.run(f"get link:{code}", ok=(0, KEY_NOT_FOUND))
-    if url["code"] == KEY_NOT_FOUND:
+    url = db.get(f"link:{code}", raw=True)
+    if url is None:
         raise HTTPException(404, "no such link")
-    db.run(f"incr clicks:{code}")
-    return RedirectResponse(url["response"], status_code=307)
+    db.incr(f"clicks:{code}")
+    return RedirectResponse(str(url), status_code=307)
 
 
 @app.exception_handler(ZestError)
-def zest_error(_, error: ZestError) -> JSONResponse:
-    return JSONResponse({"detail": f"ZestDB returned code {error.code}"}, status_code=502)
+def zest_error(_: Request, error: Exception) -> JSONResponse:
+    return JSONResponse({"detail": f"ZestDB: {error}"}, status_code=502)

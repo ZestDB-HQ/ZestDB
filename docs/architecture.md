@@ -85,7 +85,7 @@ ZestDB follows a layered design where each layer is independently testable:
 
 - **Primary side.**
   - The writes go to a `ReplicationLog`, an in-memory circular buffer of `historySize` WAL records. Each record carries its WAL sequence number.
-  - The log stays off until a replica first connects. Then every write is pushed to it in `appendToWAL`, under the write order lock, so the log keeps the WAL's order.
+  - The log stays off until a replica or an observer first connects. Then every write is pushed to it in `appendToWAL`, under the write order lock, so the log keeps the WAL's order.
   - Each replica's session sends the records from its own cursor and is woken after each push. A slow replica only delays itself. A replica that falls out of the buffer is disconnected.
   - Pushing a record never waits for the network.
 - **Full sync.** A new or lagging replica gets a fresh archive, made like `save`, along with the sequence number of the first write it does not hold. The stream then starts from that number.
@@ -95,6 +95,11 @@ ZestDB follows a layered design where each layer is independently testable:
   - Once no more frames are waiting on the link, or after 4096 records, the replicator syncs the WAL, then writes its position to `replication.state`. Under load the primary sends many small frames, and one sync then covers them all.
   - Writes from the replica's own clients are refused.
 - The wire format is in [the protocol](protocol.md#replication-handshake).
+
+## Observers
+
+- `observe` reads the same `ReplicationLog`, on a primary or a replica. Each IO thread has one `ObserverHub` for all of its observers: it reads each write once, builds its JSON line once, and gives it to the observers whose rule matches.
+- A writer wakes a hub at most once every 5 ms under load, so the cost of a write hardly depends on the number of observers. Matching runs on the IO threads: many `re` observers slow the sessions that share them.
 
 ## Durability and background maintenance
 

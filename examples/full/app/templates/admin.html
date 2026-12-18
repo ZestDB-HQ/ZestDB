@@ -16,7 +16,7 @@
 {% block content %}
 <h1>Admin</h1>
 <div class="tabs">
-  {% for id, label in [('replication', 'Replication'), ('console', 'Console'), ('keys', 'Keys'), ('products', 'Products'), ('orders', 'Orders'), ('database', 'Database'), ('users', 'Users'), ('scripts', 'Scripts')] %}
+  {% for id, label in [('replication', 'Replication'), ('live', 'Live'), ('console', 'Console'), ('keys', 'Keys'), ('products', 'Products'), ('orders', 'Orders'), ('database', 'Database'), ('users', 'Users'), ('scripts', 'Scripts')] %}
   <a href="#{{ id }}" data-tab="{{ id }}">{{ label }}</a>{% endfor %}
 </div>
 
@@ -37,6 +37,14 @@
     <p class="muted">One write: <code>set repltest:last</code> on the primary, then each replica is asked <code>get repltest:last</code> in a loop until it holds the new value.
       Several writes: they are sent in batches of 1,000, then each replica's <code>nextSeq</code> (from <code>info</code>) is polled until it reaches the primary's.</p>
     <div id="replResults"></div>
+  </div>
+</section>
+
+<section id="live">
+  <div class="card">
+    <p class="muted">Every change of the shop's keys, pushed by <code>observe</code> from the primary, then to this page by server-sent events (<span id="liveState">connecting</span>).
+      Leave this tab open and change a price, restock or place an order in another window. A sale that expires sends no event.</p>
+    <table><thead><tr><th>Time</th><th>seq</th><th>Event</th><th>Key</th><th>Value</th></tr></thead><tbody id="liveRows"></tbody></table>
   </div>
 </section>
 
@@ -134,12 +142,12 @@
 <section id="users">
   <div class="row">
     <table><tr><th>User (<code>user ls</code>)</th><th>Role</th><th></th></tr>
-      {% for u in users %}<tr><td>{{ u.user }}</td><td>{{ u.role }}</td><td>
-        <form class="inline" method="post" action="/admin/users"><input type="hidden" name="name" value="{{ u.user }}">
+      {% for u in users %}<tr><td>{{ u.name }}</td><td>{{ u.role }}</td><td>
+        <form class="inline" method="post" action="/admin/users"><input type="hidden" name="name" value="{{ u.name }}">
           <select name="role">{% for r in ['read', 'write', 'admin', 'replica'] %}<option {{ 'selected' if r == u.role }}>{{ r }}</option>{% endfor %}</select>
           <button class="secondary" name="action" value="role">Set role</button>
           <input name="password" type="password" placeholder="new password" size="10"><button class="secondary" name="action" value="passwd">passwd</button>
-          <button class="danger" name="action" value="del" onclick="return confirm('Delete {{ u.user }}?')">Delete</button></form></td></tr>{% endfor %}
+          <button class="danger" name="action" value="del" onclick="return confirm('Delete {{ u.name }}?')">Delete</button></form></td></tr>{% endfor %}
     </table>
     <form class="card" method="post" action="/admin/users">
       <h2 style="margin-top:0"><code>user add</code></h2>
@@ -190,6 +198,16 @@ async function refreshNodes() {
   } catch (e) { /* the app may be restarting */ }
 }
 setInterval(refreshNodes, 1000); refreshNodes();
+
+const live = new EventSource('/admin/api/live');
+live.onopen = () => { document.getElementById('liveState').textContent = 'connected'; };
+live.onerror = () => { document.getElementById('liveState').textContent = 'reconnecting'; };
+live.onmessage = message => {
+  const e = JSON.parse(message.data), rows = document.getElementById('liveRows');
+  rows.insertAdjacentHTML('afterbegin', `<tr><td>${new Date().toLocaleTimeString()}</td><td>${e.seq}</td><td class="${e.type === 'set' ? 'ok' : 'bad'}">${e.type}</td>
+    <td><code>${esc(e.key)}</code></td><td><code>${e.type === 'set' ? esc(typeof e.value === 'string' ? e.value : JSON.stringify(e.value)).slice(0, 200) : ''}</code></td></tr>`);
+  while (rows.rows.length > 100) rows.deleteRow(-1);
+};
 
 async function replTest(writes, times = 1) {
   const out = document.getElementById('replResults');

@@ -1,94 +1,140 @@
-"""A minimal ZestDB client: one TCP connection per node and user, shared by the app's threads.
+"""One zestdb client per node and user, shared by the app's threads.
 
-Every command is recorded in `trace` with its node, code and duration, so each page can show what it sent.
+Every call is recorded in `trace` with its node, return code and duration, so each page can show what it sent.
 """
 import contextvars
-import hashlib
-import json
-import socket
-import struct
+import enum
 import threading
 import time
+import warnings
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, cast
 
-trace: contextvars.ContextVar[list | None] = contextvars.ContextVar("trace", default=None)
+import zestdb
 
+if TYPE_CHECKING:
+    # Node and Batch forward every call to a zestdb Client or Pipeline: typed as one, mypy checks the calls
+    _Client = zestdb.Client
+    _Pipeline = zestdb.Pipeline
+else:
+    _Client = _Pipeline = object
 
-class ZestError(Exception):
-    def __init__(self, code: int, reply: dict):
-        message = reply.get("response") if isinstance(reply.get("response"), str) else ""
-        super().__init__(f"ZestDB returned code {code}" + (f": {message}" if message else ""))
-        self.code = code
-        self.reply = reply
+# The app talks to the nodes over the Compose network, without TLS
+warnings.filterwarnings("ignore", category=zestdb.InsecureConnectionWarning)
 
-
-def quote(value: str) -> str:
-    """A value between double quotes, as every command expects it."""
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
-
-
-def _item(data: bytes) -> bytes:
-    return struct.pack("!I", len(data)) + data
+trace: contextvars.ContextVar[list[dict[str, Any]] | None] = contextvars.ContextVar("trace", default=None)
 
 
-class Zest:
-    def __init__(self, node: str, address: str, user: str, password: str):
+def _show(value: object) -> str:
+    return f"{type(value).__name__}.{value.name}" if isinstance(value, enum.Enum) else repr(value)
+
+
+def _describe(name: str, args: tuple[object, ...], kwargs: dict[str, object]) -> str:
+    parts = [_show(a) for a in args] + [f"{k}={_show(v)}" for k, v in kwargs.items()]
+    return f"{name}({', '.join(parts)})"[:160]
+
+
+def _code(result: object) -> int | None:
+    if isinstance(result, zestdb.ZestError):
+        return result.code
+    return int(result.code) if isinstance(result, zestdb.Reply) else 0
+
+
+def _record(node: str, calls: list[str], results: list[Any], start: float) -> None:
+    log = trace.get()
+    if log is not None:
+        ms = round((time.perf_counter() - start) * 1000, 2)
+        log.extend({"node": node, "command": call, "code": _code(result), "ms": ms} for call, result in zip(calls, results))
+
+
+class _Calls:
+    """Runs the methods of `target()` at once and records each call."""
+
+    def __init__(self, node: "Node", target: Callable[[], object], prefix: str = "") -> None:
+        self._node, self._target, self._prefix = node, target, prefix
+
+    def __getattr__(self, name: str) -> Callable[..., Any]:
+        def call(*args: object, **kwargs: object) -> Any:
+            method = getattr(self._target(), name)
+            start, result = time.perf_counter(), None
+            try:
+                result = method(*args, **kwargs)
+                return result
+            except zestdb.ZestError as e:
+                result = e
+                raise
+            finally:
+                _record(self._node.name, [_describe(self._prefix + name, args, kwargs)], [result], start)
+        return call
+
+
+class _Queue:
+    """Queues the calls in `target`, a zestdb pipeline or its `admin`, and remembers them for the trace."""
+
+    def __init__(self, batch: "Batch", target: object, prefix: str) -> None:
+        self._batch, self._target, self._prefix = batch, target, prefix
+
+    def __getattr__(self, name: str) -> Callable[..., "Batch"]:
+        def queue(*args: object, **kwargs: object) -> "Batch":
+            getattr(self._target, name)(*args, **kwargs)
+            self._batch.calls.append(_describe(self._prefix + name, args, kwargs))
+            return self._batch
+        return queue
+
+
+class Batch(_Pipeline):
+    """A zestdb pipeline whose commands are recorded when it runs: they share one round trip."""
+
+    def __init__(self, node: "Node", raise_on_error: bool) -> None:
+        self._node = node
+        self._pipe = node.client.pipeline(raise_on_error=raise_on_error)
+        self.calls: list[str] = []
+        self.admin = cast(zestdb.PipelineAdmin, _Queue(self, self._pipe.admin, "admin."))
+
+    if not TYPE_CHECKING:
+        def __getattr__(self, name: str) -> Callable[..., "Batch"]:
+            return getattr(_Queue(self, self._pipe, ""), name)
+
+    def execute(self) -> list[Any]:
+        start, results = time.perf_counter(), []
+        try:
+            results = self._pipe.execute()
+            return results
+        except zestdb.ZestError as e:
+            results = e.results or []
+            raise
+        finally:
+            _record(self._node.name, self.calls, results, start)
+            self.calls = []
+
+
+class Node(_Client):
+    """A node of the cluster, reached as one user. Connects on first use: the node may not be up yet."""
+
+    def __init__(self, name: str, address: str, user: str, password: str) -> None:
         host, port = address.rsplit(":", 1)
-        self.node = node
-        self.address = (host, int(port))
-        self.token = f"{user}.{hashlib.sha256((user + password).encode()).hexdigest()}"
-        self.lock = threading.Lock()
-        self.sock = None
+        self.name = name
+        self._args = (host, int(port), user, password)
+        self._client: zestdb.Client | None = None
+        self._lock = threading.Lock()
+        self._calls = _Calls(self, lambda: self.client)
+        self._admin_calls = _Calls(self, lambda: self.client.admin, "admin.")
 
-    def _connect(self) -> None:
-        self.sock = socket.create_connection(self.address, timeout=5)
-        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        reply = self._send([f"Authorization: {self.token}"])[0]
-        if reply["code"] != 0:
-            self.sock.close()
-            self.sock = None
-            raise ZestError(reply["code"], reply)
+    @property
+    def client(self) -> zestdb.Client:
+        with self._lock:
+            if self._client is None:
+                host, port, user, password = self._args
+                self._client = zestdb.connect(host, port=port, username=user, password=password, timeout=5, connect_timeout=5)
+            return self._client
 
-    def _send(self, commands: list[str]) -> list[dict]:
-        payload = b"".join(_item(c.encode()) for c in commands)
-        self.sock.sendall(_item(payload))
-        buf = b""
-        while not buf.endswith(b"}\n"):
-            chunk = self.sock.recv(1 << 20)
-            if not chunk:
-                raise ConnectionError(f"{self.node} closed the connection")
-            buf += chunk
-        return [json.loads(part) for part in buf.decode().strip().split("\r\n\r\n")]
+    @property
+    def admin(self) -> zestdb.Admin:
+        return cast(zestdb.Admin, self._admin_calls)
 
-    def batch(self, commands: list[str]) -> list[dict]:
-        """Runs the commands in one round trip and returns their replies, without raising on error codes."""
-        start = time.perf_counter()
-        with self.lock:
-            # Reconnect once: the server closes idle connections after IdleTimeout, and a restarted node drops them.
-            # shortcut: a link lost after the server ran the batch runs it twice; fine for a demo, not for incr in production
-            for attempt in (1, 2):
-                try:
-                    if self.sock is None:
-                        self._connect()
-                    replies = self._send(commands)
-                    break
-                except (OSError, ConnectionError):
-                    self.sock = None
-                    if attempt == 2:
-                        raise
-        log = trace.get()
-        if log is not None:
-            ms = (time.perf_counter() - start) * 1000
-            for command, reply in zip(commands, replies):
-                log.append({"node": self.node, "command": command[:160], "code": reply["code"], "ms": round(ms, 2)})
-        return replies
+    if not TYPE_CHECKING:
+        def __getattr__(self, name: str) -> Callable[..., Any]:
+            return getattr(self._calls, name)
 
-    def run(self, command: str, ok: tuple[int, ...] = (0,)) -> dict:
-        """Runs one command; raises ZestError unless its code is in `ok`."""
-        reply = self.batch([command])[0]
-        if reply["code"] not in ok:
-            raise ZestError(reply["code"], reply)
-        return reply
-
-    def value(self, command: str, ok: tuple[int, ...] = (0,)):
-        """The response of one command."""
-        return self.run(command, ok)["response"]
+    def pipeline(self, *, raise_on_error: bool = True) -> Batch:
+        return Batch(self, raise_on_error)

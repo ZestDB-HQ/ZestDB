@@ -41,10 +41,10 @@ namespace Zest {
         return this->next;
     }
 
-    uint64_t ReplicationLog::subscribe(std::function<void()> wake) {
+    uint64_t ReplicationLog::subscribe(std::function<void()> wake, bool replica) {
         std::lock_guard<std::mutex> lock(this->subscribersMtx);
         const uint64_t id = this->nextSubscriber++;
-        this->subscribers.emplace(id, std::move(wake));
+        this->subscribers.emplace(id, Subscriber{ std::move(wake), replica });
         return id;
     }
 
@@ -53,9 +53,9 @@ namespace Zest {
         this->subscribers.erase(id);
     }
 
-    size_t ReplicationLog::subscriberCount() {
+    size_t ReplicationLog::replicaCount() {
         std::lock_guard<std::mutex> lock(this->subscribersMtx);
-        return this->subscribers.size();
+        return static_cast<size_t>(std::ranges::count_if(this->subscribers, [](const auto& entry) { return entry.second.replica; }));
     }
 
     void ReplicationLog::notify() {
@@ -63,8 +63,8 @@ namespace Zest {
         thread_local std::vector<std::function<void()>> wakers;
         {
             std::lock_guard<std::mutex> lock(this->subscribersMtx);
-            for (const auto& [id, wake] : this->subscribers) {
-                wakers.push_back(wake);
+            for (const auto& [id, subscriber] : this->subscribers) {
+                wakers.push_back(subscriber.wake);
             }
         }
         for (const auto& wake : wakers) {

@@ -1,6 +1,6 @@
 # ZestDB Benchmarks
 
-The scripts in [`benchmark/`](../benchmark/) (Python 3.10+, standard library only) measure a running ZestDB server over the TCP protocol.
+The scripts in [`benchmark/`](../benchmark/) (Python 3.11+) measure a running ZestDB server through the official Python client, [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py). Install it with `pip install -r benchmark/requirements.txt`.
 
 - [Scripts](#scripts)
 - [Running a full benchmark](#running-a-full-benchmark)
@@ -17,23 +17,23 @@ The scripts in [`benchmark/`](../benchmark/) (Python 3.10+, standard library onl
 | `bench_kv.py` | Throughput and latency (avg, median, p95, p99) per batch and per command of every single-key command, for several volumes and batch sizes. |
 | `bench_bulk.py` | Latency of `count`, `keys`, `getby`, `setby` and `delby` for each mode (`sw`, `ct`, `ew`, `re`) and with `lim`, over a populated database. With `--archive`, it also measures `save`, `lsaves` and `restore`. |
 | `bench_concurrency.py` | Aggregate throughput with 1 to N clients in parallel (one process each). The workload is either a GET/SET mix (`--workload getset`) or every client incrementing the same counters (`--workload incr`). |
-| `zest_client.py` | Shared client: framing, authentication, statistics. |
+| `common.py` | Shared options, connection and statistics. |
 
 `bench_kv.py` runs these modes in order, each on the state the previous ones left. Pass `--modes set,get,incr-new` to run only some of them.
 
-| Mode | Command | Case | Expected code |
+| Mode | Call | Case | Expected result |
 | --- | --- | --- | ---: |
-| `set` | `s k "v"` | new key | `0` |
-| `get` / `get-miss` | `g k` | key present / absent | `0` / `200` |
-| `get-hot` | `g k` | as many reads as `get`, cycling over 1% of the keys (the case a cache is for) | `0` |
-| `exists` / `exists-miss` | `exists k` | key present / absent | `0` |
-| `setnx-new` / `setnx-existing` | `setnx k "v"` | key absent / present | `0` / `207` |
-| `cas-match` / `cas-mismatch` | `cas k "v" "w"` | value equal / different | `0` / `208` |
-| `incr-new` / `incr-existing` / `decr` | `incr k`, `incr k 5`, `decr k` | key absent / present | `0` |
-| `setex` / `ttl` / `expire` / `persist` | TTL commands | key present | `0` |
-| `del` / `del-miss` | `d k` | key present / absent | `0` / `200` |
+| `set` | `set(k, "v")` | new key | `None` |
+| `get` / `get-miss` | `get(k)` | key present / absent | the value / `None` |
+| `get-hot` | `get(k)` | as many reads as `get`, cycling over 1% of the keys (the case a cache is for) | the value |
+| `exists` / `exists-miss` | `exists(k)` | key present / absent | `True` / `False` |
+| `setnx-new` / `setnx-existing` | `setnx(k, "v")` | key absent / present | `True` / `False` |
+| `cas-match` / `cas-mismatch` | `cas(k, "v", "w")` | value equal / different | `True` / `False` |
+| `incr-new` / `incr-existing` / `decr` | `incr(k)`, `incr(k, 5)`, `decr(k)` | key absent / present | `1` / `6` / `5` |
+| `setex` / `ttl` / `expire` / `persist` | `set(k, "v", ttl=3600)`, `ttl(k)`, `expire(k, 3600)`, `persist(k)` | key present | `None` / the TTL / `True` / `True` |
+| `del` / `del-miss` | `delete(k)` | key present / absent | `True` / `False` |
 
-A response counts as an error only when its code differs from the expected one, so the refusals above are not errors. With `--workload incr`, `bench_concurrency.py` also checks that no increment was lost: the `lost` column must stay at `0`.
+The commands of a batch go through one pipeline (`client.pipeline()`), sent in one frame. A command counts as an error when it fails or its result differs from the expected one, so the refusals above (`False`, `None`) are not errors. With `--workload incr`, `bench_concurrency.py` also checks that no increment was lost: the `lost` column must stay at `0`.
 
 Options of each script:
 
@@ -85,6 +85,10 @@ cmake -S . -B build/Release -DCMAKE_BUILD_TYPE=Release && cmake --build build/Re
 Then run the scripts from the repository root. `bench_bulk.py --archive` goes last.
 
 ```bash
+pip install -r benchmark/requirements.txt
+```
+
+```bash
 mkdir -p benchmark/results
 ```
 ```bash
@@ -110,6 +114,7 @@ The per-command statistics are visible on `http://localhost:1237` while the scri
 **Setup**
 
 - Client and server on the same machine: WSL2 Ubuntu, localhost.
+- Measured before the scripts moved to zestdb-py, with a client that sent raw frames and did not decode the replies. The current scripts also time zestdb-py's decoding, so rerun them before comparing.
 - Server config: `CacheSize: 2000`, `FlushInterval: 10`, `fsyncOnWrite: false`, automatic archiving off.
 
 **Outcome**: 0 errors across every run, and 0 lost increments.

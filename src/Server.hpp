@@ -24,6 +24,7 @@ namespace Zest {
     using asio::ip::tcp;
 
     class ZestDB;
+    struct Observer;
     class UserLimiter;
 
     /// True if this host can listen on IPv6 and IPv4 with one socket (false where IPv6 is disabled, as in some containers).
@@ -34,6 +35,36 @@ namespace Zest {
 
     /// A client connection, plain or TLS; the session code is written once for both through std::visit.
     using ZestStream = std::variant<tcp::socket, asio::ssl::stream<tcp::socket>>;
+
+    class Session;
+
+    /// The observers (`observe`) of one IO thread. It reads each write of the replication log once for all of them, and at
+    /// most every MIN_INTERVAL: the writers then pay the same whatever the number of observers.
+    ///
+    /// Used on its IO thread only, except for the wake-up a writer posts.
+    class ObserverHub : public std::enable_shared_from_this<ObserverHub> {
+    public:
+        ObserverHub(asio::io_context& io, ZestDB& db);
+        ~ObserverHub();
+        /// Sends to `session` the events it wants, from the next write on.
+        void add(const std::shared_ptr<Session>& session);
+
+    private:
+        /// Hands the new events to the observers, then runs again until there is none left.
+        void run();
+        /// Stops following the log: no observer is left, or it dropped events the hub had not read.
+        void unsubscribe();
+
+        static constexpr size_t MAX_EVENTS_PER_RUN = 1024;
+        static constexpr std::chrono::milliseconds MIN_INTERVAL{ 5 };
+
+        ZestDB& db_;
+        asio::steady_timer timer_;
+        std::vector<std::weak_ptr<Session>> observers_;
+        uint64_t subscription_ = 0;
+        uint64_t cursor_ = 0;              // sequence number of the next event to read
+        std::atomic<bool> awake_{ false }; // run() is running or scheduled: the writers need not wake it
+    };
 
     /// One client connection. It reads length-prefixed batches, runs their commands with ZestDB::execCmd and writes back
     /// one JSON reply per command.
@@ -49,7 +80,7 @@ namespace Zest {
         };
 
         /// `activeSessions` counts the open sessions for MaxConnections; this session adds itself and removes itself.
-        Session(ZestStream stream, ZestDB& db, Limits limits, std::shared_ptr<std::atomic<size_t>> activeSessions);
+        Session(ZestStream stream, ZestDB& db, Limits limits, std::shared_ptr<std::atomic<size_t>> activeSessions, std::shared_ptr<ObserverHub> hub);
         ~Session();
         /// Checks the client's address, starts the inactivity timer, runs the TLS handshake if needed, then reads.
         void start();
@@ -59,8 +90,8 @@ namespace Zest {
         /// Closes the session like drain() if it is authenticated as `username` (deleted user, or new password).
         /// Must run on the session's executor.
         void revokeIfUser(const std::string& username);
-        /// Closes the session if it is a replication link. Must run on the session's executor.
-        void closeIfReplica();
+        /// Closes the session if it is the link of a replica or an observer. Must run on the session's executor.
+        void closeIfStream();
 
         /// The executor (IO thread) the session runs on.
         asio::any_io_executor executor() {
@@ -68,6 +99,8 @@ namespace Zest {
         }
 
     private:
+        friend class ObserverHub;
+
         /// Reads the 4-byte length of the next request (or closes the session while draining).
         void do_read_size();
         /// Reads a request of `size` bytes, runs each of its commands, syncs the WAL once, then sends all the replies.
@@ -82,6 +115,10 @@ namespace Zest {
         std::string handle_command(const std::string& cmd, bool& should_close);
         /// `replicate <historyId> <fromSeq>`, for the `replica` role only, once per session (see ZestDB::replicationHandshake).
         ResultType handle_replicate(const std::string& cmd, Role role);
+        /// `observe <mode> <pattern> [on set|del]`, once per session: from its reply on, the session only sends events.
+        ResultType handle_observe(const std::string& cmd, Role role);
+        /// Sends events to an observer, or closes its link if it does not read them fast enough (MAX_UNSENT).
+        void push_events(const std::string& lines);
         /// Turns the session into the sender of a replica: from `fromSeq` on, every write of the replication log is
         /// sent to it, and a heartbeat when there is none.
         void start_stream(uint64_t fromSeq);
@@ -93,7 +130,7 @@ namespace Zest {
         /// Sends the events after the cursor, MAX_EVENTS_PER_FRAME at most, unless a write is in progress (its end
         /// calls it again). Closes the link if the log no longer holds the cursor: the replica then needs a full sync.
         void send_events();
-        /// Sends an empty frame every HEARTBEAT_INTERVAL while nothing else is being sent.
+        /// Sends an empty frame (an empty line to an observer) every HEARTBEAT_INTERVAL while nothing else is being sent.
         void schedule_heartbeat();
 
         /// Pushes the inactivity deadline back (AuthTimeout before authentication, IdleTimeout after).
@@ -113,6 +150,7 @@ namespace Zest {
         static constexpr uint32_t MAX_PAYLOAD_SIZE = 64 * 1024 * 1024;
         // shortcut: bounded in events, not bytes; with values near SegSize a frame can reach several hundred MB
         static constexpr size_t MAX_EVENTS_PER_FRAME = 1024;
+        static constexpr size_t MAX_UNSENT = size_t{ 16 } * 1024 * 1024; // bytes waiting for a slow observer
         static constexpr std::chrono::seconds HEARTBEAT_INTERVAL{ 1 };
         static constexpr size_t SNAPSHOT_CHUNK = size_t{ 1024 } * 1024;
 
@@ -129,9 +167,11 @@ namespace Zest {
         std::string username_;
         std::string tokenHash_; // of the token the session logged in with: a new password makes it stale
         bool authenticated_ = false;
-        bool replicating_ = false; // a replica's link, past its `replicate` handshake: never idle-timed out
-        bool streaming_ = false;   // sending the replication log from cursor_
-        uint64_t cursor_ = 0;      // sequence number of the next event to send
+        bool pushOnly_ = false;              // past a `replicate` or `observe`: takes no request, never idle-timed out
+        std::unique_ptr<Observer> observer_; // set on an observer's link while it is open
+        std::shared_ptr<ObserverHub> hub_;   // of the session's IO thread
+        bool streaming_ = false;             // sending the replication log from cursor_
+        uint64_t cursor_ = 0;                // sequence number of the next event to send
         uint64_t subscription_ = 0;
         std::atomic<bool> wakePending_{ false }; // a send_events() is already posted for the new events
         std::filesystem::path snapshotPath_;     // the full sync's archive, deleted with the session
@@ -150,6 +190,7 @@ namespace Zest {
         } discard_;
 
         std::deque<std::string> write_queue_;
+        size_t unsent_ = 0;              // bytes of write_queue_
         bool closing_ = false;           // close once the queue is written
         bool waitingForRequest_ = false; // idle: waiting for the length of the next request
         bool draining_ = false;          // the server is stopping
@@ -168,8 +209,8 @@ namespace Zest {
 
         /// Closes every session of `username`: an idle one at once, a busy one once its current command is answered.
         void revokeUser(const std::string& username);
-        /// Closes every replication link (after a `restore`: the replicas need a full sync).
-        void closeReplicas();
+        /// Closes the link of every replica and observer (after a `restore`: the data changed without any event).
+        void closeStreams();
 
         /// Number of open client sessions, authenticated or not.
         size_t connections() const {
@@ -187,6 +228,7 @@ namespace Zest {
         static constexpr std::chrono::seconds DRAIN_TIMEOUT{ 5 };
 
         std::vector<std::unique_ptr<asio::io_context>> workers_;
+        std::vector<std::shared_ptr<ObserverHub>> hubs_; // one per worker
         std::vector<asio::executor_work_guard<asio::io_context::executor_type>> workGuards_;
         std::vector<std::thread> workerThreads_;
         std::vector<std::future<void>> workersDone_; // ready once a worker's run() returned

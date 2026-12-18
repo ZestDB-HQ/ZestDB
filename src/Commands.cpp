@@ -20,7 +20,6 @@
 #include "Logger.hpp"
 #include "ZestDB.hpp"
 #include "lib/json.hpp"
-#include "lib/node.hpp"
 
 namespace Zest {
 
@@ -122,6 +121,8 @@ namespace Zest {
             } catch (const std::regex_error&) {
                 validMode = false;
             }
+        } else if (mode == "eq") {
+            valid.func = [pat = std::string(pattern)](std::string_view key) { return key == pat; };
         } else if (mode == "sw") {
             valid.func = [pat = std::string(pattern)](std::string_view key) { return key.starts_with(pat); };
         } else if (mode == "ct") {
@@ -227,6 +228,58 @@ namespace Zest {
             out.name = it->second;
         }
         return true;
+    }
+
+    bool ZestDB::isObserve(std::string_view command) {
+        const std::string head = toLowerStr(command.substr(0, 8));
+        return head == "observe" || head == "observe ";
+    }
+
+    ResultType ZestDB::parseObserve(const std::string& command, Role role, Observer& out) const {
+        if (role == Role::Replica) {
+            return { ResultType::Code::PermissionDenied };
+        }
+        Command c;
+        if (!parseCommand(command, c) || c.words.size() < 3) {
+            return { ResultType::Code::MissingArguments };
+        }
+        auto [rule, valid] = this->createValidationRule(toLowerStr(c.words[1]), c.words[2]);
+        if (!valid) {
+            return { ResultType::Code::InvalidRegex };
+        }
+        out.rule = std::move(rule);
+        if (c.words.size() > 3) {
+            const std::string event = c.words.size() == 5 && toLowerStr(c.words[3]) == "on" ? toLowerStr(c.words[4]) : "";
+            if (event != "set" && event != "del") {
+                return { ResultType::Code::InvalidMode };
+            }
+            out.onSet = event == "set";
+            out.onDel = event == "del";
+        }
+        return { ResultType::Code::Success };
+    }
+
+    std::optional<KeyEvent> ZestDB::keyEvent(const ReplicationEvent& event) {
+        // A WAL record: `s <key> "<value>"`, `setexat <key> <ms> "<value>"`, `d <key>`, or a TTL change, which is no event
+        const std::string_view cmd(event.cmd);
+        const size_t nameEnd = cmd.find(' ');
+        const std::string_view name = cmd.substr(0, nameEnd);
+        if (nameEnd == std::string_view::npos || (name != "d" && name != "s" && name != "setexat")) {
+            return std::nullopt;
+        }
+        const size_t keyEnd = std::min(cmd.find(' ', nameEnd + 1), cmd.size());
+        return KeyEvent{ event.seq, name == "d", cmd.substr(nameEnd + 1, keyEnd - nameEnd - 1), cmd.substr(keyEnd) };
+    }
+
+    std::string KeyEvent::toJson() const {
+        json out = { { "event", this->del ? "del" : "set" }, { "key", std::string(this->key) }, { "seq", this->seq } };
+        if (!this->del) {
+            size_t pos = this->rest.find('"');
+            std::string value;
+            readQuoted(this->rest, pos, value);
+            out["value"] = std::move(value);
+        }
+        return out.dump(-1, ' ', false, json::error_handler_t::replace) + '\n';
     }
 
     const std::unordered_map<std::string_view, ZestDB::CommandSpec>& ZestDB::commandTable() {
@@ -966,6 +1019,7 @@ namespace Zest {
         oss << "delby <mode> <pattern> [lim <n>]       - Delete keys matching "
                "pattern"
             << "\n";
+        oss << "observe <mode> <pattern> [on set|del]  - Push every change of the matching keys to the client (TCP connections only)" << "\n";
         oss << "flush                                  - Flush all data in "
                "memory "
                "to the disk"
@@ -1004,6 +1058,7 @@ namespace Zest {
         oss << "\n";
         oss << "Modes:" << "\n";
         oss << "  re  - regex" << "\n";
+        oss << "  eq  - exact key" << "\n";
         oss << "  sw  - starts with" << "\n";
         oss << "  ct  - contains" << "\n";
         oss << "  ew  - ends with" << "\n";

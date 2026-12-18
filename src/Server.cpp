@@ -4,6 +4,7 @@
 #include <format>
 #include <future>
 #include <istream>
+#include <ranges>
 
 #include "Logger.hpp"
 #include "RateLimiter.hpp"
@@ -21,13 +22,14 @@ namespace Zest {
         constexpr uint32_t DISCARD_CHUNK = 64 * 1024;
     } // namespace
 
-    Session::Session(ZestStream stream, ZestDB& db, Limits limits, std::shared_ptr<std::atomic<size_t>> activeSessions)
+    Session::Session(ZestStream stream, ZestDB& db, Limits limits, std::shared_ptr<std::atomic<size_t>> activeSessions, std::shared_ptr<ObserverHub> hub)
         : stream_(std::move(stream)),
           timer_(std::visit([](auto& s) { return s.get_executor(); }, stream_)),
           heartbeat_(timer_.get_executor()),
           db_(db),
           limits_(limits),
-          activeSessions_(std::move(activeSessions)) {
+          activeSessions_(std::move(activeSessions)),
+          hub_(std::move(hub)) {
         this->activeSessions_->fetch_add(1);
     }
 
@@ -78,7 +80,7 @@ namespace Zest {
     }
 
     void Session::touch() {
-        if (this->replicating_) {
+        if (this->pushOnly_) {
             this->deadline_ = std::chrono::steady_clock::time_point::max();
             return;
         }
@@ -113,8 +115,8 @@ namespace Zest {
         }
     }
 
-    void Session::closeIfReplica() {
-        if (this->replicating_) {
+    void Session::closeIfStream() {
+        if (this->pushOnly_) {
             this->close_stream();
         }
     }
@@ -141,8 +143,8 @@ namespace Zest {
             [this, self](auto& stream) {
                 asio::async_read(stream, this->buffer_, asio::transfer_exactly(4), [this, self](std::error_code ec, std::size_t length) {
                     this->waitingForRequest_ = false;
-                    if (!ec && this->replicating_) {
-                        ZestLog(LogLevel::Warning, std::format("Replication: {} sent a request on its replication link, closing it", this->remote_ip_));
+                    if (!ec && this->pushOnly_) {
+                        ZestLog(LogLevel::Warning, std::format("Session: {} sent a request on its replication or observe link, closing it", this->remote_ip_));
                         this->close_stream();
                         return;
                     }
@@ -363,6 +365,9 @@ namespace Zest {
         if (cmd == "replicate" || cmd.starts_with("replicate ")) {
             return ZestDB::responseToJson(this->handle_replicate(cmd, *role));
         }
+        if (ZestDB::isObserve(cmd)) {
+            return ZestDB::responseToJson(this->handle_observe(cmd, *role));
+        }
 
         try {
             return ZestDB::responseToJson(this->db_.execCmd(cmd, *role, false, this->username_));
@@ -373,7 +378,7 @@ namespace Zest {
     }
 
     ResultType Session::handle_replicate(const std::string& cmd, Role role) {
-        if (role != Role::Replica || this->replicating_) {
+        if (role != Role::Replica || this->pushOnly_) {
             return { ResultType::Code::PermissionDenied };
         }
         std::istringstream in(cmd.substr(std::string_view("replicate").size()));
@@ -385,7 +390,7 @@ namespace Zest {
         bool stream = false;
         ResultType result = this->db_.replicationHandshake(this->remote_ip_, historyId, fromSeq, &stream);
         if (result.code == ResultType::Code::Success) {
-            this->replicating_ = true;
+            this->pushOnly_ = true;
             this->touch();
             // Posted, so what follows goes after the handshake reply, which is queued once the batch is done
             if (stream) {
@@ -395,6 +400,137 @@ namespace Zest {
             }
         }
         return result;
+    }
+
+    ResultType Session::handle_observe(const std::string& cmd, Role role) {
+        if (this->pushOnly_) {
+            return { ResultType::Code::PermissionDenied };
+        }
+        auto observer = std::make_unique<Observer>();
+        ResultType result = this->db_.parseObserve(cmd, role, *observer);
+        if (result.code == ResultType::Code::Success) {
+            this->db_.startReplicationLog();
+            this->observer_ = std::move(observer);
+            this->pushOnly_ = true;
+            this->touch();
+            // The hub runs later on this thread, so the events go after the reply
+            this->hub_->add(this->shared_from_this());
+            this->schedule_heartbeat();
+        }
+        return result;
+    }
+
+    void Session::push_events(const std::string& lines) {
+        if (this->draining_) {
+            return;
+        }
+        if (this->unsent_ > MAX_UNSENT) {
+            ZestLog(LogLevel::Warning, std::format("Observe: {} reads its events too slowly, closing its link", this->remote_ip_));
+            this->close_stream();
+            return;
+        }
+        this->queue_write(lines);
+    }
+
+    ObserverHub::ObserverHub(asio::io_context& io, ZestDB& db)
+        : db_(db),
+          timer_(io) {
+    }
+
+    ObserverHub::~ObserverHub() {
+        this->unsubscribe();
+    }
+
+    void ObserverHub::add(const std::shared_ptr<Session>& session) {
+        ReplicationLog& log = this->db_.getReplicationLog();
+        session->cursor_ = log.nextSeq();
+        if (this->subscription_ == 0) {
+            this->cursor_ = session->cursor_;
+            // Called by every write: one post at most until run() has caught up
+            this->subscription_ = log.subscribe(
+                [weak = this->weak_from_this()] {
+                    if (auto hub = weak.lock(); hub && !hub->awake_.exchange(true)) {
+                        asio::post(hub->timer_.get_executor(), [hub] { hub->run(); });
+                    }
+                },
+                false);
+        }
+        this->observers_.push_back(session);
+    }
+
+    void ObserverHub::unsubscribe() {
+        if (this->subscription_ != 0) {
+            this->db_.getReplicationLog().unsubscribe(this->subscription_);
+            this->subscription_ = 0;
+        }
+        this->observers_.clear();
+    }
+
+    void ObserverHub::run() {
+        std::vector<std::pair<std::shared_ptr<Session>, std::string>> open; // with the events to send to each
+        for (const auto& weak : this->observers_) {
+            if (auto session = weak.lock(); session && session->observer_) {
+                open.emplace_back(std::move(session), "");
+            }
+        }
+        if (open.empty()) {
+            this->unsubscribe();
+            this->awake_ = false;
+            return;
+        }
+        if (open.size() < this->observers_.size()) {
+            this->observers_.assign(std::views::keys(open).begin(), std::views::keys(open).end());
+        }
+
+        ReplicationLog& log = this->db_.getReplicationLog();
+        std::vector<ReplicationEvent> events;
+        if (!log.since(this->cursor_, events, MAX_EVENTS_PER_RUN)) {
+            ZestLog(LogLevel::Warning, std::format("Observe: more than historySize writes behind, closing {} observers", open.size()));
+            for (auto& [session, lines] : open) {
+                session->close_stream();
+            }
+            this->unsubscribe();
+            this->awake_ = false;
+            return;
+        }
+        if (events.empty()) {
+            this->awake_ = false;
+            // A write may have come after since() and found the hub awake
+            if (log.nextSeq() != this->cursor_ && !this->awake_.exchange(true)) {
+                asio::post(this->timer_.get_executor(), [self = this->shared_from_this()] { self->run(); });
+            }
+            return;
+        }
+
+        for (const ReplicationEvent& e : events) {
+            const std::optional<KeyEvent> event = ZestDB::keyEvent(e);
+            if (!event) {
+                continue;
+            }
+            std::string line; // built once, for the first observer that wants it
+            for (auto& [session, lines] : open) {
+                if (e.seq >= session->cursor_ && session->observer_->wants(*event)) {
+                    if (line.empty()) {
+                        line = event->toJson();
+                    }
+                    lines += line;
+                }
+            }
+        }
+        this->cursor_ = events.back().seq + 1;
+        for (auto& [session, lines] : open) {
+            if (!lines.empty()) {
+                session->push_events(lines);
+            }
+        }
+
+        if (events.size() == MAX_EVENTS_PER_RUN) {
+            // More may wait; the sessions of this thread go first
+            asio::post(this->timer_.get_executor(), [self = this->shared_from_this()] { self->run(); });
+            return;
+        }
+        this->timer_.expires_after(MIN_INTERVAL);
+        this->timer_.async_wait([self = this->shared_from_this()](std::error_code) { self->run(); });
     }
 
     void Session::start_stream(uint64_t fromSeq) {
@@ -488,11 +624,11 @@ namespace Zest {
     void Session::schedule_heartbeat() {
         this->heartbeat_.expires_after(HEARTBEAT_INTERVAL);
         this->heartbeat_.async_wait([self = this->shared_from_this()](std::error_code ec) {
-            if (ec || !self->streaming_) {
+            if (ec || (!self->streaming_ && !self->observer_)) {
                 return;
             }
             if (self->write_queue_.empty()) {
-                self->queue_write(std::string(4, '\0'));
+                self->queue_write(self->observer_ ? "\n" : std::string(4, '\0'));
             }
             self->schedule_heartbeat();
         });
@@ -501,6 +637,7 @@ namespace Zest {
     void Session::queue_write(const std::string& message, bool closeAfter) {
         bool write_in_progress = !write_queue_.empty();
         write_queue_.push_back(message);
+        unsent_ += message.size();
         closing_ = closeAfter;
 
         if (!write_in_progress) {
@@ -514,6 +651,7 @@ namespace Zest {
             [this, self](auto& stream) {
                 asio::async_write(stream, asio::buffer(write_queue_.front()), [this, self](std::error_code ec, std::size_t) {
                     if (!ec) {
+                        unsent_ -= write_queue_.front().size();
                         write_queue_.pop_front();
                         if (!write_queue_.empty()) {
                             this->do_write();
@@ -534,6 +672,7 @@ namespace Zest {
 
     void Session::close_stream() {
         this->streaming_ = false;
+        this->observer_.reset();
         this->timer_.cancel();
         this->heartbeat_.cancel();
         std::visit(
@@ -544,11 +683,11 @@ namespace Zest {
             this->stream_);
     }
 
-    void Server::closeReplicas() {
+    void Server::closeStreams() {
         std::lock_guard<std::mutex> lock(this->sessionsMtx_);
         for (auto& weak : this->sessions_) {
             if (auto session = weak.lock()) {
-                asio::post(session->executor(), [session] { session->closeIfReplica(); });
+                asio::post(session->executor(), [session] { session->closeIfStream(); });
             }
         }
     }
@@ -624,6 +763,7 @@ namespace Zest {
           limits_{ std::chrono::seconds(db.getSettings().AuthTimeout), std::chrono::seconds(db.getSettings().IdleTimeout) } {
         for (auto& worker : this->workers_) {
             this->workGuards_.push_back(asio::make_work_guard(*worker));
+            this->hubs_.push_back(std::make_shared<ObserverHub>(*worker, db));
         }
         ZestLog(LogLevel::Info, std::format("Server: listening on port {} with {} IO threads", port, this->workers_.size()));
         if (this->useSSL_) {
@@ -704,8 +844,8 @@ namespace Zest {
     }
 
     void Server::do_accept() {
-        auto& worker = *this->workers_[this->nextWorker_++ % this->workers_.size()];
-        this->acceptor_.async_accept(worker.get_executor(), [this](std::error_code ec, tcp::socket socket) {
+        const size_t index = this->nextWorker_++ % this->workers_.size();
+        this->acceptor_.async_accept(this->workers_[index]->get_executor(), [this, index](std::error_code ec, tcp::socket socket) {
             if (ec == asio::error::operation_aborted) {
                 return;
             }
@@ -728,9 +868,9 @@ namespace Zest {
                 auto executor = socket.get_executor();
                 std::shared_ptr<Session> session;
                 if (this->useSSL_) {
-                    session = std::make_shared<Session>(asio::ssl::stream<tcp::socket>(std::move(socket), this->ssl_context_), this->db_, this->limits_, this->activeSessions_);
+                    session = std::make_shared<Session>(asio::ssl::stream<tcp::socket>(std::move(socket), this->ssl_context_), this->db_, this->limits_, this->activeSessions_, this->hubs_[index]);
                 } else {
-                    session = std::make_shared<Session>(std::move(socket), this->db_, this->limits_, this->activeSessions_);
+                    session = std::make_shared<Session>(std::move(socket), this->db_, this->limits_, this->activeSessions_, this->hubs_[index]);
                 }
                 {
                     // Pruned on each connection, so the list does not keep growing with closed sessions

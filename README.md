@@ -44,6 +44,15 @@ zestdb> incr visits
 
 The provided `config.yaml` has a development account (`bob`/`bob`) and only accepts local connections. Replace the account before opening the server to other addresses.
 
+## Clients
+
+| Language | Package |
+| --- | --- |
+| Python | [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py) |
+| JavaScript / TypeScript | [zestdb-js](https://github.com/ZestDB-HQ/zestdb-js) |
+
+Any other language can talk to the server through [the network protocol](docs/protocol.md).
+
 ## Performance
 
 These results are from one run on a single machine, with client and server side by side; there were no errors.

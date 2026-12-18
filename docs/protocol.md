@@ -1,6 +1,6 @@
 # Network protocol
 
-Clients talk to the TCP server (`DBPort`, default `7321`) using a length-prefixed, big-endian framing. The official Python client, [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py), implements it.
+Clients talk to the TCP server (`DBPort`, default `7321`) using a length-prefixed, big-endian framing. The official clients, [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py) for Python and [zestdb-js](https://github.com/ZestDB-HQ/zestdb-js) for JavaScript, implement it.
 
 ## Server
 

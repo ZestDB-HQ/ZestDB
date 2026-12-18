@@ -39,9 +39,9 @@ namespace Zest {
         return this->shards[static_cast<size_t>(shardId)]->set(key, value, expiresAt);
     }
 
-    ResultType ShardManager::setnx(const std::string& key, const std::string& value) {
+    ResultType ShardManager::setnx(const std::string& key, const std::string& value, uint64_t expiresAt) {
         int shardId = this->getShardId(key);
-        return this->shards[static_cast<size_t>(shardId)]->setnx(key, value);
+        return this->shards[static_cast<size_t>(shardId)]->setnx(key, value, expiresAt);
     }
 
     ResultType ShardManager::replace(const std::string& key, const std::string& value, uint64_t& expiresAt) {
@@ -64,12 +64,32 @@ namespace Zest {
         return this->shards[static_cast<size_t>(shardId)]->getTTL(key);
     }
 
-    ResultType ShardManager::del(const std::string& key) {
+    ResultType ShardManager::del(const std::string& key, const std::string* expected) {
         int shardId = this->getShardId(key);
-        return this->shards[static_cast<size_t>(shardId)]->del(key);
+        return this->shards[static_cast<size_t>(shardId)]->del(key, expected);
     }
 
     ResultType ShardManager::getBy(ValidationRule& valid) {
+        if (valid.limit != UINT_MAX) {
+            nlohmann::json rows = nlohmann::json::array();
+            ValidationRule page = valid;
+            // An empty page means the end to the client: go on if every key of this one was deleted before it was read
+            while (rows.empty()) {
+                std::vector<std::string> keys = this->firstMatchingKeys(page, &PerfMonitoring::addGetByStats);
+                if (keys.empty()) {
+                    break;
+                }
+                for (const auto& key : keys) {
+                    ResultType r = this->shards[static_cast<size_t>(this->getShardId(key))]->peek(key);
+                    if (r.code == ResultType::Code::Success) {
+                        rows.push_back(nlohmann::json::object({ { key, std::move(r.response) } }));
+                    }
+                }
+                page.startAfter(std::move(keys.back()));
+            }
+            return { ResultType::Code::Success, rows.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), static_cast<long long>(rows.size()) };
+        }
+
         // The shards share this counter to respect the limit together; it lives on this stack frame, which outlives
         // every task since the futures are all waited for below
         std::atomic<unsigned int> globalCount(0);
@@ -101,11 +121,11 @@ namespace Zest {
         return { ResultType::Code::Success, std::move(merged), totalMatches };
     }
 
-    std::vector<std::string> ShardManager::firstMatchingKeys(const ValidationRule& valid, bool recordKeysStats) {
+    std::vector<std::string> ShardManager::firstMatchingKeys(const ValidationRule& valid, Shard::AddStats addStats) {
         std::vector<std::future<std::vector<std::string>>> perShard;
         for (auto& shard : this->shards) {
             Shard* rawShard = shard.get();
-            perShard.push_back(this->threadPool->enqueue([rawShard, &valid, recordKeysStats]() { return rawShard->matchingKeys(valid, recordKeysStats); }));
+            perShard.push_back(this->threadPool->enqueue([rawShard, &valid, addStats]() { return rawShard->matchingKeys(valid, addStats); }));
         }
         std::vector<std::string> keys;
         for (auto& f : perShard) {
@@ -216,7 +236,7 @@ namespace Zest {
     }
 
     ResultType ShardManager::keys(const ValidationRule& valid) {
-        const std::vector<std::string> keys = this->firstMatchingKeys(valid, true);
+        const std::vector<std::string> keys = this->firstMatchingKeys(valid, &PerfMonitoring::addKeysStats);
         return { ResultType::Code::Success, nlohmann::json(keys).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), static_cast<long long>(keys.size()) };
     }
 

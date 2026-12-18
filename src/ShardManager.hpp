@@ -22,12 +22,13 @@ namespace Zest {
 
         ResultType get(const std::string& key);
         ResultType set(const std::string& key, const std::string& value, uint64_t expiresAt = 0);
-        ResultType del(const std::string& key);
+        ResultType del(const std::string& key, const std::string* expected = nullptr);
 
         ResultType setTTL(const std::string& key, uint64_t expiresAt);
         ResultType getTTL(const std::string& key);
 
-        /// Runs getBy on every shard in parallel and merges their JSON arrays; the limit, if any, is shared by all shards.
+        /// Runs getBy on every shard in parallel and merges their JSON arrays, in no particular order.
+        /// With a limit, the `limit` smallest matching keys, sorted.
         ResultType getBy(ValidationRule& valid);
         /// Without a limit, runs setBy on every shard in parallel. With a limit, writes the `limit` smallest matching keys,
         /// so replaying the same command from the WAL picks the same keys.
@@ -36,7 +37,7 @@ namespace Zest {
         ResultType delBy(ValidationRule& valid);
 
         ResultType incr(const std::string& key, int64_t delta, uint64_t& expiresAt);
-        ResultType setnx(const std::string& key, const std::string& value);
+        ResultType setnx(const std::string& key, const std::string& value, uint64_t expiresAt = 0);
         ResultType replace(const std::string& key, const std::string& value, uint64_t& expiresAt);
         ResultType cas(const std::string& key, const std::string& expected, const std::string& value, uint64_t& expiresAt);
 
@@ -67,7 +68,7 @@ namespace Zest {
         bool syncWAL();
 
         /// The sorted matching keys of every shard, at most `valid.limit` of them (the smallest ones).
-        std::vector<std::string> firstMatchingKeys(const ValidationRule& valid, bool recordKeysStats = false);
+        std::vector<std::string> firstMatchingKeys(const ValidationRule& valid, Shard::AddStats addStats = nullptr);
         /// Applies new settings to every shard.
         void reloadSettings(Settings& set);
 

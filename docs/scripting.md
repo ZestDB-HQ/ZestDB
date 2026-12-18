@@ -16,7 +16,7 @@ Complete scripts for real cases are in [`examples/lua-scripts/`](https://github.
 | [`bank.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/bank.lua) | Procedures with checks and compensation |
 | [`rate_limit.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/rate_limit.lua) | A counter with a TTL as a time window |
 | [`sessions.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/sessions.lua) | `zest.setnx`, `zest.expire` |
-| [`locks.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/locks.lua) | `zest.setnx` with a TTL |
+| [`locks.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/locks.lua) | `zest.setnx` with a TTL, `zest.delif` |
 | [`maintenance.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/maintenance.lua) | `zest.keys`, `zest.count`, `zest.ttl`, `zest.persist`, varargs |
 | [`api.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/api.lua) | `zest.call` to reuse the functions of other scripts, `pcall` to release a lock when a call fails |
 
@@ -61,8 +61,9 @@ While a file is being loaded, it may only call `register_function` and `register
 | `zest.ttl(key)` | Seconds left, `-1` without a TTL, `-2` if the key does not exist |
 | `zest.expire(key, seconds)` / `zest.persist(key)` | `true` if the key exists |
 | `zest.incr(key [, n])` | The new value (a missing key counts as 0) |
-| `zest.setnx(key, value)` | `true` if the key was created |
+| `zest.setnx(key, value [, ttl])` | `true` if the key was created; `ttl` is a positive number of seconds |
 | `zest.cas(key, expected, value)` | `true` if the value was replaced |
+| `zest.delif(key, expected)` | `true` if the key held `expected` and was deleted |
 | `zest.count([mode, pattern])` | The number of live keys |
 | `zest.keys([mode, pattern [, lim]])` | A table of keys, sorted; with `lim` (a positive number), the `lim` smallest ones |
 | `zest.call(name, ...)` | Runs the function `name`, which another script may have registered, as `call name ...` does: the arguments are converted with `tostring`, and the result is the response, a string (`""` for `nil`). An unknown function fails with code `602`. Calls nested more than 16 levels stop with `604`. |
@@ -94,6 +95,7 @@ Triggers run for these commands:
 | --- | --- | --- |
 | `s`, `setex`, `setexat` | ✓ | ✓ |
 | `setnx`, `cas` | ✓ | ✓ |
+| `del`, `delif` | ✓ | ✓ |
 | `setby` / `delby` | ✓ (once per row) | ✓ (once per row) |
 | `zest.set` / `zest.del` from a script | ✓ | ✓ |
 | `incr` / `decr` | | ✓ (only `after`, since the value is computed under the shard lock) |

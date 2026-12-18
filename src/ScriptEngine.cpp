@@ -564,6 +564,16 @@ namespace Zest {
                 throw std::runtime_error(std::format("zest.{} cannot be called while the script loads", what));
             }
         };
+        // An optional TTL in seconds as an absolute date, 0 without one
+        auto expiryOf = [](const char* what, const sol::optional<int64_t>& ttl) -> uint64_t {
+            if (!ttl) {
+                return 0;
+            }
+            if (*ttl <= 0) {
+                throw std::runtime_error(std::format("zest.{}: the ttl must be a positive number of seconds", what));
+            }
+            return nowMs() + static_cast<uint64_t>(*ttl) * 1000;
+        };
         // A key filter from an optional mode and pattern, as register_trigger, zest.count and zest.keys take them
         auto ruleFrom = [this](const sol::optional<std::string>& mode, const sol::optional<std::string>& pattern) {
             if (mode.has_value() != pattern.has_value()) {
@@ -652,16 +662,9 @@ namespace Zest {
             return sol::make_object(ts, r.response);
         });
 
-        zest.set_function("set", [this, requireRun](const std::string& key, const std::string& value, sol::optional<int64_t> ttl) {
+        zest.set_function("set", [this, requireRun, expiryOf](const std::string& key, const std::string& value, const sol::optional<int64_t>& ttl) {
             requireRun("set");
-            uint64_t expiresAt = 0;
-            if (ttl) {
-                if (*ttl <= 0) {
-                    throw std::runtime_error("zest.set: the ttl must be a positive number of seconds");
-                }
-                expiresAt = nowMs() + static_cast<uint64_t>(*ttl) * 1000;
-            }
-            ResultType r = this->db.set(key, value, expiresAt);
+            ResultType r = this->db.set(key, value, expiryOf("set", ttl));
             if (r.code != ResultType::Code::Success) {
                 fail(r);
             }
@@ -724,9 +727,9 @@ namespace Zest {
             return std::stoll(r.response);
         });
 
-        zest.set_function("setnx", [this, requireRun](const std::string& key, const std::string& value) {
+        zest.set_function("setnx", [this, requireRun, expiryOf](const std::string& key, const std::string& value, const sol::optional<int64_t>& ttl) {
             requireRun("setnx");
-            ResultType r = this->db.setnx(key, value);
+            ResultType r = this->db.setnx(key, value, expiryOf("setnx", ttl));
             if (r.code != ResultType::Code::Success && r.code != ResultType::Code::KeyExists) {
                 fail(r);
             }
@@ -736,6 +739,15 @@ namespace Zest {
         zest.set_function("cas", [this, requireRun](const std::string& key, const std::string& expected, const std::string& value) {
             requireRun("cas");
             ResultType r = this->db.cas(key, expected, value);
+            if (r.code != ResultType::Code::Success && r.code != ResultType::Code::ValueMismatch && r.code != ResultType::Code::KeyNotFound) {
+                fail(r);
+            }
+            return r.code == ResultType::Code::Success;
+        });
+
+        zest.set_function("delif", [this, requireRun](const std::string& key, const std::string& expected) {
+            requireRun("delif");
+            ResultType r = this->db.del(key, &expected);
             if (r.code != ResultType::Code::Success && r.code != ResultType::Code::ValueMismatch && r.code != ResultType::Code::KeyNotFound) {
                 fail(r);
             }

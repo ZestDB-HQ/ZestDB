@@ -30,8 +30,11 @@ namespace Zest {
         ResultType get(const std::string& key);
         /// Stores `value`; `expiresAt` is an absolute date in ms, 0 for no expiry.
         ResultType set(const std::string& key, const std::string& value, uint64_t expiresAt = 0);
+        /// Value of `key` without adding it to the cache, for the bulk reads, which would evict the keys read often.
+        ResultType peek(const std::string& key);
         /// Appends a tombstone for `key`. KeyNotFound if it does not exist.
-        ResultType del(const std::string& key);
+        /// With `expected`, deletes it only if its value equals it; ValueMismatch otherwise.
+        ResultType del(const std::string& key, const std::string* expected = nullptr);
 
         /// Sets or (with 0) removes the expiry date of an existing key, without rewriting its value.
         ResultType setTTL(const std::string& key, uint64_t expiresAt);
@@ -50,7 +53,7 @@ namespace Zest {
         /// `expiresAt` receives the key's expiry date, which is kept, so the caller can log it.
         ResultType incr(const std::string& key, int64_t delta, uint64_t& expiresAt);
         /// Stores `value` only if `key` does not exist (an expired key counts as absent); KeyExists otherwise.
-        ResultType setnx(const std::string& key, const std::string& value);
+        ResultType setnx(const std::string& key, const std::string& value, uint64_t expiresAt = 0);
         /// Writes `value` to an existing key and keeps its expiry date, returned in `expiresAt` so the caller can log it.
         /// KeyNotFound if the key does not exist (it is never created). Used by setby, which must not touch the TTL.
         ResultType replace(const std::string& key, const std::string& value, uint64_t& expiresAt);
@@ -63,8 +66,9 @@ namespace Zest {
         size_t count(const ValidationRule& valid);
 
         /// Live keys matching `valid`; with `valid.limit`, the `limit` smallest ones, unsorted.
-        /// `recordKeysStats` is false when the call serves another command (setby / delby with a limit), so it is not counted as a `keys`.
-        std::vector<std::string> matchingKeys(const ValidationRule& valid, bool recordKeysStats = false);
+        /// `addStats` is the command to count the call as, null for none (setby / delby with a limit).
+        using AddStats = void (PerfMonitoring::*)(bool isCacheMiss, double latency);
+        std::vector<std::string> matchingKeys(const ValidationRule& valid, AddStats addStats = nullptr);
 
         /// fsyncs the segments and the index. @return false if either failed.
         bool flushData();

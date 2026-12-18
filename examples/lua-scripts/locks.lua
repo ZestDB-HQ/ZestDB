@@ -6,10 +6,9 @@
 --   call lock_release "nightly-report" "worker-2"         -> "not owner"
 --   call lock_release "nightly-report" "worker-1"         -> "released"
 --
--- Limits: setnx then expire are two steps, so a crash between them leaves a
--- lock without expiry (lock_release or `d lock:<name>` frees it). Release reads
--- then deletes: if the lock expires and another worker takes it in between, the
--- delete removes the new lock. Keep the TTL well above the work duration.
+-- The lock and its expiry are written at once, and delif only removes the lock
+-- of its owner. Keep the TTL well above the work duration: past it, another
+-- worker can take the lock while the first one is still working.
 
 local PREFIX = "lock:"
 
@@ -19,8 +18,7 @@ zest.register_function("lock_acquire", function(name, owner, ttl)
         error("the ttl must be a positive number of seconds")
     end
     local key = PREFIX .. name
-    if zest.setnx(key, owner) then
-        zest.expire(key, seconds)
+    if zest.setnx(key, owner, seconds) then
         return "acquired"
     end
     return "busy:" .. (zest.get(key) or "?")
@@ -28,15 +26,10 @@ end)
 
 zest.register_function("lock_release", function(name, owner)
     local key = PREFIX .. name
-    local holder = zest.get(key)
-    if holder == nil then
-        return "free"
+    if zest.delif(key, owner) then
+        return "released"
     end
-    if holder ~= owner then
-        return "not owner"
-    end
-    zest.del(key)
-    return "released"
+    return zest.exists(key) and "not owner" or "free"
 end)
 
 zest.register_function("lock_owner", function(name)

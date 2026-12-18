@@ -36,12 +36,12 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | 105 | `MissingArguments` | Not enough arguments (`getby`, `observe`, `expire`, `scfg`, `restore`, `script`, `call`...). |
 | 106 | `InvalidMode` | `delby` mode is not `re`, `eq`, `sw`, `ct` or `ew`; `observe`: something other than `on set` or `on del` follows the pattern. |
 | 107 | `InvalidRegex` | `getby` / `setby` / `count` / `keys` / `observe`: invalid mode, or regex invalid, too complex or using back-references. |
-| 108 | `InvalidLimit` | `lim` is not followed by a whole number. |
-| 109 | `InvalidTtl` | The TTL is not a positive integer (`setex`, `expire`, `setexat`, `expireat`). |
+| 108 | `InvalidLimit` | `lim` is not followed by a whole number, or (`keys` / `getby`) something other than `lim <n>` or `after <key>` follows the pattern. |
+| 109 | `InvalidTtl` | The TTL is not a positive integer (`setex`, `expire`, `setexat`, `expireat`, `setnx` with `ex`). |
 | 110 | `MalformedBatch` | A command length in the batch frame does not match its content. |
 | 111 | `PayloadTooLarge` | The request exceeds 1 MiB before authentication or 64 MiB after; the connection is closed. |
 | 112 | `InvalidIncrement` | The increment of `incr` / `decr` is not an integer. |
-| 113 | `InvalidValueFormat` | A value (or a `call` argument) is not between double quotes, its closing quote is missing, or something other than `lim <n>` (for `setby`) follows it. |
+| 113 | `InvalidValueFormat` | A value (or a `call` argument) is not between double quotes, its closing quote is missing, or something other than `lim <n>` (for `setby`) or `ex <seconds>` (for `setnx`) follows it. |
 
 ## 2xx - Key or value
 
@@ -55,7 +55,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | 205 | `NotAnInteger` | `incr` / `decr`: the stored value is not a 64-bit integer; it is left unchanged. |
 | 206 | `IntegerOverflow` | `incr` / `decr`: the result would leave the 64-bit integer range; the value is left unchanged. |
 | 207 | `KeyExists` | `setnx`: the key already exists; its value is left unchanged. |
-| 208 | `ValueMismatch` | `cas`: the current value differs from the expected one; it is left unchanged. |
+| 208 | `ValueMismatch` | `cas` / `delif`: the current value differs from the expected one; it is left unchanged. |
 | 209 | `ArchiveNotFound` | `restore`: no such `.zip` file in `ArchiveStoragePath` (a path, rather than a file name, is refused the same way). |
 | 210 | `InvalidArchive` | `restore`: the file is not a readable zip, holds no `shards/` data, or has an entry that would be written outside the database folder. The database is left unchanged. |
 

@@ -17,11 +17,12 @@ Every command returns one JSON object with `code`, `response` and `affectedRows`
 | `ttl <key>` | Seconds before the key expires (`-1`: no TTL, `-2`: no key). |
 | `exists <key>` | `true` if the key exists and has not expired, `false` otherwise (`affectedRows` is `1` or `0`). |
 | `count [<mode> <pattern>]` | Number of live keys, or of the keys matching the pattern (same modes as `getby`), without reading any value. |
-| `keys [<mode> <pattern>] [lim <n>]` | Live keys as a sorted JSON array, or the keys matching the pattern; with `lim`, the `n` smallest ones (e.g. `keys sw user: lim 100`). Values are not read. |
-| `setnx <key> "<value>"` | Store a value only if the key does not exist (an expired key counts as absent); otherwise returns code `207`. |
+| `keys [<mode> <pattern>] [lim <n>] [after <key>]` | Live keys as a sorted JSON array, or the keys matching the pattern; with `lim`, the `n` smallest ones (e.g. `keys sw user: lim 100`). Values are not read. See [reading page by page](#reading-page-by-page) for `after`. |
+| `setnx <key> "<value>" [ex <seconds>]` | Store a value only if the key does not exist (an expired key counts as absent); otherwise returns code `207`. With `ex`, the key expires after `<seconds>`. |
+| `delif <key> "<expected>"` | Delete a key only if its value equals `<expected>`; otherwise returns code `208`. |
 | `cas <key> "<expected>" "<new>"` | Atomically replace the value only if it equals `<expected>`, e.g. `cas balance "100" "80"`; otherwise returns code `208`. The TTL is kept. |
 | `incr <key> [n]` / `decr <key> [n]` | Atomically add or subtract `n` (default 1) to an integer value and return the result; a missing key counts as 0, the TTL is kept. |
-| `getby <mode> <pattern> [lim <n>]` / `gb ...` | Get all entries whose key matches the rule. |
+| `getby <mode> <pattern> [lim <n>] [after <key>]` / `gb ...` | Get all entries whose key matches the rule, in no particular order. With `lim`, the `n` smallest matching keys, sorted. |
 | `setby <mode> <pattern> "<value>" [lim <n>]` / `sb ...` | Update the value of all matching keys; each key keeps its TTL. With `lim`, the `n` smallest matching keys. |
 | `delby <mode> <pattern> [lim <n>]` / `db ...` | Delete all matching keys. |
 | `observe <mode> <pattern> [on set\|del]` | Push every change of the matching keys to this connection (see [observing keys](#observing-keys)). |
@@ -54,7 +55,7 @@ Every command returns one JSON object with `code`, `response` and `affectedRows`
 ### Quoted values
 
 - A value starts and ends with `"`. Inside it, `\"` stands for a quote and `\\` for a backslash; any other backslash is kept as is.
-- Nothing may follow the closing quote, except `lim <n>` for `setby`: `sb sw order: "paid lim 5" lim 10` stores `paid lim 5` in at most 10 keys.
+- Nothing may follow the closing quote, except `ex <seconds>` for `setnx` and `lim <n>` for `setby`: `sb sw order: "paid lim 5" lim 10` stores `paid lim 5` in at most 10 keys.
 - A value that is not quoted, not terminated or followed by anything else is rejected with code `113`; an empty value `""` with code `203`.
 
 ```
@@ -72,8 +73,21 @@ A stored value that is valid JSON is embedded as is in the response; any other v
 
 ## Atomic operations
 
-- `incr` / `decr` on integer values, `setnx` (write only if the key is absent) and `cas` (compare and swap).
+- `incr` / `decr` on integer values, `setnx` (write only if the key is absent), `cas` (compare and swap) and `delif` (compare and delete).
 - Each one reads and writes under the shard's exclusive lock, so concurrent clients never lose an update.
+
+### Locks
+
+`setnx` with `ex` and `delif` make a lock shared by several clients:
+
+```
+setnx lock:report "worker-1" ex 30     # 0: taken, 207: another client holds it
+delif lock:report "worker-1"           # releases it only if it is still ours
+```
+
+- The key and its TTL are written at once: a client that crashes never leaves a lock without expiry.
+- Give each holder its own value, such as a random id. If the lock expired and another client took it, `delif` answers `208` and leaves it.
+- Keep the TTL above the duration of the work: past it, another client can take the lock while the first one is still working.
 
 ## Pattern commands
 
@@ -84,9 +98,22 @@ A stored value that is valid JSON is embedded as is in the response; any other v
 - `sw` - key starts with the pattern.
 - `ct` - key contains the pattern.
 - `ew` - key ends with the pattern.
-- `lim <n>` - global cap on the number of matched/affected entries, enforced across all shards.
+- `lim <n>` - global cap on the number of matched/affected entries, enforced across all shards: the `n` smallest keys.
 
 Bulk operations are executed in parallel across shards and the results are merged.
+
+### Reading page by page
+
+`after <key>` makes `keys` and `getby` start after a key, in byte order. Send the last key of each page to get the next one, until a page is empty:
+
+```
+getby sw user: lim 100                    # first page, up to user:0099
+getby sw user: lim 100 after user:0099    # next page
+```
+
+- The key given to `after` does not have to exist any more.
+- Nothing is kept on the server between two pages. A key present from the first page to the last is returned exactly once; one written or deleted meanwhile may or may not appear.
+- Each page scans all the keys in memory, whatever its size: prefer pages of hundreds or thousands of entries to many small ones.
 
 ## Observing keys
 

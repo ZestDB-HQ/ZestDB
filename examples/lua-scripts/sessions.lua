@@ -22,10 +22,9 @@ end
 
 zest.register_function("session_open", function(token, user, ttl)
     local key = PREFIX .. token
-    if not zest.setnx(key, user) then
+    if not zest.setnx(key, user, seconds(ttl, "3600")) then
         error("this token is already in use")
     end
-    zest.expire(key, seconds(ttl, "3600"))
     zest.incr("stats:sessions:opened")
     return key
 end)

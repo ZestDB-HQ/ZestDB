@@ -196,6 +196,19 @@ namespace Zest {
         return parseNumber(word, expiresAt) && expiresAt != 0;
     }
 
+    /// Reads the `lim <n>` and `after <key>`, in any order, that end the command from word `next` on. False on anything else.
+    static bool parsePage(const std::vector<std::string_view>& words, size_t next, ValidationRule& rule) {
+        for (; next + 1 < words.size(); next += 2) {
+            const std::string option = toLowerStr(words[next]);
+            if (option == "after") {
+                rule.startAfter(std::string(words[next + 1]));
+            } else if (option != "lim" || !parseNumber(words[next + 1], rule.limit)) {
+                return false;
+            }
+        }
+        return next == words.size();
+    }
+
     bool ZestDB::parseCommand(const std::string& raw, Command& out) {
         std::string_view sv(raw);
         auto start = sv.find_first_not_of(" \t\r\n");
@@ -294,6 +307,7 @@ namespace Zest {
             { "ttl", { &ZestDB::cmdTtl, Access::Read, Locking::Shared } },
             { "setnx", { &ZestDB::cmdSetnx, Access::Write, Locking::Shared } },
             { "cas", { &ZestDB::cmdCas, Access::Write, Locking::Shared } },
+            { "delif", { &ZestDB::cmdDelif, Access::Write, Locking::Shared } },
             { "incr", { &ZestDB::cmdIncr, Access::Write, Locking::Shared } },
             { "decr", { &ZestDB::cmdIncr, Access::Write, Locking::Shared } },
             { "d", { &ZestDB::cmdDel, Access::Write, Locking::Shared } },
@@ -473,16 +487,41 @@ namespace Zest {
         const std::string_view sv = c.line;
         ResultType result = { ResultType::Code::InternalError };
         std::string value;
+        uint64_t ttl = 0;
         if (words.size() < 2) {
             result.code = ResultType::Code::MissingKey;
         } else if (words.size() < 3) {
             result.code = ResultType::Code::MissingValue;
-        } else if (!readLastValue(sv, words[2], value)) {
-            result.code = ResultType::Code::InvalidValueFormat;
         } else {
-            result = this->setnx(std::string(words[1]), value);
+            size_t pos = static_cast<size_t>(words[2].data() - sv.data());
+            const bool valueOk = readQuoted(sv, pos, value);
+            const bool hasOption = valueOk && !onlySpacesFrom(sv, pos);
+            // `ex <seconds>` must be the only two words after the value, which may itself hold several words
+            const std::string_view option = words[words.size() - 2];
+            if (!valueOk || (hasOption && (option.data() != sv.data() + sv.find_first_not_of(" \t", pos) || toLowerStr(option) != "ex"))) {
+                result.code = ResultType::Code::InvalidValueFormat;
+            } else if (hasOption && !parseTTL(words.back(), true, ttl)) {
+                result.code = ResultType::Code::InvalidTtl;
+            } else {
+                result = this->setnx(std::string(words[1]), value, ttl);
+            }
         }
         return result;
+    }
+
+    ResultType ZestDB::cmdDelif(Command& c) {
+        const std::vector<std::string_view>& words = c.words;
+        std::string expected;
+        if (words.size() < 2) {
+            return { ResultType::Code::MissingKey };
+        }
+        if (words.size() < 3) {
+            return { ResultType::Code::MissingValue };
+        }
+        if (!readLastValue(c.line, words[2], expected)) {
+            return { ResultType::Code::InvalidValueFormat };
+        }
+        return this->del(std::string(words[1]), &expected);
     }
 
     ResultType ZestDB::cmdCas(Command& c) {
@@ -543,20 +582,12 @@ namespace Zest {
         } else {
             std::string mode = toLowerStr(words[1]);
             std::string_view pattern = words[2];
-            unsigned int limit = UINT_MAX;
-            bool limitOk = true;
-            for (size_t i = 3; i < words.size(); i++) {
-                if (toLowerStr(words[i]) == "lim" && i + 1 < words.size()) {
-                    limitOk = parseNumber(words[i + 1], limit);
-                }
-            }
             auto [valid, validMode] = this->createValidationRule(mode, pattern);
-            if (!limitOk) {
+            if (!parsePage(words, 3, valid)) {
                 result.code = ResultType::Code::InvalidLimit;
             } else if (!validMode) {
                 result.code = ResultType::Code::InvalidRegex;
             } else {
-                valid.limit = limit;
                 result = this->getBy(valid);
             }
         }
@@ -664,7 +695,7 @@ namespace Zest {
         ValidationRule valid;
         size_t next = 1;
         bool ok = true;
-        if (words.size() > 1 && toLowerStr(words[1]) != "lim") {
+        if (words.size() > 1 && toLowerStr(words[1]) != "lim" && toLowerStr(words[1]) != "after") {
             if (words.size() < 3) {
                 result.code = ResultType::Code::MissingPattern;
                 ok = false;
@@ -676,7 +707,7 @@ namespace Zest {
                 next = 3;
             }
         }
-        if (ok && words.size() > next && (words.size() != next + 2 || toLowerStr(words[next]) != "lim" || !parseNumber(words[next + 1], valid.limit))) {
+        if (ok && !parsePage(words, next, valid)) {
             result.code = ResultType::Code::InvalidLimit;
             ok = false;
         }
@@ -1003,13 +1034,14 @@ namespace Zest {
         oss << "ttl <key>                              - Seconds before expiry (-1: no TTL, -2: no key)" << "\n";
         oss << "exists <key>                           - true if the key exists and has not expired, false otherwise" << "\n";
         oss << "count [<mode> <pattern>]               - Number of live keys, or of those matching the pattern" << "\n";
-        oss << "keys [<mode> <pattern>] [lim <n>]      - Sorted live keys, or those matching the pattern; lim keeps the n smallest" << "\n";
+        oss << "keys [<mode> <pattern>] [lim <n>] [after <key>] - Sorted live keys, or those matching the pattern; lim keeps the n smallest" << "\n";
         oss << "persist <key>                          - Remove the TTL of a key" << "\n";
         oss << "incr <key> [n]                         - Add n (default 1) to an integer value, 0 if absent" << "\n";
         oss << "decr <key> [n]                         - Subtract n (default 1) from an integer value" << "\n";
         oss << "cas <key> \"<expected>\" \"<new>\"         - Replace the value only if it equals <expected>" << "\n";
-        oss << "setnx <key> \"<value>\"                  - Set the value only if the key does not exist" << "\n";
-        oss << "getby <mode> <pattern> [lim <n>]       - Get keys matching "
+        oss << "setnx <key> \"<value>\" [ex <seconds>]   - Set the value only if the key does not exist, with an optional TTL" << "\n";
+        oss << "delif <key> \"<expected>\"               - Delete the key only if its value equals <expected>" << "\n";
+        oss << "getby <mode> <pattern> [lim <n>] [after <key>] - Get keys matching "
                "pattern"
             << "\n";
         oss << "setby <mode> <pattern> \"<val>\" [lim <n>] - Set value for keys "
@@ -1063,6 +1095,7 @@ namespace Zest {
         oss << "  ct  - contains" << "\n";
         oss << "  ew  - ends with" << "\n";
         oss << "  lim - limit (optional)" << "\n";
+        oss << "  after - only the keys after this one, for the next page: the last key received (optional)" << "\n";
         oss << "\n";
         oss << "Examples:" << "\n";
         oss << "  gb re .* lim 10                      - Get keys matching "

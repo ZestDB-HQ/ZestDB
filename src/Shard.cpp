@@ -297,13 +297,13 @@ namespace Zest {
         return this->writeLocked(key, value, expiresAt);
     }
 
-    ResultType Shard::setnx(const std::string& key, const std::string& value) {
+    ResultType Shard::setnx(const std::string& key, const std::string& value, uint64_t expiresAt) {
         std::unique_lock<std::shared_mutex> lock(this->readMtx);
         IndexEntry existing = this->indexManager->search(key);
         if (existing.segmentId != INVALID_SEGMENT_ID && !existing.isTombstone) {
             return { ResultType::Code::KeyExists };
         }
-        return this->writeLocked(key, value, 0);
+        return this->writeLocked(key, value, expiresAt);
     }
 
     ResultType Shard::replace(const std::string& key, const std::string& value, uint64_t& expiresAt) {
@@ -348,9 +348,20 @@ namespace Zest {
         return { ResultType::Code::Success, "", 1 };
     }
 
-    ResultType Shard::del(const std::string& key) {
+    ResultType Shard::del(const std::string& key, const std::string* expected) {
         auto start = std::chrono::high_resolution_clock::now();
         std::unique_lock<std::shared_mutex> lock(this->readMtx);
+
+        if (expected) {
+            uint64_t expiresAt = 0;
+            ResultType stored = this->readLocked(key, expiresAt);
+            if (stored.code != ResultType::Code::Success) {
+                return stored;
+            }
+            if (stored.response != *expected) {
+                return { ResultType::Code::ValueMismatch };
+            }
+        }
 
         this->cache->remove(key);
         IndexEntry entry = this->indexManager->search(key);
@@ -525,6 +536,12 @@ namespace Zest {
         return { ResultType::Code::Success, "", matchCount };
     }
 
+    ResultType Shard::peek(const std::string& key) {
+        std::shared_lock<std::shared_mutex> lock(this->readMtx);
+        uint64_t expiresAt = 0;
+        return this->readLocked(key, expiresAt);
+    }
+
     ResultType Shard::readLocked(const std::string& key, uint64_t& expiresAt) {
         expiresAt = 0;
         CacheEntry cached = this->cache->get(key);
@@ -601,18 +618,13 @@ namespace Zest {
         return n;
     }
 
-    std::vector<std::string> Shard::matchingKeys(const ValidationRule& valid, bool recordKeysStats) {
+    std::vector<std::string> Shard::matchingKeys(const ValidationRule& valid, AddStats addStats) {
         auto start = std::chrono::high_resolution_clock::now();
         std::shared_lock<std::shared_mutex> lock(this->readMtx);
-        std::vector<std::string> keys = this->indexManager->keys(valid.func);
-        // Keep the `limit` smallest keys in O(n) without sorting them all; ShardManager merges the shards and sorts the result
-        if (keys.size() > valid.limit) {
-            std::nth_element(keys.begin(), keys.begin() + valid.limit, keys.end());
-            keys.resize(valid.limit);
-        }
-        if (recordKeysStats) {
+        std::vector<std::string> keys = this->indexManager->keys(valid.func, valid.limit);
+        if (addStats) {
             auto end = std::chrono::high_resolution_clock::now();
-            this->perfMonitor.addKeysStats(false, std::chrono::duration<double, std::milli>(end - start).count());
+            (this->perfMonitor.*addStats)(false, std::chrono::duration<double, std::milli>(end - start).count());
         }
         return keys;
     }

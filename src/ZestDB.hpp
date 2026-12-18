@@ -86,15 +86,15 @@ namespace Zest {
         ResultType get(const std::string& key);
         /// Stores `value` (expiry date in ms, 0 for none), with validation, triggers and WAL.
         ResultType set(const std::string& key, const std::string& value, uint64_t expiresAt = 0);
-        /// Deletes `key`, with the `del` triggers and WAL.
-        ResultType del(const std::string& key);
+        /// Deletes `key`, with the `del` triggers and WAL. With `expected`, only if its value equals it; ValueMismatch otherwise.
+        ResultType del(const std::string& key, const std::string* expected = nullptr);
 
         /// Sets (absolute date in ms) or removes (0) the expiry of an existing key. Logged in the WAL; runs no trigger.
         ResultType setTTL(const std::string& key, uint64_t expiresAt);
         /// Seconds before `key` expires, `-1` without expiry, `-2` if it does not exist.
         ResultType getTTL(const std::string& key);
 
-        /// The matching keys and their values as a JSON array of `{key: value}` objects.
+        /// The matching keys and their values as a JSON array of `{key: value}` objects; with a limit, the smallest keys, sorted.
         ResultType getBy(ValidationRule& valid);
         /// Writes `value` to every matching key. Goes key by key through set() while triggers are loaded.
         ResultType setBy(ValidationRule& valid, const std::string& value);
@@ -103,8 +103,8 @@ namespace Zest {
 
         /// Adds `delta` to an integer value (a missing key counts as 0); the new value is the response. Runs the `after` triggers only.
         ResultType incr(const std::string& key, int64_t delta);
-        /// Stores `value` only if `key` does not exist; KeyExists otherwise.
-        ResultType setnx(const std::string& key, const std::string& value);
+        /// Stores `value` (expiry date in ms, 0 for none) only if `key` does not exist; KeyExists otherwise.
+        ResultType setnx(const std::string& key, const std::string& value, uint64_t expiresAt = 0);
         /// Replaces the value only if it equals `expected`; ValueMismatch otherwise. The expiry date is kept.
         ResultType cas(const std::string& key, const std::string& expected, const std::string& value);
 
@@ -296,6 +296,7 @@ namespace Zest {
         ResultType cmdTtl(Command& c);
         ResultType cmdSetnx(Command& c);
         ResultType cmdCas(Command& c);
+        ResultType cmdDelif(Command& c);
         ResultType cmdIncr(Command& c);
         ResultType cmdDel(Command& c);
         ResultType cmdGetBy(Command& c);

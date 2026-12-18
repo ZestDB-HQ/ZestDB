@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <catch2/catch_all.hpp>
 #include <chrono>
 #include <filesystem>
@@ -798,6 +799,74 @@ TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd setnx validates like set", "[command
     REQUIRE(db->get("k").code == ResultType::Code::KeyNotFound);
 }
 
+TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd setnx with ex sets the TTL along with the value", "[commands][setnx]") {
+    REQUIRE(db->execCmd(R"(setnx lock "worker A ex 5" EX 60)").code == ResultType::Code::Success);
+    REQUIRE(db->get("lock").response == "worker A ex 5");
+    REQUIRE(db->execCmd("ttl lock").response == "60");
+
+    // A refused setnx leaves the TTL of the holder
+    REQUIRE(db->execCmd(R"(setnx lock "worker B" ex 900)").code == ResultType::Code::KeyExists);
+    REQUIRE(db->execCmd("ttl lock").response == "60");
+
+    for (const char* cmd : { R"(setnx k "v" ex)", R"(setnx k "v" 60)", R"(setnx k "v" px 60)", R"(setnx k "v" ex 60 extra)", R"(setnx k "v"ex 60)", R"(setnx k "v ex 60)", "setnx k v ex 60" }) {
+        CAPTURE(cmd);
+        REQUIRE(db->execCmd(cmd).code == ResultType::Code::InvalidValueFormat);
+    }
+    for (const char* cmd : { R"(setnx k "v" ex 0)", R"(setnx k "v" ex -5)", R"(setnx k "v" ex abc)" }) {
+        CAPTURE(cmd);
+        REQUIRE(db->execCmd(cmd).code == ResultType::Code::InvalidTtl);
+    }
+    REQUIRE(db->get("k").code == ResultType::Code::KeyNotFound);
+}
+
+TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd delif deletes a key only when its value matches", "[commands][delif]") {
+    db->execCmd(R"(s lock "worker \"A\"")");
+    REQUIRE(db->execCmd(R"(delif lock "worker B")").code == ResultType::Code::ValueMismatch);
+    REQUIRE(db->execCmd(R"(delif lock "")").code == ResultType::Code::ValueMismatch);
+    REQUIRE(db->get("lock").response == R"(worker "A")");
+
+    auto deleted = db->execCmd(R"(delif lock "worker \"A\"")");
+    REQUIRE(deleted.code == ResultType::Code::Success);
+    REQUIRE(deleted.affectedRows == 1);
+    REQUIRE(db->get("lock").code == ResultType::Code::KeyNotFound);
+    REQUIRE(db->execCmd(R"(delif lock "worker A")").code == ResultType::Code::KeyNotFound);
+
+    db->execCmd(std::format(R"(setexat old {} "v")", nowMs() - 1));
+    REQUIRE(db->execCmd(R"(delif old "v")").code == ResultType::Code::KeyNotFound);
+
+    REQUIRE(db->execCmd("delif").code == ResultType::Code::MissingKey);
+    REQUIRE(db->execCmd("delif k").code == ResultType::Code::MissingValue);
+    REQUIRE(db->execCmd("delif k v").code == ResultType::Code::InvalidValueFormat);
+    REQUIRE(db->execCmd(R"(delif k "v" extra)").code == ResultType::Code::InvalidValueFormat);
+    REQUIRE(db->execCmd(R"(delif k "v")", Role::Read).code == ResultType::Code::PermissionDenied);
+    db->execCmd(R"(s k "v")");
+    db->execCmd("scfg readonly true");
+    REQUIRE(db->execCmd(R"(delif k "v")").code == ResultType::Code::ReadOnly);
+}
+
+TEST_CASE("ZestDB replays setnx with a TTL and delif from the WAL", "[commands][setnx][delif]") {
+    TempDbDir tmp("zestdb_test_lock_wal", "", 29569);
+    const fs::path crashed = tmp.dir / "crashed";
+    {
+        ZestDB db;
+        db.execCmd(R"(setnx lock "me" ex 600)");
+        db.execCmd(R"(s kept "v")");
+        db.execCmd(R"(s gone "v")");
+        db.execCmd(R"(delif kept "other")");
+        db.execCmd(R"(delif gone "v")");
+        // The files as a crash would leave them: closing the database flushes and empties the WAL
+        fs::copy(tmp.dir / "db", crashed, fs::copy_options::recursive);
+    }
+    fs::remove_all(tmp.dir / "db");
+    fs::rename(crashed, tmp.dir / "db");
+
+    ZestDB db;
+    REQUIRE(db.get("lock").response == "me");
+    REQUIRE(std::stoi(db.execCmd("ttl lock").response) > 0);
+    REQUIRE(db.get("kept").response == "v");
+    REQUIRE(db.get("gone").code == ResultType::Code::KeyNotFound);
+}
+
 TEST_CASE("ZestDB journals a successful setnx as a set, and nothing when the key exists", "[commands][setnx]") {
     TempDbDir tmp("zestdb_test_setnx_wal", "", 29569);
     ZestDB db;
@@ -1161,6 +1230,60 @@ TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd keys with lim returns the smallest k
     REQUIRE(keysOf(db->execCmd("keys sw k1 lim 2")) == std::vector<std::string>{ "k10", "k11" });
     REQUIRE(keysOf(db->execCmd("keys sw k1 LIM 50")).size() == 10);
     REQUIRE(db->execCmd("keys lim 0").response == "[]");
+}
+
+TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd keys and getby page through every match once, in order", "[commands][keys][paging]") {
+    std::vector<std::string> expected;
+    for (int i = 0; i < 100; i++) {
+        expected.push_back(std::format("k{}", i));
+        db->execCmd(std::format(R"(s k{} "value {}")", i, i));
+        db->execCmd(std::format(R"(s other{} "x")", i));
+    }
+    std::ranges::sort(expected);
+
+    for (const int size : { 1, 7, 50, 100, 1000 }) {
+        CAPTURE(size);
+        for (const bool values : { false, true }) {
+            CAPTURE(values);
+            std::vector<std::string> seen;
+            std::string after;
+            while (true) {
+                const ResultType page = db->execCmd(std::format("{} re k.* lim {}{}", values ? "gb" : "keys", size, after));
+                REQUIRE(page.code == ResultType::Code::Success);
+                const auto rows = nlohmann::json::parse(page.response);
+                REQUIRE(page.affectedRows == static_cast<long long>(rows.size()));
+                if (rows.empty()) {
+                    break;
+                }
+                for (const auto& row : rows) {
+                    seen.push_back(values ? row.begin().key() : row.get<std::string>());
+                    if (values) {
+                        REQUIRE(row.begin().value() == "value " + seen.back().substr(1));
+                    }
+                }
+                after = " after " + seen.back();
+            }
+            REQUIRE(seen == expected);
+        }
+    }
+}
+
+TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd after needs neither a limit, a pattern nor an existing key", "[commands][keys][paging]") {
+    for (const char* key : { "a", "b", "c", "d" }) {
+        db->execCmd(std::format(R"(s {} "v")", key));
+    }
+    REQUIRE(keysOf(db->execCmd("keys after b")) == std::vector<std::string>{ "c", "d" });
+    REQUIRE(keysOf(db->execCmd("keys after bb LIM 1")) == std::vector<std::string>{ "c" });
+    REQUIRE(db->execCmd("keys after d").response == "[]");
+    REQUIRE(db->execCmd("gb re .* after b").affectedRows == 2);
+    REQUIRE(db->execCmd("gb re .* lim 0").response == "[]");
+    REQUIRE(db->execCmd("gb re .* after a lim 1").response == R"([{"b":"v"}])");
+
+    // A mistyped option must not answer the first page again and again
+    for (const char* cmd : { "keys after", "keys sw a after", "gb sw a after", "gb sw a lim", "gb sw a afer b", "gb sw a lim 2 b" }) {
+        CAPTURE(cmd);
+        REQUIRE(db->execCmd(cmd).code == ResultType::Code::InvalidLimit);
+    }
 }
 
 TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd keys rejects malformed arguments", "[commands][keys]") {

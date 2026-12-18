@@ -490,7 +490,7 @@ namespace Zest {
         return this->afterWrite(TriggerEvent::Set, key, stored, result);
     }
 
-    ResultType ZestDB::setnx(const std::string& key, const std::string& value) {
+    ResultType ZestDB::setnx(const std::string& key, const std::string& value, uint64_t expiresAt) {
         ResultType check = this->checkWrite(key, value);
         if (check.code != ResultType::Code::Success) {
             return check;
@@ -501,8 +501,8 @@ namespace Zest {
             return before;
         }
         std::unique_lock<std::mutex> order = this->shardManager->lockWrites(key);
-        ResultType result = this->shardManager->setnx(key, stored);
-        result = this->logWrite(key, setCommand(key, stored, 0), result);
+        ResultType result = this->shardManager->setnx(key, stored, expiresAt);
+        result = this->logWrite(key, setCommand(key, stored, expiresAt), result);
         order.unlock();
         return this->afterWrite(TriggerEvent::Set, key, stored, result);
     }
@@ -553,7 +553,7 @@ namespace Zest {
         return this->shardManager->getTTL(key);
     }
 
-    ResultType ZestDB::del(const std::string& key) {
+    ResultType ZestDB::del(const std::string& key, const std::string* expected) {
         const bool enforce = !this->unchecked();
 
         if (enforce && this->settings.readOnly) {
@@ -572,7 +572,7 @@ namespace Zest {
             }
         }
         std::unique_lock<std::mutex> order = this->shardManager->lockWrites(key);
-        ResultType result = this->shardManager->del(key);
+        ResultType result = this->shardManager->del(key, expected);
         result = this->logWrite(key, std::format("d {}", key), result);
         order.unlock();
         return this->afterWrite(TriggerEvent::Del, key, "", result);

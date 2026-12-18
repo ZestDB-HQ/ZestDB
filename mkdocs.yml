@@ -7,8 +7,6 @@ repo_name: ZestDB-HQ/ZestDB
 theme:
   name: material
   font: false # no request to Google Fonts
-  icon:
-    logo: material/fruit-citrus
   features:
     - content.code.copy
     - navigation.top
@@ -29,6 +27,9 @@ theme:
       toggle:
         icon: material/weather-sunny
         name: Switch to light mode
+
+extra_css:
+  - stylesheets/extra.css
 
 nav:
   - Home: README.md

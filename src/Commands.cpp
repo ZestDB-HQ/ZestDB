@@ -1140,6 +1140,7 @@ namespace Zest {
         oss << "del <key>                              - Delete key" << "\n";
         oss << "setex <key> <seconds> \"<value>\"        - Set a value that expires after <seconds>" << "\n";
         oss << "expire <key> <seconds>                 - Make an existing key expire after <seconds>" << "\n";
+        oss << "setexat <key> <ms> \"<value>\", expireat <key> <ms> - Same with an absolute date, in ms since the Unix epoch" << "\n";
         oss << "ttl <key>                              - Seconds before expiry (-1: no TTL, -2: no key)" << "\n";
         oss << "exists <key>                           - true if the key exists and has not expired, false otherwise" << "\n";
         oss << "count [<mode> <pattern>]               - Number of live keys, or of those matching the pattern" << "\n";
@@ -1174,6 +1175,7 @@ namespace Zest {
                "from "
                "config.yaml"
             << "\n";
+        oss << "gcfg                                   - Active configuration as JSON" << "\n";
         oss << "scfg <param> <value>                   - Set config parameter"
             << "\n";
         oss << "save                                   - Create a zip archive of the database" << "\n";

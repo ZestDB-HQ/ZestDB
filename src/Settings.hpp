@@ -99,7 +99,7 @@ namespace Zest {
             ScriptLimitExceeded = 604
         };
         Code code;
-        std::string response = "";  // the data returned, or the error message of a script error; empty otherwise
+        std::string response = "";  // the data returned, the message of a script error or what stopped a `multi`; empty otherwise
         long long affectedRows = 0; // entries read or modified
     };
 

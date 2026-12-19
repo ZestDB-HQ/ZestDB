@@ -71,7 +71,8 @@ namespace Zest {
     /// for a moment). The public data methods below do not take it, which is why scripts can call them from inside a command.
     ///
     /// Each write method checks the value, runs the `before` triggers, writes to its shard, appends its effect to the WAL
-    /// (buffered: execCmd syncs it once per command), then runs the `after` triggers.
+    /// (buffered: execCmd syncs it once per command), then runs the `after` triggers. transact() logs and syncs its record
+    /// before it changes the shards instead.
     class ZestDB {
     public:
         /// Reads config.yaml, opens the shards, loads the scripts, replays the WAL, starts the TCP server, then starts

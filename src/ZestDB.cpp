@@ -605,10 +605,15 @@ namespace Zest {
         return { code, where.dump(-1, ' ', false, json::error_handler_t::replace) };
     }
 
-    ResultType ZestDB::transact(std::vector<TransactionOp>& ops) {
+    ResultType ZestDB::transact(std::vector<TransactionOp>& ops, std::vector<ResultType>& results) {
         using Kind = TransactionOp::Kind;
         const auto isSet = [](const TransactionOp& op) { return op.kind == Kind::Set || op.kind == Kind::GetSet; };
         const auto isDel = [](const TransactionOp& op) { return op.kind == Kind::Del || op.kind == Kind::GetDel; };
+        const auto stoppedAt = [&results](size_t i, const ResultType& cause) -> ResultType {
+            results.assign(i, { ResultType::Code::Success });
+            results.push_back(cause);
+            return { cause.code };
+        };
 
         // Every command is checked before the first trigger runs: what a trigger writes itself is not undone
         for (size_t i = 0; i < ops.size(); i++) {
@@ -622,7 +627,7 @@ namespace Zest {
                 check.code = ResultType::Code::InvalidKey;
             }
             if (check.code != ResultType::Code::Success) {
-                return transactionError(check.code, i, check);
+                return stoppedAt(i, check);
             }
         }
         for (size_t i = 0; i < ops.size(); i++) {
@@ -636,7 +641,7 @@ namespace Zest {
                 op.record = "d " + op.key;
             }
             if (before.code != ResultType::Code::Success) {
-                return transactionError(before.code, i, before);
+                return stoppedAt(i, before);
             }
         }
 
@@ -648,17 +653,16 @@ namespace Zest {
             // transaction without the record that completes it
             return this->replaying.load() || this->shardManager->syncWAL(key) ? ResultType::Code::Success : ResultType::Code::WalWriteFailed;
         };
-        std::vector<ResultType> results;
+        results.clear();
         const ResultType::Code code = this->shardManager->transact(ops, log, results);
         if (code == ResultType::Code::WriteFailed) {
-            return { code };
+            results.clear();
         }
         if (code != ResultType::Code::Success && code != ResultType::Code::WalWriteFailed) {
-            return transactionError(code, results.size() - 1, results.back());
+            return { code };
         }
 
         long long affectedRows = 0;
-        std::string all;
         for (size_t i = 0; i < ops.size(); i++) {
             affectedRows += results[i].affectedRows;
             if (isSet(ops[i])) {
@@ -666,9 +670,8 @@ namespace Zest {
             } else if (isDel(ops[i])) {
                 results[i] = this->afterWrite(TriggerEvent::Del, ops[i].key, "", results[i]);
             }
-            all += (all.empty() ? "[" : ",") + responseToJson(results[i]);
         }
-        return { code, all + "]", affectedRows };
+        return { code, "", affectedRows };
     }
 
     ResultType ZestDB::getBy(ValidationRule& valid) {

@@ -120,7 +120,7 @@ Otherwise nothing is applied, and `response` says which command stopped it (coun
 - A `del` or a `getdel` of a missing key does not stop the transaction: its result has code `200`. Add a `check` to require the key.
 - After a crash, or on a replica, the whole transaction is there, or nothing of it.
 - Other clients never see a key between two steps of a transaction. Two separate reads, or the rows of one `getby`, may still fall on either side of it.
-- `multi` needs the `write` role. It spans several lines, so the server's console cannot send it.
+- `multi` needs the `write` role. It spans several lines, so the server's console cannot send it. Scripts use [`zest.multi`](scripting.md#transactions).
 - Under heavy contention on one key, many transactions have to retry: for a counter, use `incr`.
 
 ### One-time tokens and simple queues

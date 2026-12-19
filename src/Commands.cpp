@@ -621,7 +621,16 @@ namespace Zest {
                 return transactionError(parsed, i, { parsed });
             }
         }
-        return this->transact(ops);
+        std::vector<ResultType> results;
+        ResultType result = this->transact(ops, results);
+        if (result.code != ResultType::Code::Success && result.code != ResultType::Code::WalWriteFailed) {
+            return results.empty() ? result : transactionError(result.code, results.size() - 1, results.back());
+        }
+        for (const ResultType& r : results) {
+            result.response += (result.response.empty() ? "[" : ",") + responseToJson(r);
+        }
+        result.response += "]";
+        return result;
     }
 
     ResultType ZestDB::cmdCas(Command& c) {

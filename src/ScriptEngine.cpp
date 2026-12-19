@@ -775,6 +775,78 @@ namespace Zest {
             return r.response.empty() ? sol::make_object(ts, sol::lua_nil) : sol::make_object(ts, r.response);
         });
 
+        zest.set_function("multi", [this, requireRun, expiryOf](sol::this_state ts, const sol::table& commands) -> sol::object {
+            requireRun("multi");
+            using Kind = TransactionOp::Kind;
+            static const std::unordered_map<std::string, Kind> kinds = { { "check", Kind::Check }, { "set", Kind::Set }, { "getset", Kind::GetSet }, { "del", Kind::Del }, { "getdel", Kind::GetDel } };
+            std::vector<TransactionOp> ops(commands.size());
+            // With a nil in the list, the size of a Lua table may leave out the commands after it
+            if (ops.empty() || static_cast<size_t>(std::distance(commands.begin(), commands.end())) != ops.size()) {
+                throw std::runtime_error("zest.multi: a list of commands is expected, without nil");
+            }
+            for (size_t i = 0; i < ops.size(); i++) {
+                TransactionOp& op = ops[i];
+                const auto refuse = [i](std::string_view why) { throw std::runtime_error(std::format("zest.multi: command {}: {}", i + 1, why)); };
+                const sol::object item = commands[i + 1];
+                if (!item.is<sol::table>()) {
+                    refuse("a table is expected, like { \"set\", key, value }");
+                }
+                const sol::table command = item;
+                const auto text = [&](int index, const char* what) -> std::string {
+                    const sol::object field = command[index];
+                    if (field.get_type() != sol::type::string) {
+                        refuse(std::format("the {} must be a string", what));
+                    }
+                    return field.as<std::string>();
+                };
+                const std::string name = text(1, "name");
+                const auto kind = kinds.find(name);
+                if (kind == kinds.end()) {
+                    refuse(std::format("unknown command '{}'", name));
+                }
+                op.kind = kind->second;
+                op.key = text(2, "key");
+                if (op.kind == Kind::Check && sol::object(command[3]).get_type() == sol::type::lua_nil) {
+                    op.kind = Kind::CheckAbsent;
+                } else if (op.kind != Kind::Del && op.kind != Kind::GetDel) {
+                    op.value = text(3, "value");
+                }
+                if (op.kind == Kind::Set || op.kind == Kind::GetSet) {
+                    const sol::object ttl = command[4];
+                    if (ttl.get_type() != sol::type::lua_nil && !ttl.is<int64_t>()) {
+                        refuse("the ttl must be a whole number");
+                    }
+                    op.expiresAt = expiryOf("multi", ttl.as<sol::optional<int64_t>>());
+                }
+            }
+
+            std::vector<ResultType> results;
+            const ResultType r = this->db.transact(ops, results);
+            if (r.code == ResultType::Code::TransactionConflict) {
+                return sol::make_object(ts, sol::lua_nil);
+            }
+            if (r.code == ResultType::Code::WalWriteFailed || results.empty()) {
+                fail(r);
+            }
+            sol::table out = sol::state_view(ts).create_table(static_cast<int>(ops.size()));
+            for (size_t i = 0; i < results.size(); i++) {
+                ResultType& result = results[i];
+                const bool missing = result.code == ResultType::Code::KeyNotFound;
+                if (result.code != ResultType::Code::Success && !missing) {
+                    if (result.code != ResultType::Code::ScriptLimitExceeded) {
+                        result.response = std::format("command {} of zest.multi{}{}", i + 1, result.response.empty() ? "" : ": ", result.response);
+                    }
+                    fail(result);
+                }
+                if (ops[i].kind != Kind::GetSet && ops[i].kind != Kind::GetDel) {
+                    out[i + 1] = !missing;
+                } else if (!result.response.empty()) {
+                    out[i + 1] = result.response;
+                }
+            }
+            return out;
+        });
+
         zest.set_function("count", [this, requireRun, ruleFrom](const sol::optional<std::string>& mode, const sol::optional<std::string>& pattern) {
             requireRun("count");
             ResultType r = this->db.count(ruleFrom(mode, pattern));

@@ -94,6 +94,11 @@ namespace Zest {
         /// With `returnOld`, `response` holds the deleted value.
         ResultType del(const std::string& key, const std::string* expected = nullptr, bool returnOld = false);
 
+        /// Runs `ops` as one transaction, with validation, triggers and WAL: all of them are applied, or none.
+        /// `results` receives one result per op when they are (Success, or WalWriteFailed). Otherwise its last one is the
+        /// failure of the op that stopped the transaction, and it is empty when the server could not write.
+        ResultType transact(std::vector<TransactionOp>& ops, std::vector<ResultType>& results);
+
         /// Sets (absolute date in ms) or removes (0) the expiry of an existing key. Logged in the WAL; runs no trigger.
         ResultType setTTL(const std::string& key, uint64_t expiresAt);
         /// Seconds before `key` expires, `-1` without expiry, `-2` if it does not exist.
@@ -330,8 +335,6 @@ namespace Zest {
 
         /// Parses `check` or one write of a `multi`. UnknownCommand for a command that a transaction cannot hold.
         static ResultType::Code parseTransactionOp(const Command& c, TransactionOp& op);
-        /// Checks and runs the commands of a `multi`, with the triggers and the WAL: all of them, or none.
-        ResultType transact(std::vector<TransactionOp>& ops);
         /// The result of a `multi` that was not applied: which command stopped it, and why.
         static ResultType transactionError(ResultType::Code code, size_t index, const ResultType& cause);
 

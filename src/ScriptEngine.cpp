@@ -564,6 +564,16 @@ namespace Zest {
                 throw std::runtime_error(std::format("zest.{} cannot be called while the script loads", what));
             }
         };
+        // An optional TTL in seconds as an absolute date, 0 without one
+        auto expiryOf = [](const char* what, const sol::optional<int64_t>& ttl) -> uint64_t {
+            if (!ttl) {
+                return 0;
+            }
+            if (*ttl <= 0) {
+                throw std::runtime_error(std::format("zest.{}: the ttl must be a positive number of seconds", what));
+            }
+            return nowMs() + static_cast<uint64_t>(*ttl) * 1000;
+        };
         // A key filter from an optional mode and pattern, as register_trigger, zest.count and zest.keys take them
         auto ruleFrom = [this](const sol::optional<std::string>& mode, const sol::optional<std::string>& pattern) {
             if (mode.has_value() != pattern.has_value()) {
@@ -652,16 +662,9 @@ namespace Zest {
             return sol::make_object(ts, r.response);
         });
 
-        zest.set_function("set", [this, requireRun](const std::string& key, const std::string& value, sol::optional<int64_t> ttl) {
+        zest.set_function("set", [this, requireRun, expiryOf](const std::string& key, const std::string& value, const sol::optional<int64_t>& ttl) {
             requireRun("set");
-            uint64_t expiresAt = 0;
-            if (ttl) {
-                if (*ttl <= 0) {
-                    throw std::runtime_error("zest.set: the ttl must be a positive number of seconds");
-                }
-                expiresAt = nowMs() + static_cast<uint64_t>(*ttl) * 1000;
-            }
-            ResultType r = this->db.set(key, value, expiresAt);
+            ResultType r = this->db.set(key, value, expiryOf("set", ttl));
             if (r.code != ResultType::Code::Success) {
                 fail(r);
             }
@@ -724,9 +727,9 @@ namespace Zest {
             return std::stoll(r.response);
         });
 
-        zest.set_function("setnx", [this, requireRun](const std::string& key, const std::string& value) {
+        zest.set_function("setnx", [this, requireRun, expiryOf](const std::string& key, const std::string& value, const sol::optional<int64_t>& ttl) {
             requireRun("setnx");
-            ResultType r = this->db.setnx(key, value);
+            ResultType r = this->db.setnx(key, value, expiryOf("setnx", ttl));
             if (r.code != ResultType::Code::Success && r.code != ResultType::Code::KeyExists) {
                 fail(r);
             }
@@ -740,6 +743,108 @@ namespace Zest {
                 fail(r);
             }
             return r.code == ResultType::Code::Success;
+        });
+
+        zest.set_function("delif", [this, requireRun](const std::string& key, const std::string& expected) {
+            requireRun("delif");
+            ResultType r = this->db.del(key, &expected);
+            if (r.code != ResultType::Code::Success && r.code != ResultType::Code::ValueMismatch && r.code != ResultType::Code::KeyNotFound) {
+                fail(r);
+            }
+            return r.code == ResultType::Code::Success;
+        });
+
+        zest.set_function("getdel", [this, requireRun](sol::this_state ts, const std::string& key) {
+            requireRun("getdel");
+            ResultType r = this->db.del(key, nullptr, true);
+            if (r.code == ResultType::Code::KeyNotFound) {
+                return sol::make_object(ts, sol::lua_nil);
+            }
+            if (r.code != ResultType::Code::Success) {
+                fail(r);
+            }
+            return sol::make_object(ts, r.response);
+        });
+
+        zest.set_function("getset", [this, requireRun, expiryOf](sol::this_state ts, const std::string& key, const std::string& value, const sol::optional<int64_t>& ttl) {
+            requireRun("getset");
+            ResultType r = this->db.set(key, value, expiryOf("getset", ttl), true);
+            if (r.code != ResultType::Code::Success) {
+                fail(r);
+            }
+            return r.response.empty() ? sol::make_object(ts, sol::lua_nil) : sol::make_object(ts, r.response);
+        });
+
+        zest.set_function("multi", [this, requireRun, expiryOf](sol::this_state ts, const sol::table& commands) -> sol::object {
+            requireRun("multi");
+            using Kind = TransactionOp::Kind;
+            static const std::unordered_map<std::string, Kind> kinds = { { "check", Kind::Check }, { "set", Kind::Set }, { "getset", Kind::GetSet }, { "del", Kind::Del }, { "getdel", Kind::GetDel } };
+            std::vector<TransactionOp> ops(commands.size());
+            // With a nil in the list, the size of a Lua table may leave out the commands after it
+            if (ops.empty() || static_cast<size_t>(std::distance(commands.begin(), commands.end())) != ops.size()) {
+                throw std::runtime_error("zest.multi: a list of commands is expected, without nil");
+            }
+            for (size_t i = 0; i < ops.size(); i++) {
+                TransactionOp& op = ops[i];
+                const auto refuse = [i](std::string_view why) { throw std::runtime_error(std::format("zest.multi: command {}: {}", i + 1, why)); };
+                const sol::object item = commands[i + 1];
+                if (!item.is<sol::table>()) {
+                    refuse("a table is expected, like { \"set\", key, value }");
+                }
+                const sol::table command = item;
+                const auto text = [&](int index, const char* what) -> std::string {
+                    const sol::object field = command[index];
+                    if (field.get_type() != sol::type::string) {
+                        refuse(std::format("the {} must be a string", what));
+                    }
+                    return field.as<std::string>();
+                };
+                const std::string name = text(1, "name");
+                const auto kind = kinds.find(name);
+                if (kind == kinds.end()) {
+                    refuse(std::format("unknown command '{}'", name));
+                }
+                op.kind = kind->second;
+                op.key = text(2, "key");
+                if (op.kind == Kind::Check && sol::object(command[3]).get_type() == sol::type::lua_nil) {
+                    op.kind = Kind::CheckAbsent;
+                } else if (op.kind != Kind::Del && op.kind != Kind::GetDel) {
+                    op.value = text(3, "value");
+                }
+                if (op.kind == Kind::Set || op.kind == Kind::GetSet) {
+                    const sol::object ttl = command[4];
+                    if (ttl.get_type() != sol::type::lua_nil && !ttl.is<int64_t>()) {
+                        refuse("the ttl must be a whole number");
+                    }
+                    op.expiresAt = expiryOf("multi", ttl.as<sol::optional<int64_t>>());
+                }
+            }
+
+            std::vector<ResultType> results;
+            const ResultType r = this->db.transact(ops, results);
+            if (r.code == ResultType::Code::TransactionConflict) {
+                return sol::make_object(ts, sol::lua_nil);
+            }
+            if (r.code == ResultType::Code::WalWriteFailed || results.empty()) {
+                fail(r);
+            }
+            sol::table out = sol::state_view(ts).create_table(static_cast<int>(ops.size()));
+            for (size_t i = 0; i < results.size(); i++) {
+                ResultType& result = results[i];
+                const bool missing = result.code == ResultType::Code::KeyNotFound;
+                if (result.code != ResultType::Code::Success && !missing) {
+                    if (result.code != ResultType::Code::ScriptLimitExceeded) {
+                        result.response = std::format("command {} of zest.multi{}{}", i + 1, result.response.empty() ? "" : ": ", result.response);
+                    }
+                    fail(result);
+                }
+                if (ops[i].kind != Kind::GetSet && ops[i].kind != Kind::GetDel) {
+                    out[i + 1] = !missing;
+                } else if (!result.response.empty()) {
+                    out[i + 1] = result.response;
+                }
+            }
+            return out;
         });
 
         zest.set_function("count", [this, requireRun, ruleFrom](const sol::optional<std::string>& mode, const sol::optional<std::string>& pattern) {

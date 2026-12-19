@@ -8,7 +8,7 @@ ZestDB is a high-performance, disk-persistent key-value store written in modern 
 
 ## Features
 
-- **Key-value commands** on string keys and values: `get`, `set`, `del`, TTL (`setex`, `expire`, `ttl`), atomic `incr`, `setnx` and `cas`, and pattern commands (`getby`, `setby`, `delby`, `count`, `keys`) by exact key, prefix, suffix, substring or regex.
+- **Key-value commands** on string keys and values: `get`, `set`, `del`, TTL (`setex`, `expire`, `ttl`), atomic `incr`, `setnx`, `cas`, `delif`, `getdel` and `getset`, transactions on several keys (`multi`), and pattern commands (`getby`, `setby`, `delby`, `count`, `keys`) by exact key, prefix, suffix, substring or regex.
 - **Change notifications**: `observe` pushes every write or deletion of the matching keys to a client, as it happens.
 - **Durable storage**: 32 shards, each with append-only segments, an in-memory index, an LRU cache and a write-ahead log. Values are zstd-compressed when that makes them smaller, every record and value carries a CRC-32 checksum, and a shard is compacted in the background once half of its data is dead.
 - **Lua scripting**: functions called in one round trip and triggers that validate, transform or react to writes, in a sandbox with instruction and memory limits.
@@ -64,6 +64,8 @@ These results are from one run on a single machine, with client and server side 
 | 16 concurrent clients, 80% GET | ~600k ops/s |
 
 ## Documentation
+
+Also as a website with search: **<https://zestdb-hq.github.io/ZestDB/>**
 
 | | |
 | --- | --- |

@@ -12,3 +12,4 @@ key.pem
 __pycache__/
 ZestFile*
 coverage/
+site/

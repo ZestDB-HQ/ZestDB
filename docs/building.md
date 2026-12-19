@@ -75,11 +75,12 @@ The project ships a test suite built with Catch2, covering every subsystem:
 | ZestDB utilities | `tests/test_ZestDB_Utils.cpp` |
 | ZestDB validation | `tests/test_ZestDB_Validation.cpp` |
 | Lua scripting, including every file of `examples/lua-scripts/` | `tests/test_ScriptEngine.cpp` |
+| Stopping the real server: `SIGTERM`, `quit`, end of input (not on Windows) | `tests/shutdown.sh` |
 
 ```bash
 make tests
 ```
-All test files are compiled into a single executable, `build/Release/zestdb_tests` (`build/Debug/` with `DEBUG=1`), and `make tests` runs each test case through `ctest`. To run a subset directly, use Catch2 tags or names:
+All the C++ test files are compiled into a single executable, `build/Release/zestdb_tests` (`build/Debug/` with `DEBUG=1`), and `make tests` runs each test case through `ctest`. To run a subset directly, use Catch2 tags or names:
 ```bash
 ./build/Release/zestdb_tests "[shard]"
 ```
@@ -135,11 +136,25 @@ In CI, the summary is shown on the run's page and the HTML report is attached as
   - `format`, `clang-tidy`, `sanitize-asan`, `sanitize-tsan` and `coverage` run the [code quality checks](#code-quality-checks).
   - The job `docker` then checks that the image builds.
   - A new push to a pull request cancels the run of its previous commit.
+- `docs.yml` runs when the documentation changes: it builds [the site](#documentation-site) on a pull request, and publishes it from `main`. It needs *Settings > Pages > Source* set to *GitHub Actions*.
 - `docker.yml` runs on each push to `main` or `dev` (a merged pull request), builds the image and pushes it to Docker Hub:
   - from `main`: `latest` and `sha-<commit>`;
   - from `dev`: `dev` and `dev-sha-<commit>`.
 
   It needs the `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` repository secrets.
+
+## Documentation site
+
+The pages of `docs/` are published on <https://zestdb-hq.github.io/ZestDB/> by [Zensical](https://zensical.org), configured in `mkdocs.yml`. To preview it on <http://localhost:8000>:
+```bash
+pip install -r requirements-docs.txt
+zensical serve
+```
+
+`zensical build --strict` fails on a broken link. Two differences with GitHub when you write a page:
+
+- a list needs an empty line before it, or the site shows it as plain text;
+- a link to a file outside `docs/` must be a full GitHub URL.
 
 ## Branches
 
@@ -150,6 +165,7 @@ In CI, the summary is shown on the run's page and the HTML report is attached as
 | anything else | Work in progress, no rules | |
 
 `main` and `dev` are protected by two repository rulesets:
+
 - no direct push: every change goes through a pull request (no approval required);
 - the checks must pass: `build`, `build-windows` and `docker` on both, plus `format`, `clang-tidy`, `sanitize-asan` and `sanitize-tsan` on `dev` (`coverage` is informative);
 - review threads must be resolved;
@@ -165,8 +181,9 @@ The branch must be up to date with its target, and only merge commits are allowe
 ├── config.yaml                   # runtime configuration
 ├── Dockerfile                    # multi-stage image build
 ├── docker/config.yaml            # default configuration of the image
-├── .github/workflows/            # CI and Docker Hub pipelines
+├── .github/workflows/            # CI, Docker Hub and documentation pipelines
 ├── docs/                         # documentation
+├── mkdocs.yml                    # documentation site (with requirements-docs.txt)
 ├── src/                          # C++ source
 │   ├── ZestDB.{hpp,cpp}          # main facade, data operations, WAL
 │   ├── Commands.cpp              # command parsing and the name → handler table

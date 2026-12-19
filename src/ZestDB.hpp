@@ -71,7 +71,8 @@ namespace Zest {
     /// for a moment). The public data methods below do not take it, which is why scripts can call them from inside a command.
     ///
     /// Each write method checks the value, runs the `before` triggers, writes to its shard, appends its effect to the WAL
-    /// (buffered: execCmd syncs it once per command), then runs the `after` triggers.
+    /// (buffered: execCmd syncs it once per command), then runs the `after` triggers. transact() logs and syncs its record
+    /// before it changes the shards instead.
     class ZestDB {
     public:
         /// Reads config.yaml, opens the shards, loads the scripts, replays the WAL, starts the TCP server, then starts
@@ -84,17 +85,27 @@ namespace Zest {
 
         /// Value of `key`. KeyNotFound for a missing or expired key, InvalidKey for a key longer than MaxKeySize.
         ResultType get(const std::string& key);
+        /// Success if the value of `key` equals `expected`, KeyNotFound or ValueMismatch otherwise. With a null `expected`,
+        /// Success if the key does not exist, KeyExists otherwise.
+        ResultType check(const std::string& key, const std::string* expected);
         /// Stores `value` (expiry date in ms, 0 for none), with validation, triggers and WAL.
-        ResultType set(const std::string& key, const std::string& value, uint64_t expiresAt = 0);
-        /// Deletes `key`, with the `del` triggers and WAL.
-        ResultType del(const std::string& key);
+        /// With `returnOld`, `response` holds the value it replaced, empty if there was none.
+        ResultType set(const std::string& key, const std::string& value, uint64_t expiresAt = 0, bool returnOld = false);
+        /// Deletes `key`, with the `del` triggers and WAL. With `expected`, only if its value equals it; ValueMismatch otherwise.
+        /// With `returnOld`, `response` holds the deleted value.
+        ResultType del(const std::string& key, const std::string* expected = nullptr, bool returnOld = false);
+
+        /// Runs `ops` as one transaction, with validation, triggers and WAL: all of them are applied, or none.
+        /// `results` receives one result per op when they are (Success, or WalWriteFailed). Otherwise its last one is the
+        /// failure of the op that stopped the transaction, and it is empty when the server could not write.
+        ResultType transact(std::vector<TransactionOp>& ops, std::vector<ResultType>& results);
 
         /// Sets (absolute date in ms) or removes (0) the expiry of an existing key. Logged in the WAL; runs no trigger.
         ResultType setTTL(const std::string& key, uint64_t expiresAt);
         /// Seconds before `key` expires, `-1` without expiry, `-2` if it does not exist.
         ResultType getTTL(const std::string& key);
 
-        /// The matching keys and their values as a JSON array of `{key: value}` objects.
+        /// The matching keys and their values as a JSON array of `{key: value}` objects; with a limit, the smallest keys, sorted.
         ResultType getBy(ValidationRule& valid);
         /// Writes `value` to every matching key. Goes key by key through set() while triggers are loaded.
         ResultType setBy(ValidationRule& valid, const std::string& value);
@@ -103,8 +114,8 @@ namespace Zest {
 
         /// Adds `delta` to an integer value (a missing key counts as 0); the new value is the response. Runs the `after` triggers only.
         ResultType incr(const std::string& key, int64_t delta);
-        /// Stores `value` only if `key` does not exist; KeyExists otherwise.
-        ResultType setnx(const std::string& key, const std::string& value);
+        /// Stores `value` (expiry date in ms, 0 for none) only if `key` does not exist; KeyExists otherwise.
+        ResultType setnx(const std::string& key, const std::string& value, uint64_t expiresAt = 0);
         /// Replaces the value only if it equals `expected`; ValueMismatch otherwise. The expiry date is kept.
         ResultType cas(const std::string& key, const std::string& expected, const std::string& value);
 
@@ -156,8 +167,11 @@ namespace Zest {
         /// connection to push the events on.
         static bool isObserve(std::string_view command);
         ResultType parseObserve(const std::string& command, Role role, Observer& out) const;
-        /// What a write of the replication log changed, nullopt for a TTL change. It points into `event`.
-        static std::optional<KeyEvent> keyEvent(const ReplicationEvent& event);
+        /// What a write of the replication log changed: nothing for a TTL change, several keys for a transaction. The
+        /// events point into `event`.
+        static std::vector<KeyEvent> keyEvents(const ReplicationEvent& event);
+        /// How many commands `command` counts for in the rate limit: those of the transaction for `multi`, 1 otherwise.
+        static uint64_t commandCost(std::string_view command);
 
         /// Parses and runs one command line, after checking that `role` allows it.
         /// @param syncWal  sync the WAL before returning; the server passes false and syncs once per batch (group commit).
@@ -296,6 +310,9 @@ namespace Zest {
         ResultType cmdTtl(Command& c);
         ResultType cmdSetnx(Command& c);
         ResultType cmdCas(Command& c);
+        ResultType cmdDelif(Command& c);
+        ResultType cmdCheck(Command& c);
+        ResultType cmdMulti(Command& c);
         ResultType cmdIncr(Command& c);
         ResultType cmdDel(Command& c);
         ResultType cmdGetBy(Command& c);
@@ -317,6 +334,11 @@ namespace Zest {
         ResultType cmdScript(Command& c);
         ResultType cmdCall(Command& c);
 
+        /// Parses `check` or one write of a `multi`. UnknownCommand for a command that a transaction cannot hold.
+        static ResultType::Code parseTransactionOp(const Command& c, TransactionOp& op);
+        /// The result of a `multi` that was not applied: which command stopped it, and why.
+        static ResultType transactionError(ResultType::Code code, size_t index, const ResultType& cause);
+
         /// True when triggers must run: some are loaded and the WAL is not being replayed.
         bool scripted() const;
         /// True while the WAL is replayed or a replicated write runs: the values were checked when first written.
@@ -325,6 +347,10 @@ namespace Zest {
         bool logsRows() const;
         /// Runs the `before set` triggers on `value` (which they may change), then checks the new value again.
         ResultType beforeWrite(const std::string& key, std::string& value);
+        /// Checks a delete: read-only mode and key size.
+        ResultType checkDel(const std::string& key) const;
+        /// Runs the `before del` triggers.
+        ResultType beforeDel(const std::string& key);
         /// After a successful write: appends `walCommand` to the WAL. Called under the shard's write order lock, so the
         /// records are numbered in the order the writes were applied. Returns `result`, or WalWriteFailed.
         ResultType logWrite(const std::string& key, const std::string& walCommand, ResultType result);

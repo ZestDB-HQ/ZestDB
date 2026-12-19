@@ -1,6 +1,6 @@
 # ZestDB Benchmarks
 
-The scripts in [`benchmark/`](../benchmark/) (Python 3.11+) measure a running ZestDB server through the official Python client, [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py). Install it with `pip install -r benchmark/requirements.txt`.
+The scripts in [`benchmark/`](https://github.com/ZestDB-HQ/ZestDB/tree/main/benchmark) (Python 3.11+) measure a running ZestDB server through the official Python client, [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py). Install it with `pip install -r benchmark/requirements.txt`.
 
 - [Scripts](#scripts)
 - [Running a full benchmark](#running-a-full-benchmark)
@@ -254,7 +254,7 @@ Run on 100,000 keys. Each scenario runs 5 times, except `delby`, `save` and `res
 - **Matching is done in memory.** Counting 100,000 keys takes ~1 ms.
 - **For `keys` and `getby`, the cost grows with the number of rows returned**: ~20 ms for 50,000 rows, against ~1 ms for `count` on the same set.
 - **A regex costs about 10× a prefix** (`std::regex`). The catastrophic-backtracking pattern `(a+)+$` costs no more than a plain scan.
-- **`keys … lim N` is slower than `getby … lim N`**, because `keys` returns the first N keys in sorted order. Each shard copies every matching key so the N smallest can be picked.
+- **`getby … lim N` is about twice as slow since this run**: it now returns the N smallest keys in order, as `keys` already did, so that results can be [read page by page](commands.md#reading-page-by-page). On 1 million keys, `getby sw user: lim 100` went from 11 to 23 ms.
 - **The `setby prefix, all` figure (5.4 ms for 50,000 rows) looks too low** next to `setby … lim 1000`. Treat it with caution until it is checked.
 - **Deletion** costs ~1.3 µs per key: 131 ms for 99,000 keys.
 - **Archives**: a `save` of 100,000 keys takes ~0.56 s and a `restore` ~0.33 s.

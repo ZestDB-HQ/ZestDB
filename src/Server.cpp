@@ -203,19 +203,20 @@ namespace Zest {
                     uint64_t allowed = UINT64_MAX;
                     if (this->limiter_) {
                         uint64_t commands = 0;
-                        for (uint32_t pos = 0; payload_size - pos >= 4; commands++) {
+                        for (uint32_t pos = 0; payload_size - pos >= 4;) {
                             uint32_t size;
                             std::memcpy(&size, &payload[pos], 4);
                             size = ntohl(size);
                             if (size > payload_size - pos - 4) {
                                 break;
                             }
+                            commands += ZestDB::commandCost(std::string_view(payload).substr(pos + 4, size));
                             pos += 4 + size;
                         }
                         allowed = this->limiter_->allowCommands(commands);
                         this->limiter_->addRefused(commands - allowed);
                     }
-                    uint64_t index = 0;
+                    uint64_t used = 0;
 
                     while (offset < payload_size && !should_close) {
                         if (offset + 4 > payload_size) {
@@ -233,7 +234,9 @@ namespace Zest {
                             break;
                         }
 
-                        std::string cmd_result = index++ < allowed ? this->handle_command(payload.substr(offset, cmd_size), should_close) : rateLimitedReply();
+                        const std::string command = payload.substr(offset, cmd_size);
+                        used += this->limiter_ ? ZestDB::commandCost(command) : 1;
+                        std::string cmd_result = used <= allowed ? this->handle_command(command, should_close) : rateLimitedReply();
                         offset += cmd_size;
 
                         if (!final_result.empty()) {
@@ -503,17 +506,15 @@ namespace Zest {
         }
 
         for (const ReplicationEvent& e : events) {
-            const std::optional<KeyEvent> event = ZestDB::keyEvent(e);
-            if (!event) {
-                continue;
-            }
-            std::string line; // built once, for the first observer that wants it
-            for (auto& [session, lines] : open) {
-                if (e.seq >= session->cursor_ && session->observer_->wants(*event)) {
-                    if (line.empty()) {
-                        line = event->toJson();
+            for (const KeyEvent& event : ZestDB::keyEvents(e)) {
+                std::string line; // built once, for the first observer that wants it
+                for (auto& [session, lines] : open) {
+                    if (e.seq >= session->cursor_ && session->observer_->wants(event)) {
+                        if (line.empty()) {
+                            line = event.toJson();
+                        }
+                        lines += line;
                     }
-                    lines += line;
                 }
             }
         }

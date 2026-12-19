@@ -50,9 +50,9 @@ Each entry of `users` has a `user`, a `role` and a `tokenHash`:
 
 | Role | Allowed commands |
 | --- | --- |
-| `read` | `get`, `getby`, `ttl`, `exists`, `count`, `keys`, `observe`, `help` |
-| `write` (the default) | `read` + `set`, `del`, `setby`, `delby`, `setex`, `setexat`, `expire`, `expireat`, `persist`, `incr`, `decr`, `setnx`, `cas`, `call` |
-| `admin` | `write` + `flush`, `reload`, `scfg`, `gcfg`, `save`, `restore`, `lsaves`, `script` |
+| `read` | `get`, `getby`, `ttl`, `exists`, `check`, `count`, `keys`, `observe`, `info`, `help` |
+| `write` (the default) | `read` + `set`, `del`, `setby`, `delby`, `setex`, `setexat`, `expire`, `expireat`, `persist`, `incr`, `decr`, `setnx`, `cas`, `delif`, `getdel`, `getset`, `multi`, `call` |
+| `admin` | `write` + `flush`, `reload`, `scfg`, `gcfg`, `save`, `restore`, `lsaves`, `script`, `user` |
 | `replica` | None: only the `replicate` handshake of a replica (see [replication](#replication)) |
 
 Roles are checked on every command, so a `reload` that removes a user or changes its role applies to open sessions.
@@ -148,7 +148,7 @@ users:
 - Each limit a user does not set falls back to the top-level one, then to unlimited: without any of these fields, nobody is limited. A user who sets a `rateLimit` without a `burst` gets a burst equal to that `rateLimit`.
 - The limits are per user, not shared by all users, and a user's connections share them: opening more connections does not raise them.
 - Every command counts, so a batch of 10,000 commands counts 10,000; `call` counts as one command, whatever the script does.
-- A user may send up to `burst` commands at once, then `rateLimit` per second (a token bucket). In a batch that exceeds it, the first commands run and the others are refused with code `304` (`RateLimited`), without being parsed.
+- A user may send up to `burst` commands at once, then `rateLimit` per second (a token bucket). In a batch that exceeds it, the first commands run and the others are refused with code `304` (`RateLimited`), without being parsed. A `multi` counts for as many commands as it holds: one with more than `burst` commands is always refused.
 - The bandwidth is checked before a request is read, from its length. A request larger than the limit still passes when the user has not used it recently, and the next requests wait until the average is back under the limit. A refused request is read and dropped without being stored, and each of its commands is answered `304`.
 - `reload` applies new limits to open sessions without resetting what users have already used. The REPL is never limited, nor is the request that carries the `Authorization` line (it is capped at 1 MiB).
 - `zestdb_rate_limited_total{user}` counts the refused commands of each limited user (see [Prometheus metrics](operations.md#prometheus-metrics)).

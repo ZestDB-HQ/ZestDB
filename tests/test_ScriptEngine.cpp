@@ -1,3 +1,4 @@
+#include <atomic>
 #include <catch2/catch_all.hpp>
 #include <filesystem>
 #include <format>
@@ -298,13 +299,48 @@ TEST_CASE_METHOD(ScriptFixture, "triggers apply to every write command of their 
     REQUIRE(load("upper", R"lua(
         zest.register_trigger{ name = "upper", phase = "before", event = "set", mode = "sw", pattern = "up:",
             fn = function(key, value) return value:upper() end }
+        zest.register_trigger{ name = "keep", phase = "before", event = "del", mode = "eq", pattern = "up:kept",
+            fn = function(key) error("protected") end }
     )lua")
                 .code == ResultType::Code::Success);
 
+    REQUIRE(db->execCmd(R"(getset up:kept "a")").response.empty());
+    REQUIRE(db->execCmd(R"(getset up:kept "b")").response == "A");
+    REQUIRE(db->execCmd("getdel up:kept").code == ResultType::Code::TriggerRejected);
+    REQUIRE(db->execCmd("g up:kept").response == "B");
     REQUIRE(db->execCmd(R"(setex up:ttl 60 "a")").code == ResultType::Code::Success);
     REQUIRE(db->execCmd("g up:ttl").response == "A");
     REQUIRE(db->execCmd(R"(setnx up:nx "b")").code == ResultType::Code::Success);
     REQUIRE(db->execCmd("g up:nx").response == "B");
+}
+
+TEST_CASE_METHOD(ScriptFixture, "a multi runs the triggers of its writes", "[scripts][triggers][multi]") {
+    REQUIRE(load("multi", R"lua(
+        zest.register_trigger{ name = "upper", phase = "before", event = "set", mode = "sw", pattern = "up:",
+            fn = function(key, value) if value == "bad" then error("refused") end return value:upper() end }
+        zest.register_trigger{ name = "seen", phase = "after", event = "set", mode = "sw", pattern = "up:",
+            fn = function(key, value) if value == "FAIL" then error("after failed") end zest.incr("seen") end }
+        zest.register_trigger{ name = "gone", phase = "after", event = "del", mode = "sw", pattern = "up:",
+            fn = function(key) zest.incr("gone") end }
+    )lua")
+                .code == ResultType::Code::Success);
+
+    REQUIRE(db->execCmd("multi\nset up:a \"a\"\ncheck up:a \"A\"\ndel up:a\ndel up:missing").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd("g seen").response == "1");
+    REQUIRE(db->execCmd("g gone").response == "1");
+
+    const ResultType refused = db->execCmd("multi\nset up:b \"b\"\nset up:c \"bad\"");
+    REQUIRE(refused.code == ResultType::Code::TriggerRejected);
+    REQUIRE(refused.response.find("\"index\":1") != std::string::npos);
+    REQUIRE(refused.response.find("refused") != std::string::npos);
+    REQUIRE(db->execCmd("g up:b").code == ResultType::Code::KeyNotFound);
+
+    // An `after` trigger cannot undo the transaction: its error is in the result of its command
+    const ResultType after = db->execCmd("multi\nset up:d \"fail\"\nset up:e \"e\"");
+    REQUIRE(after.code == ResultType::Code::Success);
+    REQUIRE(after.response.find("\"code\":600") != std::string::npos);
+    REQUIRE(db->execCmd("g up:d").response == "FAIL");
+    REQUIRE(db->execCmd("g up:e").response == "E");
 }
 
 TEST_CASE_METHOD(ScriptFixture, "an after trigger runs once the write is done", "[scripts][triggers]") {
@@ -446,6 +482,63 @@ TEST_CASE_METHOD(ScriptFixture, "a procedure runs several operations in one call
     REQUIRE(db->execCmd("g bob").response == "30");
 }
 
+TEST_CASE_METHOD(ScriptFixture, "zest.multi applies every command or none", "[scripts][call][multi]") {
+    REQUIRE(load("tx", R"lua(
+        zest.register_trigger{ name = "upper", phase = "before", event = "set", mode = "sw", pattern = "up:",
+            fn = function(key, value) if value == "bad" then error("refused") end return value:upper() end }
+        zest.register_trigger{ name = "late", phase = "after", event = "set", mode = "eq", pattern = "late",
+            fn = function(key) error("too late") end }
+        zest.register_function("ok", function()
+            zest.set("a", "1")
+            local r = zest.multi({
+                { "check", "a", "1" }, { "check", "new", nil }, { "check", "new", zest.get("new") },
+                { "set", "new", "x\n\"y\"", 60 }, { "getset", "a", "2" }, { "getset", "first", "z" },
+                { "getdel", "a" }, { "getdel", "a" }, { "del", "first" }, { "del", "first" }, { "set", "up:a", "b" },
+            })
+            assert(r[1] == true and r[2] == true and r[3] == true and r[4] == true)
+            assert(r[5] == "1" and r[6] == nil and r[7] == "2" and r[8] == nil)
+            assert(r[9] == true and r[10] == false and r[11] == true)
+            assert(zest.get("new") == "x\n\"y\"" and zest.ttl("new") > 0 and not zest.exists("a"))
+            assert(zest.get("up:a") == "B")
+        end)
+        zest.register_function("conflict", function()
+            zest.set("a", "1")
+            assert(zest.multi({ { "set", "b", "1" }, { "check", "a", "0" } }) == nil)
+            assert(zest.multi({ { "set", "b", "1" }, { "check", "a" } }) == nil)
+            assert(not zest.exists("b"))
+        end)
+        local function fails(commands, message)
+            local done, err = pcall(zest.multi, commands)
+            assert(not done and tostring(err):find(message, 1, true), tostring(err))
+            assert(not zest.exists("b"))
+        end
+        zest.register_function("errors", function()
+            fails({}, "a list of commands is expected")
+            fails({ { "set", "b", "1" }, nil, { "set", "c", "1" } }, "without nil")
+            fails({ { "set", "b", "1" }, "del b" }, "command 2: a table is expected")
+            fails({ { "set", "b", "1" }, { "incr", "n" } }, "command 2: unknown command 'incr'")
+            fails({ { "set", "b", 1 } }, "command 1: the value must be a string")
+            fails({ { "check", "n", 100 } }, "command 1: the value must be a string")
+            fails({ { "set" , "b" } }, "command 1: the value must be a string")
+            fails({ { "del" } }, "command 1: the key must be a string")
+            fails({ { "set", "b", "1", 1.5 } }, "the ttl must be a whole number")
+            fails({ { "set", "b", "1", 0 } }, "positive")
+            fails({ { "set", "b", "1" }, { "set", "c", "" } }, "code 203: command 2 of zest.multi")
+            fails({ { "set", "b", "1" }, { "set", "up:b", "bad" } }, "code 603: command 2 of zest.multi: ")
+            -- The transaction is applied, as with zest.set
+            local done, err = pcall(zest.multi, { { "set", "late", "1" } })
+            assert(not done and tostring(err):find("too late", 1, true) and zest.get("late") == "1")
+        end)
+    )lua")
+                .code == ResultType::Code::Success);
+    for (const char* name : { "ok", "conflict", "errors" }) {
+        const ResultType r = db->execCmd(std::format("call {}", name));
+        INFO(name << ": " << r.response);
+        REQUIRE(r.code == ResultType::Code::Success);
+    }
+    REQUIRE(load("early", R"lua(zest.multi({ { "set", "a", "1" } }))lua").code == ResultType::Code::ScriptError);
+}
+
 TEST_CASE_METHOD(ScriptFixture, "the zest API maps to the database commands", "[scripts][call]") {
     REQUIRE(load("api", R"lua(
         zest.register_function("api", function()
@@ -455,6 +548,15 @@ TEST_CASE_METHOD(ScriptFixture, "the zest API maps to the database commands", "[
             assert(zest.exists("a") and not zest.exists("missing"))
             assert(zest.incr("n", 5) == 5)
             assert(zest.setnx("a", "2") == false)
+            assert(zest.setnx("nx-ttl", "v", 60) == true)
+            assert(zest.ttl("nx-ttl") > 0)
+            assert(not pcall(zest.setnx, "nx-bad", "v", 0))
+            assert(zest.delif("nx-ttl", "other") == false and zest.exists("nx-ttl"))
+            assert(zest.delif("nx-ttl", "v") == true and not zest.exists("nx-ttl"))
+            assert(zest.delif("nx-ttl", "v") == false)
+            assert(zest.getset("gs", "1") == nil and zest.getset("gs", "2", 60) == "1")
+            assert(zest.ttl("gs") > 0)
+            assert(zest.getdel("gs") == "2" and zest.getdel("gs") == nil)
             assert(zest.cas("a", "1", "3") == true)
             assert(zest.get("a") == "3")
             zest.set("t", "x", 60)
@@ -984,6 +1086,22 @@ TEST_CASE_METHOD(ExamplesFixture, "example bank", "[scripts][examples]") {
     REQUIRE(call(R"(call withdraw "bob" "500")") == "2000");
 
     REQUIRE(db->execCmd(R"(s balance:alice "-5")").code == ResultType::Code::TriggerRejected);
+
+    std::atomic<int> failed{ 0 };
+    std::vector<std::thread> clients;
+    for (int t = 0; t < 4; t++) {
+        clients.emplace_back([&, t] {
+            for (int i = 0; i < 100; i++) {
+                failed += db->execCmd(t % 2 == 0 ? R"(call transfer "alice" "bob" "1")" : R"(call transfer "bob" "alice" "1")").code != ResultType::Code::Success;
+            }
+        });
+    }
+    for (auto& client : clients) {
+        client.join();
+    }
+    REQUIRE(failed == 0);
+    REQUIRE(call(R"(call balance "alice")") == "7500");
+    REQUIRE(call(R"(call balance "bob")") == "2000");
 }
 
 TEST_CASE_METHOD(ExamplesFixture, "example rate_limit", "[scripts][examples]") {
@@ -1074,7 +1192,10 @@ TEST_CASE_METHOD(ExamplesFixture, "example maintenance", "[scripts][examples]") 
     REQUIRE(std::stoi(call("ttl invoice:42")) > 0);
     REQUIRE(call(R"(call rename_key "invoice:42" "invoice:43")") == "renamed");
     REQUIRE(db->execCmd("g invoice:42").code == ResultType::Code::KeyNotFound);
+    REQUIRE(std::stoi(call("ttl invoice:43")) > 0);
     REQUIRE(db->execCmd(R"(call rename_key "template:invoice" "invoice:43")").code == ResultType::Code::ScriptError);
+    REQUIRE(call("g template:invoice") == "Dear customer");
+    REQUIRE(db->execCmd(R"(call copy_key "missing" "invoice:44")").code == ResultType::Code::ScriptError);
 }
 
 static bool contains(const std::string& text, const std::string& part) {

@@ -18,7 +18,7 @@ namespace Zest {
 
     /// Write-ahead log of one shard.
     ///
-    /// Each write appends the command that reproduces its effect (`s k "v"`, `setexat ...`, `d k`) before it is
+    /// Each write appends the command that reproduces its effect (`s k "v"`, `setexat ...`, `d k`, or a `multi` of them) before it is
     /// acknowledged; on startup the records of every shard are merged by sequence number and replayed. Once the
     /// index and segments are flushed, the WAL is cleared.
     ///

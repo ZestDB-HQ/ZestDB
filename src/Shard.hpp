@@ -29,9 +29,14 @@ namespace Zest {
         /// Value of `key` from the cache, or from disk (then cached). KeyNotFound for a missing or expired key.
         ResultType get(const std::string& key);
         /// Stores `value`; `expiresAt` is an absolute date in ms, 0 for no expiry.
-        ResultType set(const std::string& key, const std::string& value, uint64_t expiresAt = 0);
+        /// With `returnOld`, `response` holds the value it replaced, empty if there was none.
+        ResultType set(const std::string& key, const std::string& value, uint64_t expiresAt = 0, bool returnOld = false);
+        /// Value of `key` without adding it to the cache, for the bulk reads, which would evict the keys read often.
+        ResultType peek(const std::string& key);
         /// Appends a tombstone for `key`. KeyNotFound if it does not exist.
-        ResultType del(const std::string& key);
+        /// With `expected`, deletes it only if its value equals it; ValueMismatch otherwise.
+        /// With `returnOld`, `response` holds the deleted value.
+        ResultType del(const std::string& key, const std::string* expected = nullptr, bool returnOld = false);
 
         /// Sets or (with 0) removes the expiry date of an existing key, without rewriting its value.
         ResultType setTTL(const std::string& key, uint64_t expiresAt);
@@ -50,7 +55,7 @@ namespace Zest {
         /// `expiresAt` receives the key's expiry date, which is kept, so the caller can log it.
         ResultType incr(const std::string& key, int64_t delta, uint64_t& expiresAt);
         /// Stores `value` only if `key` does not exist (an expired key counts as absent); KeyExists otherwise.
-        ResultType setnx(const std::string& key, const std::string& value);
+        ResultType setnx(const std::string& key, const std::string& value, uint64_t expiresAt = 0);
         /// Writes `value` to an existing key and keeps its expiry date, returned in `expiresAt` so the caller can log it.
         /// KeyNotFound if the key does not exist (it is never created). Used by setby, which must not touch the TTL.
         ResultType replace(const std::string& key, const std::string& value, uint64_t& expiresAt);
@@ -63,8 +68,9 @@ namespace Zest {
         size_t count(const ValidationRule& valid);
 
         /// Live keys matching `valid`; with `valid.limit`, the `limit` smallest ones, unsorted.
-        /// `recordKeysStats` is false when the call serves another command (setby / delby with a limit), so it is not counted as a `keys`.
-        std::vector<std::string> matchingKeys(const ValidationRule& valid, bool recordKeysStats = false);
+        /// `addStats` is the command to count the call as, null for none (setby / delby with a limit).
+        using AddStats = void (PerfMonitoring::*)(bool isCacheMiss, double latency);
+        std::vector<std::string> matchingKeys(const ValidationRule& valid, AddStats addStats = nullptr);
 
         /// fsyncs the segments and the index. @return false if either failed.
         bool flushData();
@@ -110,6 +116,23 @@ namespace Zest {
             return *this->wal;
         };
 
+        /// For ShardManager::transact(), which holds it on every shard of the transaction while it uses the methods below.
+        std::unique_lock<std::shared_mutex> lockData() {
+            return std::unique_lock<std::shared_mutex>(this->readMtx);
+        }
+
+        /// Reads a value from the cache or the disk, and its expiry date; the caller holds `readMtx`.
+        ResultType readLocked(const std::string& key, uint64_t& expiresAt);
+        /// True if `key` exists, from the index only; the caller holds `readMtx`.
+        bool existsLocked(const std::string& key);
+        /// Writes a value to the segments, where nothing points to it until applyLocked(). The segment id of the entry is
+        /// INVALID_SEGMENT_ID if the write failed. The caller holds `readMtx` exclusively.
+        IndexEntry storeLocked(const std::string& key, const std::string& value, uint64_t expiresAt);
+        /// Makes a stored value the one of its key; the caller holds `readMtx` exclusively.
+        void applyLocked(const IndexEntry& entry, const std::string& value);
+        /// Deletes `key`. @return false if it does not exist. The caller holds `readMtx` exclusively.
+        bool removeLocked(const std::string& key);
+
         /// Held by ZestDB from a write to its WAL record, so the records of this shard are numbered in the order the
         /// writes were applied. Never held while a trigger runs.
         std::mutex& writeOrderMutex() {
@@ -138,8 +161,6 @@ namespace Zest {
         void compactSegments(std::vector<IndexEntry> entries);
         /// Writes a value; the caller holds `readMtx` exclusively.
         ResultType writeLocked(const std::string& key, const std::string& value, uint64_t expiresAt);
-        /// Reads a value from the cache or the disk, and its expiry date; the caller holds `readMtx`.
-        ResultType readLocked(const std::string& key, uint64_t& expiresAt);
 
         std::unique_ptr<WAL> wal;
         std::unique_ptr<IndexManager> indexManager;

@@ -17,6 +17,11 @@ namespace Zest {
         unsigned int limit = UINT_MAX;              // `lim <n>`, UINT_MAX without one
         // Set by ShardManager during a parallel command with a limit: the rows already taken by every shard
         std::atomic<unsigned int>* globalMatchCount = nullptr;
+
+        /// Also requires the key to sort after `key` (`after <key>`), in byte order.
+        void startAfter(std::string key) {
+            this->func = [last = std::move(key), matches = std::move(this->func)](std::string_view k) { return k > last && (!matches || matches(k)); };
+        }
     };
 
     /// Permission level of a user; each role can run the commands of the ones before it.
@@ -59,6 +64,7 @@ namespace Zest {
             ValueMismatch = 208,
             ArchiveNotFound = 209,
             InvalidArchive = 210,
+            TransactionConflict = 211,
 
             AuthFailed = 300,
             PermissionDenied = 301,
@@ -93,7 +99,7 @@ namespace Zest {
             ScriptLimitExceeded = 604
         };
         Code code;
-        std::string response = "";  // the data returned, or the error message of a script error; empty otherwise
+        std::string response = "";  // the data returned, the message of a script error or what stopped a `multi`; empty otherwise
         long long affectedRows = 0; // entries read or modified
     };
 

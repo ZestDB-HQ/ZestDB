@@ -2,7 +2,7 @@
 
 | Page | Content |
 | --- | --- |
-| [Commands](commands.md) | Every command, quoted values, TTL, atomic and pattern commands, observing keys, `scfg` parameters |
+| [Commands](commands.md) | Every command, quoted values, TTL, atomic commands, transactions, pattern commands, observing keys, `scfg` parameters |
 | [Configuration](configuration.md) | `config.yaml` settings, users, roles and token hashes, replication |
 | [Network protocol](protocol.md) | Framing, authentication, replication link, observe stream, response format, connection limits, TLS |
 | [Lua scripting](scripting.md) | Functions, triggers, the `zest` API, sandbox and limits |

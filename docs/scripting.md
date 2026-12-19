@@ -5,20 +5,20 @@ Scripts add functions and triggers to the database. They are written in Lua 5.4 
 - **A function** is called by a client with `call <name> "<arg>" ...`. It can run several operations in one round trip.
 - **A trigger** runs on a write (`set` or `del`) to the keys it watches. It can run before the write, to clean or reject the value, or after it, for side effects.
 
-Complete scripts for real cases are in [`examples/lua-scripts/`](../examples/lua-scripts/). They can all be loaded together, since no two files register the same name or watch overlapping keys:
+Complete scripts for real cases are in [`examples/lua-scripts/`](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples/lua-scripts). They can all be loaded together, since no two files register the same name or watch overlapping keys:
 
 | File | Shows |
 | --- | --- |
-| [`getting_started.lua`](../examples/lua-scripts/getting_started.lua) | `register_function`, arguments, return values, `zest.incr`, `zest.log`, `print` |
-| [`validation.lua`](../examples/lua-scripts/validation.lua) | `before` `set` triggers that clean or reject a value, a `before` `del` trigger, `sw` and `re` filters, `zest.caller` |
-| [`audit.lua`](../examples/lua-scripts/audit.lua) | `after` `set` / `del` triggers, writes with a TTL, `zest.count`, `zest.caller` |
-| [`secondary_index.lua`](../examples/lua-scripts/secondary_index.lua) | `before` + `after` triggers working together, `zest.keys` scans |
-| [`bank.lua`](../examples/lua-scripts/bank.lua) | Procedures with checks and compensation |
-| [`rate_limit.lua`](../examples/lua-scripts/rate_limit.lua) | A counter with a TTL as a time window |
-| [`sessions.lua`](../examples/lua-scripts/sessions.lua) | `zest.setnx`, `zest.expire` |
-| [`locks.lua`](../examples/lua-scripts/locks.lua) | `zest.setnx` with a TTL |
-| [`maintenance.lua`](../examples/lua-scripts/maintenance.lua) | `zest.keys`, `zest.count`, `zest.ttl`, `zest.persist`, varargs |
-| [`api.lua`](../examples/lua-scripts/api.lua) | `zest.call` to reuse the functions of other scripts, `pcall` to release a lock when a call fails |
+| [`getting_started.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/getting_started.lua) | `register_function`, arguments, return values, `zest.incr`, `zest.log`, `print` |
+| [`validation.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/validation.lua) | `before` `set` triggers that clean or reject a value, a `before` `del` trigger, `sw` and `re` filters, `zest.caller` |
+| [`audit.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/audit.lua) | `after` `set` / `del` triggers, writes with a TTL, `zest.count`, `zest.caller` |
+| [`secondary_index.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/secondary_index.lua) | `before` + `after` triggers working together, `zest.keys` scans |
+| [`bank.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/bank.lua) | Procedures, transfers in a transaction (`zest.multi`), `zest.cas` |
+| [`rate_limit.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/rate_limit.lua) | A counter with a TTL as a time window |
+| [`sessions.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/sessions.lua) | `zest.setnx`, `zest.expire` |
+| [`locks.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/locks.lua) | `zest.setnx` with a TTL, `zest.delif` |
+| [`maintenance.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/maintenance.lua) | `zest.keys`, `zest.count`, `zest.ttl`, `zest.persist`, `zest.multi`, varargs |
+| [`api.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/api.lua) | `zest.call` to reuse the functions of other scripts, `pcall` to release a lock when a call fails |
 
 ## Loading a script
 
@@ -61,8 +61,12 @@ While a file is being loaded, it may only call `register_function` and `register
 | `zest.ttl(key)` | Seconds left, `-1` without a TTL, `-2` if the key does not exist |
 | `zest.expire(key, seconds)` / `zest.persist(key)` | `true` if the key exists |
 | `zest.incr(key [, n])` | The new value (a missing key counts as 0) |
-| `zest.setnx(key, value)` | `true` if the key was created |
+| `zest.setnx(key, value [, ttl])` | `true` if the key was created; `ttl` is a positive number of seconds |
 | `zest.cas(key, expected, value)` | `true` if the value was replaced |
+| `zest.delif(key, expected)` | `true` if the key held `expected` and was deleted |
+| `zest.getdel(key)` | The value of the deleted key, or `nil` if it did not exist |
+| `zest.getset(key, value [, ttl])` | The value it replaced, or `nil` if there was none; without `ttl`, the key has no TTL |
+| `zest.multi(commands)` | Apply several writes together, or none: the list of their results, or `nil` if a check failed (see [transactions](#transactions)) |
 | `zest.count([mode, pattern])` | The number of live keys |
 | `zest.keys([mode, pattern [, lim]])` | A table of keys, sorted; with `lim` (a positive number), the `lim` smallest ones |
 | `zest.call(name, ...)` | Runs the function `name`, which another script may have registered, as `call name ...` does: the arguments are converted with `tostring`, and the result is the response, a string (`""` for `nil`). An unknown function fails with code `602`. Calls nested more than 16 levels stop with `604`. |
@@ -93,9 +97,11 @@ Triggers run for these commands:
 | Command | `before` | `after` |
 | --- | --- | --- |
 | `s`, `setex`, `setexat` | ✓ | ✓ |
-| `setnx`, `cas` | ✓ | ✓ |
+| `setnx`, `cas`, `getset` | ✓ | ✓ |
+| `del`, `delif`, `getdel` | ✓ | ✓ |
 | `setby` / `delby` | ✓ (once per row) | ✓ (once per row) |
-| `zest.set` / `zest.del` from a script | ✓ | ✓ |
+| `multi` | ✓ (once per write) | ✓ (once per write) |
+| `zest.set`, `zest.del`, `zest.multi`... from a script | ✓ | ✓ |
 | `incr` / `decr` | | ✓ (only `after`, since the value is computed under the shard lock) |
 | `expire`, `expireat`, `persist`, keys removed by their TTL | | |
 
@@ -107,17 +113,49 @@ Some behaviours to know:
 - **A trigger without `mode` and `pattern`** runs Lua on every write of its event.
 - **Each write made by a trigger is logged in the WAL** as its own effect. When the WAL is replayed after a crash, the triggers are not run again.
 - **An `after` trigger cannot undo the write.** If it fails, the command returns its error, but the write stays.
+- **In a `multi`, the `before` triggers run before anything is checked or written.** An error rejects the whole transaction, but what a trigger wrote itself to other keys stays. An `after` trigger that fails only puts its error in the result of its command.
 - **Triggers and `zest.call` that keep firing each other stop after 16 levels**, with code `604`. The count covers both: a function that calls another, whose write fires a trigger, is at level 3.
 
 ## Limits and sandbox
 
 - **What scripts can use:** `string` (without `string.dump`), `table`, `math` and `utf8`, plus the base functions. They have no `io`, `os`, `package`, `require`, `debug`, `dofile`, `loadfile` or `collectgarbage`. `load` only accepts text, never bytecode.
-- **No clock:** to measure time, use a key's TTL, as [`rate_limit.lua`](../examples/lua-scripts/rate_limit.lua) does.
+- **No clock:** to measure time, use a key's TTL, as [`rate_limit.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/rate_limit.lua) does.
 - **Instructions:** each command may run about 20 million Lua instructions, shared by every function and trigger it runs, `zest.call` included.
 - **Memory:** each server thread's Lua state may use 64 MB.
 - **What happens past a limit:** the script stops with code `604`.
 - **Global variables** are neither shared between server threads nor kept after a reload. Keep any state in the database.
-- **A procedure is not a transaction.** Each `zest.*` call is atomic on its own key, but another client can see the state between two calls. [`bank.lua`](../examples/lua-scripts/bank.lua) shows how to undo the steps already done when a check fails.
+- **A procedure is not a transaction.** Each `zest.*` call is atomic on its own key, but another client can see the state between two calls, and an error or a crash leaves the writes already done. Group the writes that go together in one [`zest.multi`](#transactions).
+
+## Transactions
+
+`zest.multi` is the [`multi`](commands.md#transactions) command for scripts. It takes a list of commands, applied together or not at all:
+
+```lua
+zest.register_function("transfer", function(from, to, amount)
+    repeat
+        local a, b = zest.get(from), zest.get(to)
+        local done = zest.multi({
+            { "check", from, a },       -- still the values read above
+            { "check", to, b },         -- with nil: the key does not exist
+            { "set", from, tostring(a - amount) },
+            { "set", to, tostring((b or 0) + amount) },
+        })
+    until done                          -- nil: another client changed one of them, start over
+end)
+```
+
+| Command | Result |
+| --- | --- |
+| `{ "check", key, expected }` | `true`; without `expected`, or with `nil`, the key must not exist |
+| `{ "set", key, value [, ttl] }` | `true` |
+| `{ "getset", key, value [, ttl] }` | The value it replaced, or `nil` |
+| `{ "del", key }` | `true` if the key existed |
+| `{ "getdel", key }` | The deleted value, or `nil` |
+
+- It returns `nil` if a check fails. Nothing was applied: read the values again and retry.
+- Any other failure raises an error that names the command by its position, from 1. Nothing was applied, except when an `after` trigger fails: the writes then stay, as with `zest.set`.
+- Keys and values are strings: convert a number with `tostring`.
+- Only the commands of the list are grouped, not the rest of the script. A complete version is in [`bank.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/bank.lua).
 
 ## Return codes
 

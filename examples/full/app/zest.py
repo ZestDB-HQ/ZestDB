@@ -13,11 +13,12 @@ from typing import TYPE_CHECKING, Any, cast
 import zestdb
 
 if TYPE_CHECKING:
-    # Node and Batch forward every call to a zestdb Client or Pipeline: typed as one, mypy checks the calls
+    # Node, Batch and Transaction forward every call to the zestdb class: typed as one, mypy checks the calls
     _Client = zestdb.Client
     _Pipeline = zestdb.Pipeline
+    _Transaction = zestdb.Transaction
 else:
-    _Client = _Pipeline = object
+    _Client = _Pipeline = _Transaction = object
 
 # The app talks to the nodes over the Compose network, without TLS
 warnings.filterwarnings("ignore", category=zestdb.InsecureConnectionWarning)
@@ -69,13 +70,13 @@ class _Calls:
 
 
 class _Queue:
-    """Queues the calls in `target`, a zestdb pipeline or its `admin`, and remembers them for the trace."""
+    """Queues the calls in `target`, a zestdb transaction, pipeline or its `admin`, and remembers them for the trace."""
 
-    def __init__(self, batch: "Batch", target: object, prefix: str) -> None:
+    def __init__(self, batch: "Batch | Transaction", target: object, prefix: str) -> None:
         self._batch, self._target, self._prefix = batch, target, prefix
 
-    def __getattr__(self, name: str) -> Callable[..., "Batch"]:
-        def queue(*args: object, **kwargs: object) -> "Batch":
+    def __getattr__(self, name: str) -> Callable[..., "Batch | Transaction"]:
+        def queue(*args: object, **kwargs: object) -> "Batch | Transaction":
             getattr(self._target, name)(*args, **kwargs)
             self._batch.calls.append(_describe(self._prefix + name, args, kwargs))
             return self._batch
@@ -105,6 +106,30 @@ class Batch(_Pipeline):
             raise
         finally:
             _record(self._node.name, self.calls, results, start)
+            self.calls = []
+
+
+class Transaction(_Transaction):
+    """A zestdb transaction, recorded as one call when it runs."""
+
+    def __init__(self, node: "Node") -> None:
+        self._node = node
+        self._transaction = node.client.transaction()
+        self.calls: list[str] = []
+
+    if not TYPE_CHECKING:
+        def __getattr__(self, name: str) -> Callable[..., "Transaction"]:
+            return getattr(_Queue(self, self._transaction, ""), name)
+
+    def execute(self) -> list[Any]:
+        start, result = time.perf_counter(), None
+        try:
+            return self._transaction.execute()
+        except zestdb.ZestError as e:
+            result = e
+            raise
+        finally:
+            _record(self._node.name, [f"transaction: {', '.join(self.calls)}"], [result], start)
             self.calls = []
 
 
@@ -138,3 +163,6 @@ class Node(_Client):
 
     def pipeline(self, *, raise_on_error: bool = True) -> Batch:
         return Batch(self, raise_on_error)
+
+    def transaction(self) -> Transaction:
+        return Transaction(self)

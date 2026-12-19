@@ -22,13 +22,14 @@ A client that loses its connection without a reply cannot know whether its last 
 
 ## Docker
 
-An image is published on Docker Hub as `benahmedadam/zestdb`: `latest` and `sha-<commit>` for each merge into `main`, `dev` and `dev-sha-<commit>` for each merge into `dev`. To build it locally: `docker build -t zestdb .` The Docker Hub page is [`docker/README.md`](../docker/README.md): update it with the image. Docker Compose examples (an app, monitoring, replication, and a full stack with all three) are in [`examples/`](../examples/).
+An image is published on Docker Hub as `benahmedadam/zestdb`: `latest` and `sha-<commit>` for each merge into `main`, `dev` and `dev-sha-<commit>` for each merge into `dev`. To build it locally: `docker build -t zestdb .` The Docker Hub page is [`docker/README.md`](https://github.com/ZestDB-HQ/ZestDB/blob/main/docker/README.md): update it with the image. Docker Compose examples (an app, monitoring, replication, and a full stack with all three) are in [`examples/`](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples).
 ```bash
 docker run -it -p 7321:7321 -p 1237:1237 \
   -v zestdb-data:/data/db -v zestdb-archive:/data/archive \
   -v "$(pwd)/config.yaml:/data/config.yaml" \
   benahmedadam/zestdb:latest
 ```
+
 - `-it` connects the interactive REPL; without it the server still runs, but nothing reads the commands typed in the terminal. Use `-dit` and `docker attach` to run it in the background and reach the REPL later (`Ctrl+P` `Ctrl+Q` detaches).
 - `/data/db` and `/data/archive` are volumes: name them as above, otherwise Docker creates anonymous volumes that a new `docker run` does not reuse.
 - The default configuration (`docker/config.yaml`) accepts every address and has **no user account**, so no client can connect over TCP until you mount your own `config.yaml` over `/data/config.yaml` with users. The REPL works without one.
@@ -51,10 +52,12 @@ docker run -it -p 7321:7321 -p 1237:1237 \
 ## Replication
 
 To add a replica (see [configuration](configuration.md#replication)):
+
 1. On the primary, add a user with the `replica` role, then `reload` (or `user add`). Widening `allowedReplicas` needs a restart.
 2. On the new instance, set the `replication` block with `role: replica`, then start it. Its first link is a full sync: the primary archives its database and sends it, so allow for the time and disk space of a `save`.
 
 Then:
+
 - `info` shows the state of each side, and `/metrics` shows `zestdb_replication_next_seq`, `zestdb_replicas` and `zestdb_replication_connected`. A replica's lag is its primary's `zestdb_replication_next_seq` minus its own.
 - A replica that loses its primary keeps serving reads and retries every 1 to 30 seconds. It resumes the stream if the primary still holds the writes it missed. Otherwise, or if the primary restarted, it gets a full sync.
 - A `restore` on the primary closes every replication link: each replica then gets a full sync. The `observe` connections are closed too, on both sides.

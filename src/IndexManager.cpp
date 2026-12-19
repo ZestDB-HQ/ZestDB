@@ -1,5 +1,6 @@
 #include "IndexManager.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <format>
@@ -263,14 +264,32 @@ namespace Zest {
         return n;
     }
 
-    std::vector<std::string> IndexManager::keys(const std::function<bool(std::string_view)>& matches) {
+    std::vector<std::string> IndexManager::keys(const std::function<bool(std::string_view)>& matches, size_t limit) {
         std::unique_lock<std::mutex> lock(this->mtx);
         std::vector<std::string> res;
+        if (limit == 0) {
+            return res;
+        }
         const uint64_t now = nowMs();
         for (const auto& [key, loc] : this->memoryTree) {
+            // Once full, `res` is a heap with its largest key in front: only a smaller key can enter
+            const bool full = res.size() == limit;
+            if (full && key >= res.front()) {
+                continue;
+            }
             const bool expired = loc.expiresAt != 0 && loc.expiresAt <= now;
-            if (!expired && (!matches || matches(key))) {
+            if (expired || (matches && !matches(key))) {
+                continue;
+            }
+            if (full) {
+                std::ranges::pop_heap(res);
+                res.back() = key;
+                std::ranges::push_heap(res);
+            } else {
                 res.push_back(key);
+                if (res.size() == limit) {
+                    std::ranges::make_heap(res);
+                }
             }
         }
         return res;

@@ -196,6 +196,19 @@ namespace Zest {
         return parseNumber(word, expiresAt) && expiresAt != 0;
     }
 
+    /// Reads the `lim <n>` and `after <key>`, in any order, that end the command from word `next` on. False on anything else.
+    static bool parsePage(const std::vector<std::string_view>& words, size_t next, ValidationRule& rule) {
+        for (; next + 1 < words.size(); next += 2) {
+            const std::string option = toLowerStr(words[next]);
+            if (option == "after") {
+                rule.startAfter(std::string(words[next + 1]));
+            } else if (option != "lim" || !parseNumber(words[next + 1], rule.limit)) {
+                return false;
+            }
+        }
+        return next == words.size();
+    }
+
     bool ZestDB::parseCommand(const std::string& raw, Command& out) {
         std::string_view sv(raw);
         auto start = sv.find_first_not_of(" \t\r\n");
@@ -230,6 +243,37 @@ namespace Zest {
         return true;
     }
 
+    /// The commands of a `multi`, one per line. A line break inside a quoted value does not end its command.
+    static std::vector<std::string_view> splitTransaction(std::string_view sv) {
+        constexpr std::string_view BLANKS = " \t\r\n";
+        std::vector<std::string_view> commands;
+        size_t pos = std::min(sv.find_first_of(BLANKS), sv.size()); // after `multi`
+        while ((pos = sv.find_first_not_of(BLANKS, pos)) != std::string_view::npos) {
+            const size_t start = pos;
+            // The name, then the key: a quote in a key does not open a value
+            pos = std::min(sv.find_first_of(BLANKS, pos), sv.size());
+            pos = std::min(sv.find_first_not_of(" \t", pos), sv.size());
+            pos = std::min(sv.find_first_of(BLANKS, pos), sv.size());
+            while (pos < sv.size() && sv[pos] != '\n') {
+                if (sv[pos] != '"' || (sv[pos - 1] != ' ' && sv[pos - 1] != '\t')) {
+                    pos++;
+                } else if (std::string value; !readQuoted(sv, pos, value)) {
+                    pos = sv.size();
+                }
+            }
+            commands.push_back(sv.substr(start, pos - start));
+        }
+        return commands;
+    }
+
+    uint64_t ZestDB::commandCost(std::string_view command) {
+        command.remove_prefix(std::min(command.find_first_not_of(" \t\r\n"), command.size()));
+        if (toLowerStr(command.substr(0, command.find_first_of(" \t\r\n"))) != "multi") {
+            return 1;
+        }
+        return std::max<uint64_t>(1, splitTransaction(command).size());
+    }
+
     bool ZestDB::isObserve(std::string_view command) {
         const std::string head = toLowerStr(command.substr(0, 8));
         return head == "observe" || head == "observe ";
@@ -259,16 +303,21 @@ namespace Zest {
         return { ResultType::Code::Success };
     }
 
-    std::optional<KeyEvent> ZestDB::keyEvent(const ReplicationEvent& event) {
-        // A WAL record: `s <key> "<value>"`, `setexat <key> <ms> "<value>"`, `d <key>`, or a TTL change, which is no event
-        const std::string_view cmd(event.cmd);
-        const size_t nameEnd = cmd.find(' ');
-        const std::string_view name = cmd.substr(0, nameEnd);
-        if (nameEnd == std::string_view::npos || (name != "d" && name != "s" && name != "setexat")) {
-            return std::nullopt;
+    std::vector<KeyEvent> ZestDB::keyEvents(const ReplicationEvent& event) {
+        // A WAL record: `s <key> "<value>"`, `setexat <key> <ms> "<value>"`, `d <key>`, a TTL change, which is no event,
+        // or a `multi` with several of the first three
+        const std::string_view record(event.cmd);
+        std::vector<KeyEvent> events;
+        for (const std::string_view cmd : record.starts_with("multi\n") ? splitTransaction(record) : std::vector{ record }) {
+            const size_t nameEnd = cmd.find(' ');
+            const std::string_view name = cmd.substr(0, nameEnd);
+            if (nameEnd == std::string_view::npos || (name != "d" && name != "s" && name != "setexat")) {
+                continue;
+            }
+            const size_t keyEnd = std::min(cmd.find(' ', nameEnd + 1), cmd.size());
+            events.push_back({ event.seq, name == "d", cmd.substr(nameEnd + 1, keyEnd - nameEnd - 1), cmd.substr(keyEnd) });
         }
-        const size_t keyEnd = std::min(cmd.find(' ', nameEnd + 1), cmd.size());
-        return KeyEvent{ event.seq, name == "d", cmd.substr(nameEnd + 1, keyEnd - nameEnd - 1), cmd.substr(keyEnd) };
+        return events;
     }
 
     std::string KeyEvent::toJson() const {
@@ -294,6 +343,11 @@ namespace Zest {
             { "ttl", { &ZestDB::cmdTtl, Access::Read, Locking::Shared } },
             { "setnx", { &ZestDB::cmdSetnx, Access::Write, Locking::Shared } },
             { "cas", { &ZestDB::cmdCas, Access::Write, Locking::Shared } },
+            { "delif", { &ZestDB::cmdDelif, Access::Write, Locking::Shared } },
+            { "multi", { &ZestDB::cmdMulti, Access::Write, Locking::Shared } },
+            { "check", { &ZestDB::cmdCheck, Access::Read, Locking::Shared } },
+            { "getdel", { &ZestDB::cmdDel, Access::Write, Locking::Shared } },
+            { "getset", { &ZestDB::cmdSet, Access::Write, Locking::Shared } },
             { "incr", { &ZestDB::cmdIncr, Access::Write, Locking::Shared } },
             { "decr", { &ZestDB::cmdIncr, Access::Write, Locking::Shared } },
             { "d", { &ZestDB::cmdDel, Access::Write, Locking::Shared } },
@@ -405,7 +459,7 @@ namespace Zest {
         } else if (!readLastValue(sv, words[2], value)) {
             result.code = ResultType::Code::InvalidValueFormat;
         } else {
-            result = this->set(std::string(words[1]), value);
+            result = this->set(std::string(words[1]), value, 0, c.name == "getset");
         }
         return result;
     }
@@ -473,15 +527,109 @@ namespace Zest {
         const std::string_view sv = c.line;
         ResultType result = { ResultType::Code::InternalError };
         std::string value;
+        uint64_t ttl = 0;
         if (words.size() < 2) {
             result.code = ResultType::Code::MissingKey;
         } else if (words.size() < 3) {
             result.code = ResultType::Code::MissingValue;
-        } else if (!readLastValue(sv, words[2], value)) {
-            result.code = ResultType::Code::InvalidValueFormat;
         } else {
-            result = this->setnx(std::string(words[1]), value);
+            size_t pos = static_cast<size_t>(words[2].data() - sv.data());
+            const bool valueOk = readQuoted(sv, pos, value);
+            const bool hasOption = valueOk && !onlySpacesFrom(sv, pos);
+            // `ex <seconds>` must be the only two words after the value, which may itself hold several words
+            const std::string_view option = words[words.size() - 2];
+            if (!valueOk || (hasOption && (option.data() != sv.data() + sv.find_first_not_of(" \t", pos) || toLowerStr(option) != "ex"))) {
+                result.code = ResultType::Code::InvalidValueFormat;
+            } else if (hasOption && !parseTTL(words.back(), true, ttl)) {
+                result.code = ResultType::Code::InvalidTtl;
+            } else {
+                result = this->setnx(std::string(words[1]), value, ttl);
+            }
         }
+        return result;
+    }
+
+    ResultType ZestDB::cmdDelif(Command& c) {
+        const std::vector<std::string_view>& words = c.words;
+        std::string expected;
+        if (words.size() < 2) {
+            return { ResultType::Code::MissingKey };
+        }
+        if (words.size() < 3) {
+            return { ResultType::Code::MissingValue };
+        }
+        if (!readLastValue(c.line, words[2], expected)) {
+            return { ResultType::Code::InvalidValueFormat };
+        }
+        return this->del(std::string(words[1]), &expected);
+    }
+
+    ResultType ZestDB::cmdCheck(Command& c) {
+        TransactionOp op;
+        const ResultType::Code parsed = parseTransactionOp(c, op);
+        if (parsed != ResultType::Code::Success) {
+            return { parsed };
+        }
+        return this->check(op.key, op.kind == TransactionOp::Kind::Check ? &op.value : nullptr);
+    }
+
+    ResultType::Code ZestDB::parseTransactionOp(const Command& c, TransactionOp& op) {
+        using Kind = TransactionOp::Kind;
+        static const std::unordered_map<std::string_view, Kind> kinds = {
+            { "check", Kind::Check }, { "s", Kind::Set }, { "setex", Kind::Set }, { "setexat", Kind::Set }, { "getset", Kind::GetSet }, { "d", Kind::Del }, { "getdel", Kind::GetDel },
+        };
+        const std::vector<std::string_view>& words = c.words;
+        const auto it = kinds.find(c.name);
+        if (it == kinds.end()) {
+            return ResultType::Code::UnknownCommand;
+        }
+        op.kind = it->second;
+        if (words.size() < 2) {
+            return ResultType::Code::MissingKey;
+        }
+        op.key = words[1];
+        if (op.kind == Kind::Del || op.kind == Kind::GetDel) {
+            return ResultType::Code::Success;
+        }
+        const bool withTtl = c.name.starts_with("setex");
+        const size_t valueWord = withTtl ? 3 : 2;
+        if (words.size() <= valueWord) {
+            return ResultType::Code::MissingValue;
+        }
+        if (withTtl && !parseTTL(words[2], c.name == "setex", op.expiresAt)) {
+            return ResultType::Code::InvalidTtl;
+        }
+        if (op.kind == Kind::Check && words.size() == 3 && toLowerStr(words[2]) == "absent") {
+            op.kind = Kind::CheckAbsent;
+            return ResultType::Code::Success;
+        }
+        return readLastValue(c.line, words[valueWord], op.value) ? ResultType::Code::Success : ResultType::Code::InvalidValueFormat;
+    }
+
+    ResultType ZestDB::cmdMulti(Command& c) {
+        const std::vector<std::string_view> commands = splitTransaction(c.line);
+        if (commands.empty()) {
+            return { ResultType::Code::MissingArguments };
+        }
+        std::vector<TransactionOp> ops(commands.size());
+        for (size_t i = 0; i < commands.size(); i++) {
+            const std::string line(commands[i]);
+            Command command;
+            parseCommand(line, command);
+            const ResultType::Code parsed = parseTransactionOp(command, ops[i]);
+            if (parsed != ResultType::Code::Success) {
+                return transactionError(parsed, i, { parsed });
+            }
+        }
+        std::vector<ResultType> results;
+        ResultType result = this->transact(ops, results);
+        if (result.code != ResultType::Code::Success && result.code != ResultType::Code::WalWriteFailed) {
+            return results.empty() ? result : transactionError(result.code, results.size() - 1, results.back());
+        }
+        for (const ResultType& r : results) {
+            result.response += (result.response.empty() ? "[" : ",") + responseToJson(r);
+        }
+        result.response += "]";
         return result;
     }
 
@@ -530,7 +678,7 @@ namespace Zest {
         if (words.size() < 2) {
             result.code = ResultType::Code::MissingKey;
         } else {
-            result = this->del(std::string(words[1]));
+            result = this->del(std::string(words[1]), nullptr, c.name == "getdel");
         }
         return result;
     }
@@ -543,20 +691,12 @@ namespace Zest {
         } else {
             std::string mode = toLowerStr(words[1]);
             std::string_view pattern = words[2];
-            unsigned int limit = UINT_MAX;
-            bool limitOk = true;
-            for (size_t i = 3; i < words.size(); i++) {
-                if (toLowerStr(words[i]) == "lim" && i + 1 < words.size()) {
-                    limitOk = parseNumber(words[i + 1], limit);
-                }
-            }
             auto [valid, validMode] = this->createValidationRule(mode, pattern);
-            if (!limitOk) {
+            if (!parsePage(words, 3, valid)) {
                 result.code = ResultType::Code::InvalidLimit;
             } else if (!validMode) {
                 result.code = ResultType::Code::InvalidRegex;
             } else {
-                valid.limit = limit;
                 result = this->getBy(valid);
             }
         }
@@ -664,7 +804,7 @@ namespace Zest {
         ValidationRule valid;
         size_t next = 1;
         bool ok = true;
-        if (words.size() > 1 && toLowerStr(words[1]) != "lim") {
+        if (words.size() > 1 && toLowerStr(words[1]) != "lim" && toLowerStr(words[1]) != "after") {
             if (words.size() < 3) {
                 result.code = ResultType::Code::MissingPattern;
                 ok = false;
@@ -676,7 +816,7 @@ namespace Zest {
                 next = 3;
             }
         }
-        if (ok && words.size() > next && (words.size() != next + 2 || toLowerStr(words[next]) != "lim" || !parseNumber(words[next + 1], valid.limit))) {
+        if (ok && !parsePage(words, next, valid)) {
             result.code = ResultType::Code::InvalidLimit;
             ok = false;
         }
@@ -1000,16 +1140,23 @@ namespace Zest {
         oss << "del <key>                              - Delete key" << "\n";
         oss << "setex <key> <seconds> \"<value>\"        - Set a value that expires after <seconds>" << "\n";
         oss << "expire <key> <seconds>                 - Make an existing key expire after <seconds>" << "\n";
+        oss << "setexat <key> <ms> \"<value>\", expireat <key> <ms> - Same with an absolute date, in ms since the Unix epoch" << "\n";
         oss << "ttl <key>                              - Seconds before expiry (-1: no TTL, -2: no key)" << "\n";
         oss << "exists <key>                           - true if the key exists and has not expired, false otherwise" << "\n";
         oss << "count [<mode> <pattern>]               - Number of live keys, or of those matching the pattern" << "\n";
-        oss << "keys [<mode> <pattern>] [lim <n>]      - Sorted live keys, or those matching the pattern; lim keeps the n smallest" << "\n";
+        oss << "keys [<mode> <pattern>] [lim <n>] [after <key>] - Sorted live keys, or those matching the pattern; lim keeps the n smallest" << "\n";
         oss << "persist <key>                          - Remove the TTL of a key" << "\n";
         oss << "incr <key> [n]                         - Add n (default 1) to an integer value, 0 if absent" << "\n";
         oss << "decr <key> [n]                         - Subtract n (default 1) from an integer value" << "\n";
         oss << "cas <key> \"<expected>\" \"<new>\"         - Replace the value only if it equals <expected>" << "\n";
-        oss << "setnx <key> \"<value>\"                  - Set the value only if the key does not exist" << "\n";
-        oss << "getby <mode> <pattern> [lim <n>]       - Get keys matching "
+        oss << "setnx <key> \"<value>\" [ex <seconds>]   - Set the value only if the key does not exist, with an optional TTL" << "\n";
+        oss << "check <key> \"<expected>\"               - Succeed only if the value equals <expected>" << "\n";
+        oss << "check <key> absent                     - Succeed only if the key does not exist" << "\n";
+        oss << "multi, then one command per line       - Apply every set, setex, getset, del and getdel together, or none if a check fails" << "\n";
+        oss << "delif <key> \"<expected>\"               - Delete the key only if its value equals <expected>" << "\n";
+        oss << "getdel <key>                           - Delete a key and return the value it had" << "\n";
+        oss << "getset <key> \"<value>\"                 - Set the value and return the previous one, empty if there was none" << "\n";
+        oss << "getby <mode> <pattern> [lim <n>] [after <key>] - Get keys matching "
                "pattern"
             << "\n";
         oss << "setby <mode> <pattern> \"<val>\" [lim <n>] - Set value for keys "
@@ -1028,6 +1175,7 @@ namespace Zest {
                "from "
                "config.yaml"
             << "\n";
+        oss << "gcfg                                   - Active configuration as JSON" << "\n";
         oss << "scfg <param> <value>                   - Set config parameter"
             << "\n";
         oss << "save                                   - Create a zip archive of the database" << "\n";
@@ -1063,6 +1211,7 @@ namespace Zest {
         oss << "  ct  - contains" << "\n";
         oss << "  ew  - ends with" << "\n";
         oss << "  lim - limit (optional)" << "\n";
+        oss << "  after - only the keys after this one, for the next page: the last key received (optional)" << "\n";
         oss << "\n";
         oss << "Examples:" << "\n";
         oss << "  gb re .* lim 10                      - Get keys matching "

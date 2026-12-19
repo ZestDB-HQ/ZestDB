@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <atomic>
 #include <catch2/catch_all.hpp>
 #include <chrono>
 #include <filesystem>
@@ -798,6 +800,351 @@ TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd setnx validates like set", "[command
     REQUIRE(db->get("k").code == ResultType::Code::KeyNotFound);
 }
 
+TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd setnx with ex sets the TTL along with the value", "[commands][setnx]") {
+    REQUIRE(db->execCmd(R"(setnx lock "worker A ex 5" EX 60)").code == ResultType::Code::Success);
+    REQUIRE(db->get("lock").response == "worker A ex 5");
+    REQUIRE(db->execCmd("ttl lock").response == "60");
+
+    // A refused setnx leaves the TTL of the holder
+    REQUIRE(db->execCmd(R"(setnx lock "worker B" ex 900)").code == ResultType::Code::KeyExists);
+    REQUIRE(db->execCmd("ttl lock").response == "60");
+
+    for (const char* cmd : { R"(setnx k "v" ex)", R"(setnx k "v" 60)", R"(setnx k "v" px 60)", R"(setnx k "v" ex 60 extra)", R"(setnx k "v"ex 60)", R"(setnx k "v ex 60)", "setnx k v ex 60" }) {
+        CAPTURE(cmd);
+        REQUIRE(db->execCmd(cmd).code == ResultType::Code::InvalidValueFormat);
+    }
+    for (const char* cmd : { R"(setnx k "v" ex 0)", R"(setnx k "v" ex -5)", R"(setnx k "v" ex abc)" }) {
+        CAPTURE(cmd);
+        REQUIRE(db->execCmd(cmd).code == ResultType::Code::InvalidTtl);
+    }
+    REQUIRE(db->get("k").code == ResultType::Code::KeyNotFound);
+}
+
+TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd delif deletes a key only when its value matches", "[commands][delif]") {
+    db->execCmd(R"(s lock "worker \"A\"")");
+    REQUIRE(db->execCmd(R"(delif lock "worker B")").code == ResultType::Code::ValueMismatch);
+    REQUIRE(db->execCmd(R"(delif lock "")").code == ResultType::Code::ValueMismatch);
+    REQUIRE(db->get("lock").response == R"(worker "A")");
+
+    auto deleted = db->execCmd(R"(delif lock "worker \"A\"")");
+    REQUIRE(deleted.code == ResultType::Code::Success);
+    REQUIRE(deleted.affectedRows == 1);
+    REQUIRE(db->get("lock").code == ResultType::Code::KeyNotFound);
+    REQUIRE(db->execCmd(R"(delif lock "worker A")").code == ResultType::Code::KeyNotFound);
+
+    db->execCmd(std::format(R"(setexat old {} "v")", nowMs() - 1));
+    REQUIRE(db->execCmd(R"(delif old "v")").code == ResultType::Code::KeyNotFound);
+
+    REQUIRE(db->execCmd("delif").code == ResultType::Code::MissingKey);
+    REQUIRE(db->execCmd("delif k").code == ResultType::Code::MissingValue);
+    REQUIRE(db->execCmd("delif k v").code == ResultType::Code::InvalidValueFormat);
+    REQUIRE(db->execCmd(R"(delif k "v" extra)").code == ResultType::Code::InvalidValueFormat);
+    REQUIRE(db->execCmd(R"(delif k "v")", Role::Read).code == ResultType::Code::PermissionDenied);
+    db->execCmd(R"(s k "v")");
+    db->execCmd("scfg readonly true");
+    REQUIRE(db->execCmd(R"(delif k "v")").code == ResultType::Code::ReadOnly);
+}
+
+TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd check compares a key without changing it", "[commands][check]") {
+    db->execCmd(R"(s k "a \"quoted\" value")");
+    auto same = db->execCmd(R"(check k "a \"quoted\" value")");
+    REQUIRE(same.code == ResultType::Code::Success);
+    REQUIRE(same.response.empty());
+    REQUIRE(same.affectedRows == 1);
+    REQUIRE(db->execCmd(R"(check k "other")").code == ResultType::Code::ValueMismatch);
+    REQUIRE(db->execCmd(R"(check k "")").code == ResultType::Code::ValueMismatch);
+    REQUIRE(db->execCmd(R"(check missing "v")").code == ResultType::Code::KeyNotFound);
+
+    REQUIRE(db->execCmd("check missing absent").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd("CHECK k ABSENT").code == ResultType::Code::KeyExists);
+    db->execCmd(std::format(R"(setexat old {} "v")", nowMs() - 1));
+    REQUIRE(db->execCmd("check old absent").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd(R"(check old "v")").code == ResultType::Code::KeyNotFound);
+    // Between quotes, `absent` is a value like any other
+    db->execCmd(R"(s word "absent")");
+    REQUIRE(db->execCmd(R"(check word "absent")").code == ResultType::Code::Success);
+
+    REQUIRE(db->execCmd("check").code == ResultType::Code::MissingKey);
+    REQUIRE(db->execCmd("check k").code == ResultType::Code::MissingValue);
+    for (const char* cmd : { "check k value", "check k absent extra", R"(check k "v" extra)" }) {
+        INFO(cmd);
+        REQUIRE(db->execCmd(cmd).code == ResultType::Code::InvalidValueFormat);
+    }
+    db->execCmd("scfg readonly true");
+    REQUIRE(db->execCmd(R"(check word "absent")", Role::Read).code == ResultType::Code::Success);
+    REQUIRE(db->get("k").response == R"(a "quoted" value)");
+}
+
+/// What a `multi` answers: its code, then the codes of its commands, or `index:code` of the one that stopped it.
+static std::string multiCodes(const ResultType& r) {
+    std::string out = std::to_string(static_cast<int>(r.code));
+    const auto response = nlohmann::json::parse(r.response, nullptr, false);
+    if (response.is_array()) {
+        for (const auto& result : response) {
+            out += " " + result["code"].dump();
+        }
+    } else if (response.is_object()) {
+        out += " " + response["index"].dump() + ":" + response["code"].dump();
+    }
+    return out;
+}
+
+TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd multi applies every write and returns every result", "[commands][multi]") {
+    db->execCmd(R"(s alice "100")");
+    db->execCmd(R"(s job "{\"id\": 42}")");
+    const ResultType r = db->execCmd("multi\n"
+                                     "check alice \"100\"\n"
+                                     "check bob absent\r\n"
+                                     "\n"
+                                     "  SET alice \"80\"  \n"
+                                     "setex bob 60 \"70\"\n"
+                                     "getdel job\n"
+                                     "del missing\n"
+                                     "getset alice \"a \\\"b\\\"\nset bob \\\\\"\n");
+    REQUIRE(multiCodes(r) == "0 0 0 0 0 0 200 0");
+    REQUIRE(r.affectedRows == 5);
+    const auto results = nlohmann::json::parse(r.response);
+    REQUIRE(results[4]["response"]["id"] == 42);
+    REQUIRE(results[6]["response"] == "80"); // a command sees the ones before it
+    REQUIRE(db->get("alice").response == "a \"b\"\nset bob \\");
+    REQUIRE(db->get("bob").response == "70");
+    REQUIRE(std::stoi(db->execCmd("ttl bob").response) > 0);
+    REQUIRE(db->get("job").code == ResultType::Code::KeyNotFound);
+
+    // Only the last state of a key is kept
+    REQUIRE(multiCodes(db->execCmd("multi\ns t \"1\"\ncheck t \"1\"\nd t\ncheck t absent\ngetset t \"2\"\ncheck t \"2\"\nd t")) == "0 0 0 0 0 0 0 0");
+    REQUIRE(db->get("t").code == ResultType::Code::KeyNotFound);
+    REQUIRE(multiCodes(db->execCmd("multi\ncheck alice absent")) == "211 0:207");
+    REQUIRE(multiCodes(db->execCmd("multi\ncheck bob \"70\"")) == "0 0");
+    // A quote in a key opens no value
+    REQUIRE(multiCodes(db->execCmd("multi\ns \"odd \"1\"\ns a\"b \"2\"\nd \"odd")) == "0 0 0 0");
+    REQUIRE(db->get("a\"b").response == "2");
+}
+
+TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd multi applies nothing when a command stops it", "[commands][multi]") {
+    db->execCmd(R"(s k "v")");
+    const std::string big(20000, 'x');
+    for (const auto& [last, expected] : std::vector<std::pair<std::string, std::string>>{
+             { "check k \"v\"", "211 2:200" },
+             { "check missing \"v\"", "211 2:200" },
+             { "check new \"2\"", "211 2:208" },
+             { "set k", "103 2:103" },
+             { "set k v", "113 2:113" },
+             { "set k \"unterminated\ndel k", "113 2:113" },
+             { "set k \"\"", "203 2:203" },
+             { "set k \"" + big + "\"", "202 2:202" },
+             { "set " + big.substr(0, 300) + " \"v\"", "201 2:201" },
+             { "setex k 0 \"v\"", "109 2:109" },
+             { "del", "102 2:102" },
+             { "incr k", "101 2:101" },
+             { "multi", "101 2:101" },
+         }) {
+        INFO(last.substr(0, 60));
+        const ResultType r = db->execCmd("multi\nset new \"1\"\ndel k\n" + last);
+        REQUIRE(multiCodes(r) == expected);
+        REQUIRE(r.affectedRows == 0);
+        REQUIRE(db->get("k").response == "v");
+        REQUIRE(db->get("new").code == ResultType::Code::KeyNotFound);
+    }
+
+    REQUIRE(db->execCmd("multi").code == ResultType::Code::MissingArguments);
+    REQUIRE(db->execCmd("multi\n \r\n").code == ResultType::Code::MissingArguments);
+    REQUIRE(db->execCmd("multi\ncheck k \"v\"", Role::Read).code == ResultType::Code::PermissionDenied);
+    db->execCmd("scfg readonly true");
+    REQUIRE(multiCodes(db->execCmd("multi\ncheck k \"v\"\nd k")) == "303 1:303");
+}
+
+TEST_CASE_METHOD(ZestDBCmdFixture, "Concurrent multi transfers keep the total", "[commands][multi]") {
+    constexpr int ACCOUNTS = 8;
+    for (int i = 0; i < ACCOUNTS; i++) {
+        db->execCmd(std::format(R"(s acc:{} "100")", i));
+    }
+    std::atomic<int> done{ 0 };
+    std::atomic<int> unexpected{ 0 };
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 8; t++) {
+        workers.emplace_back([&, t] {
+            for (int n = 0; n < 100; n++) {
+                const int from = (t * 7 + n) % ACCOUNTS; // the two accounts come in both orders
+                const int to = (from + 1 + (n % (ACCOUNTS - 1))) % ACCOUNTS;
+                ResultType r{ ResultType::Code::TransactionConflict };
+                while (r.code == ResultType::Code::TransactionConflict) {
+                    const int a = std::stoi(db->get(std::format("acc:{}", from)).response);
+                    const int b = std::stoi(db->get(std::format("acc:{}", to)).response);
+                    r = db->execCmd(std::format("multi\ncheck acc:{0} \"{2}\"\ncheck acc:{1} \"{3}\"\nset acc:{0} \"{4}\"\nset acc:{1} \"{5}\"", from, to, a, b, a - 1, b + 1));
+                }
+                (r.code == ResultType::Code::Success ? done : unexpected)++;
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+    REQUIRE(unexpected == 0);
+    REQUIRE(done == 800);
+    int total = 0;
+    for (int i = 0; i < ACCOUNTS; i++) {
+        total += std::stoi(db->get(std::format("acc:{}", i)).response);
+    }
+    REQUIRE(total == ACCOUNTS * 100);
+}
+
+TEST_CASE("A crash keeps the whole of a multi, or nothing of it", "[commands][multi]") {
+    constexpr int KEYS = 40;
+    TempDbDir tmp("zestdb_test_multi_crash", "", 29569);
+    const fs::path live = tmp.dir / "db";
+    const fs::path crashed = tmp.dir / "crashed";
+    {
+        ZestDB db;
+        std::string multi = "multi";
+        for (int i = 0; i < KEYS; i++) {
+            multi += std::format("\nset k{} \"a\nb\"", i);
+        }
+        // Not synced by execCmd: a transaction must reach the disk by itself before it changes the index
+        REQUIRE(db.execCmd(multi, Role::Write, false).code == ResultType::Code::Success);
+        fs::copy(live, crashed, fs::copy_options::recursive);
+    }
+    const auto keysAfterRestart = [&] {
+        fs::remove_all(live);
+        fs::copy(crashed, live, fs::copy_options::recursive);
+        ZestDB db;
+        return std::stoi(db.execCmd("count").response);
+    };
+    const auto wals = [&] {
+        std::vector<fs::path> found;
+        for (const auto& entry : fs::recursive_directory_iterator(crashed)) {
+            if (entry.path().filename() == "WAL" && entry.file_size() > 5) {
+                found.push_back(entry.path());
+            }
+        }
+        return found;
+    };
+    // One record for every key, whatever their shards
+    REQUIRE(wals().size() == 1);
+
+    SECTION("the record is complete, the index of some shards was written too") {
+        for (int shard = 0; shard < NUM_SHARDS; shard += 2) {
+            const fs::path to = crashed / "shards" / std::to_string(shard);
+            for (const auto& entry : fs::directory_iterator(live / "shards" / std::to_string(shard))) {
+                if (entry.path().filename() != "WAL") {
+                    fs::copy(entry.path(), to / entry.path().filename(), fs::copy_options::recursive | fs::copy_options::overwrite_existing);
+                }
+            }
+        }
+        REQUIRE(keysAfterRestart() == KEYS);
+        // The case is real: without the record, only a part of the keys is there
+        fs::remove(wals()[0]);
+        const int partial = keysAfterRestart();
+        REQUIRE(partial > 0);
+        REQUIRE(partial < KEYS);
+    }
+    SECTION("the record was cut") {
+        const fs::path wal = wals()[0];
+        fs::resize_file(wal, fs::file_size(wal) - 1);
+        REQUIRE(keysAfterRestart() == 0);
+    }
+}
+
+TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd getdel returns the value it deletes", "[commands][getdel]") {
+    db->execCmd(R"(s token "user \"42\"")");
+    auto taken = db->execCmd("getdel token");
+    REQUIRE(taken.code == ResultType::Code::Success);
+    REQUIRE(taken.response == R"(user "42")");
+    REQUIRE(taken.affectedRows == 1);
+    REQUIRE(db->get("token").code == ResultType::Code::KeyNotFound);
+    REQUIRE(db->execCmd("getdel token").code == ResultType::Code::KeyNotFound);
+
+    db->execCmd(R"(s k "v")");
+    REQUIRE(db->execCmd("del k").response.empty());
+    db->execCmd(std::format(R"(setexat old {} "v")", nowMs() - 1));
+    REQUIRE(db->execCmd("getdel old").code == ResultType::Code::KeyNotFound);
+
+    REQUIRE(db->execCmd("getdel").code == ResultType::Code::MissingKey);
+    db->execCmd(R"(s k "v")");
+    REQUIRE(db->execCmd("getdel k", Role::Read).code == ResultType::Code::PermissionDenied);
+    db->execCmd("scfg readonly true");
+    REQUIRE(db->execCmd("getdel k").code == ResultType::Code::ReadOnly);
+    REQUIRE(db->get("k").response == "v");
+}
+
+TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd getset returns the value it replaces", "[commands][getset]") {
+    auto created = db->execCmd(R"(getset k "first")");
+    REQUIRE(created.code == ResultType::Code::Success);
+    REQUIRE(created.response.empty());
+    REQUIRE(created.affectedRows == 1);
+
+    db->execCmd("expire k 60");
+    REQUIRE(db->execCmd(R"(GETSET k "a \"new\" one")").response == "first");
+    REQUIRE(db->get("k").response == R"(a "new" one)");
+    REQUIRE(db->execCmd("ttl k").response == "-1");
+    REQUIRE(db->execCmd(R"(set k "v")").response.empty());
+
+    db->execCmd(std::format(R"(setexat old {} "v")", nowMs() - 1));
+    REQUIRE(db->execCmd(R"(getset old "new")").response.empty());
+
+    REQUIRE(db->execCmd("getset").code == ResultType::Code::MissingKey);
+    REQUIRE(db->execCmd("getset k").code == ResultType::Code::MissingValue);
+    REQUIRE(db->execCmd("getset k new").code == ResultType::Code::InvalidValueFormat);
+    REQUIRE(db->execCmd(R"(getset k "")").code == ResultType::Code::EmptyValue);
+    REQUIRE(db->execCmd(R"(getset k "w")", Role::Read).code == ResultType::Code::PermissionDenied);
+    REQUIRE(db->get("k").response == "v");
+}
+
+TEST_CASE_METHOD(ZestDBCmdFixture, "Concurrent getdel hands each key to exactly one caller", "[commands][getdel]") {
+    constexpr int KEYS = 200;
+    for (int i = 0; i < KEYS; i++) {
+        db->execCmd(std::format(R"(s job:{} "{}")", i, i));
+    }
+    std::atomic<int> taken{ 0 };
+    std::atomic<int> sum{ 0 };
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 8; t++) {
+        workers.emplace_back([&] {
+            for (int i = 0; i < KEYS; i++) {
+                const ResultType r = db->execCmd(std::format("getdel job:{}", i));
+                if (r.code == ResultType::Code::Success) {
+                    taken++;
+                    sum += std::stoi(r.response);
+                }
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+    REQUIRE(taken == KEYS);
+    REQUIRE(sum == KEYS * (KEYS - 1) / 2);
+}
+
+TEST_CASE("ZestDB replays setnx with a TTL, delif, getdel and getset from the WAL", "[commands][setnx][delif][getdel][getset]") {
+    TempDbDir tmp("zestdb_test_lock_wal", "", 29569);
+    const fs::path crashed = tmp.dir / "crashed";
+    {
+        ZestDB db;
+        db.execCmd(R"(setnx lock "me" ex 600)");
+        db.execCmd(R"(s kept "v")");
+        db.execCmd(R"(s gone "v")");
+        db.execCmd(R"(delif kept "other")");
+        db.execCmd(R"(delif gone "v")");
+        db.execCmd(R"(s taken "v")");
+        db.execCmd("getdel taken");
+        db.execCmd(R"(getset swapped "old")");
+        db.execCmd(R"(getset swapped "new")");
+        // The files as a crash would leave them: closing the database flushes and empties the WAL
+        fs::copy(tmp.dir / "db", crashed, fs::copy_options::recursive);
+    }
+    fs::remove_all(tmp.dir / "db");
+    fs::rename(crashed, tmp.dir / "db");
+
+    ZestDB db;
+    REQUIRE(db.get("lock").response == "me");
+    REQUIRE(std::stoi(db.execCmd("ttl lock").response) > 0);
+    REQUIRE(db.get("kept").response == "v");
+    REQUIRE(db.get("gone").code == ResultType::Code::KeyNotFound);
+    REQUIRE(db.get("taken").code == ResultType::Code::KeyNotFound);
+    REQUIRE(db.get("swapped").response == "new");
+}
+
 TEST_CASE("ZestDB journals a successful setnx as a set, and nothing when the key exists", "[commands][setnx]") {
     TempDbDir tmp("zestdb_test_setnx_wal", "", 29569);
     ZestDB db;
@@ -1161,6 +1508,60 @@ TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd keys with lim returns the smallest k
     REQUIRE(keysOf(db->execCmd("keys sw k1 lim 2")) == std::vector<std::string>{ "k10", "k11" });
     REQUIRE(keysOf(db->execCmd("keys sw k1 LIM 50")).size() == 10);
     REQUIRE(db->execCmd("keys lim 0").response == "[]");
+}
+
+TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd keys and getby page through every match once, in order", "[commands][keys][paging]") {
+    std::vector<std::string> expected;
+    for (int i = 0; i < 100; i++) {
+        expected.push_back(std::format("k{}", i));
+        db->execCmd(std::format(R"(s k{} "value {}")", i, i));
+        db->execCmd(std::format(R"(s other{} "x")", i));
+    }
+    std::ranges::sort(expected);
+
+    for (const int size : { 1, 7, 50, 100, 1000 }) {
+        CAPTURE(size);
+        for (const bool values : { false, true }) {
+            CAPTURE(values);
+            std::vector<std::string> seen;
+            std::string after;
+            while (true) {
+                const ResultType page = db->execCmd(std::format("{} re k.* lim {}{}", values ? "gb" : "keys", size, after));
+                REQUIRE(page.code == ResultType::Code::Success);
+                const auto rows = nlohmann::json::parse(page.response);
+                REQUIRE(page.affectedRows == static_cast<long long>(rows.size()));
+                if (rows.empty()) {
+                    break;
+                }
+                for (const auto& row : rows) {
+                    seen.push_back(values ? row.begin().key() : row.get<std::string>());
+                    if (values) {
+                        REQUIRE(row.begin().value() == "value " + seen.back().substr(1));
+                    }
+                }
+                after = " after " + seen.back();
+            }
+            REQUIRE(seen == expected);
+        }
+    }
+}
+
+TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd after needs neither a limit, a pattern nor an existing key", "[commands][keys][paging]") {
+    for (const char* key : { "a", "b", "c", "d" }) {
+        db->execCmd(std::format(R"(s {} "v")", key));
+    }
+    REQUIRE(keysOf(db->execCmd("keys after b")) == std::vector<std::string>{ "c", "d" });
+    REQUIRE(keysOf(db->execCmd("keys after bb LIM 1")) == std::vector<std::string>{ "c" });
+    REQUIRE(db->execCmd("keys after d").response == "[]");
+    REQUIRE(db->execCmd("gb re .* after b").affectedRows == 2);
+    REQUIRE(db->execCmd("gb re .* lim 0").response == "[]");
+    REQUIRE(db->execCmd("gb re .* after a lim 1").response == R"([{"b":"v"}])");
+
+    // A mistyped option must not answer the first page again and again
+    for (const char* cmd : { "keys after", "keys sw a after", "gb sw a after", "gb sw a lim", "gb sw a afer b", "gb sw a lim 2 b" }) {
+        CAPTURE(cmd);
+        REQUIRE(db->execCmd(cmd).code == ResultType::Code::InvalidLimit);
+    }
 }
 
 TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd keys rejects malformed arguments", "[commands][keys]") {
@@ -1632,8 +2033,11 @@ TEST_CASE("ZestDB turns the replication log into the events an observer asked fo
         return o;
     };
     auto observed = [](const Observer& o, const ReplicationEvent& e) {
-        const auto event = ZestDB::keyEvent(e);
-        return event && o.wants(*event) ? event->toJson() : std::string();
+        std::string lines;
+        for (const KeyEvent& event : ZestDB::keyEvents(e)) {
+            lines += o.wants(event) ? event.toJson() : "";
+        }
+        return lines;
     };
     const Observer all = observer("OBSERVE sw k");
     REQUIRE(observed(all, { 7, R"(s k "say \"hi\" \\ bye")" }) == R"({"event":"set","key":"k","seq":7,"value":"say \"hi\" \\ bye"})"
@@ -1644,6 +2048,10 @@ TEST_CASE("ZestDB turns the replication log into the events an observer asked fo
                                            "\n");
     REQUIRE(observed(all, { 10, "expireat k 1800000000000" }).empty());
     REQUIRE(observed(all, { 11, "persist k" }).empty());
+    REQUIRE(observed(all, { 11, "multi\ns k \"a\ns k2 b\"\nd other\nd k3" }) == R"({"event":"set","key":"k","seq":11,"value":"a\ns k2 b"})"
+                                                                                "\n"
+                                                                                R"({"event":"del","key":"k3","seq":11})"
+                                                                                "\n");
     REQUIRE(observed(all, { 12, R"(s other "k")" }).empty());
     REQUIRE_FALSE(observed(all, { 13, "s k \"\xff\"" }).empty()); // not UTF-8
 

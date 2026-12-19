@@ -73,7 +73,8 @@ namespace Zest {
         size_t count(const std::function<bool(std::string_view)>& matches = {});
 
         /// Live keys that satisfy `matches` (every live key when it is empty), in no particular order.
-        std::vector<std::string> keys(const std::function<bool(std::string_view)>& matches = {});
+        /// At most `limit` of them, the smallest ones.
+        std::vector<std::string> keys(const std::function<bool(std::string_view)>& matches = {}, size_t limit = SIZE_MAX);
 
         /// Rewrites the INDEX file with one record per live key, through `INDEX.tmp` and a rename, and drops expired keys from memory.
         /// If the new file cannot be written, the current one is kept.

@@ -51,52 +51,49 @@ zest.register_trigger{
 local function unit_price(id)
     local price = math.tointeger(tonumber(zest.get("price:" .. id) or ""))
     if price == nil then
-        error("product " .. id .. " is no longer sold")
+        error("product " .. id .. " is no longer sold", 0)
     end
     local sale = math.tointeger(tonumber(zest.get("sale:" .. id) or "0")) or 0
     return price - price * sale // 100
 end
 
--- call checkout "<user>": takes the stock of every cart line, or none of it, then writes the order
--- and empties the cart. Returns the order number.
+-- call checkout "<user>": takes the stock of every cart line, writes the order and empties the cart in one
+-- transaction: all of it happens, or nothing. Returns the order number.
 zest.register_function("checkout", function(user)
     local prefix = "cart:" .. user .. ":"
-    local keys = zest.keys("sw", prefix)
-    local taken, lines, total = {}, {}, 0
-    local function give_back()
-        for _, t in ipairs(taken) do
-            zest.incr("stock:" .. t.id, t.qty)
+    local n, done
+    repeat
+        local commands, lines, total = {}, {}, 0
+        local function add(...)
+            commands[#commands + 1] = { ... }
         end
-    end
-    for _, key in ipairs(keys) do
-        local id = string.sub(key, #prefix + 1)
-        local qty = math.tointeger(tonumber(zest.get(key) or "0")) or 0
-        if qty > 0 then
-            local ok, unit = pcall(unit_price, id)
-            if not ok then
-                give_back()
-                error(unit, 0)
+        for _, key in ipairs(zest.keys("sw", prefix)) do
+            local id = string.sub(key, #prefix + 1)
+            local in_cart, in_stock = zest.get(key), zest.get("stock:" .. id)
+            local qty = math.tointeger(tonumber(in_cart or "0")) or 0
+            if qty > 0 then
+                local unit = unit_price(id)
+                local stock = math.tointeger(tonumber(in_stock or "0")) or 0
+                if stock < qty then
+                    error("not enough stock for " .. id, 0)
+                end
+                add("check", key, in_cart)
+                add("check", "stock:" .. id, in_stock)
+                add("set", "stock:" .. id, tostring(stock - qty))
+                total = total + unit * qty
+                lines[#lines + 1] = string.format('{"product":"%s","qty":%d,"unit":%d}', id, qty, unit)
             end
-            if zest.incr("stock:" .. id, -qty) < 0 then
-                zest.incr("stock:" .. id, qty)
-                give_back()
-                error("not enough stock for " .. id, 0)
-            end
-            taken[#taken + 1] = { id = id, qty = qty }
-            total = total + unit * qty
-            lines[#lines + 1] = string.format('{"product":"%s","qty":%d,"unit":%d}', id, qty, unit)
+            add("del", key)
         end
-    end
-    if #taken == 0 then
-        error("the cart is empty", 0)
-    end
-    local n = zest.incr("seq:order") -- not under order:, which order_audit watches (incr runs after triggers)
-    local suffix = string.format("%s:%06d", user, n)
-    zest.set("order:" .. suffix, string.format('{"n":%d,"total":%d,"lines":[%s]}', n, total, table.concat(lines, ",")))
-    zest.set("status:" .. suffix, "paid")
-    for _, key in ipairs(keys) do
-        zest.del(key)
-    end
+        if #lines == 0 then
+            error("the cart is empty", 0)
+        end
+        n = n or zest.incr("seq:order") -- not under order:, which order_audit watches (incr runs after triggers)
+        local suffix = string.format("%s:%06d", user, n)
+        add("set", "order:" .. suffix, string.format('{"n":%d,"total":%d,"lines":[%s]}', n, total, table.concat(lines, ",")))
+        add("set", "status:" .. suffix, "paid")
+        done = zest.multi(commands)
+    until done -- nil: the cart or a stock changed meanwhile, read them again
     return n
 end)
 

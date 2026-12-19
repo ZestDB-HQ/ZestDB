@@ -1,9 +1,12 @@
 #include "ShardManager.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <format>
 #include <future>
+#include <map>
 #include <regex>
+#include <set>
 #include <thread>
 
 #include "Logger.hpp"
@@ -34,14 +37,18 @@ namespace Zest {
         return this->shards[static_cast<size_t>(shardId)]->get(key);
     }
 
-    ResultType ShardManager::set(const std::string& key, const std::string& value, uint64_t expiresAt) {
-        int shardId = this->getShardId(key);
-        return this->shards[static_cast<size_t>(shardId)]->set(key, value, expiresAt);
+    ResultType ShardManager::peek(const std::string& key) {
+        return this->shards[static_cast<size_t>(this->getShardId(key))]->peek(key);
     }
 
-    ResultType ShardManager::setnx(const std::string& key, const std::string& value) {
+    ResultType ShardManager::set(const std::string& key, const std::string& value, uint64_t expiresAt, bool returnOld) {
         int shardId = this->getShardId(key);
-        return this->shards[static_cast<size_t>(shardId)]->setnx(key, value);
+        return this->shards[static_cast<size_t>(shardId)]->set(key, value, expiresAt, returnOld);
+    }
+
+    ResultType ShardManager::setnx(const std::string& key, const std::string& value, uint64_t expiresAt) {
+        int shardId = this->getShardId(key);
+        return this->shards[static_cast<size_t>(shardId)]->setnx(key, value, expiresAt);
     }
 
     ResultType ShardManager::replace(const std::string& key, const std::string& value, uint64_t& expiresAt) {
@@ -64,12 +71,32 @@ namespace Zest {
         return this->shards[static_cast<size_t>(shardId)]->getTTL(key);
     }
 
-    ResultType ShardManager::del(const std::string& key) {
+    ResultType ShardManager::del(const std::string& key, const std::string* expected, bool returnOld) {
         int shardId = this->getShardId(key);
-        return this->shards[static_cast<size_t>(shardId)]->del(key);
+        return this->shards[static_cast<size_t>(shardId)]->del(key, expected, returnOld);
     }
 
     ResultType ShardManager::getBy(ValidationRule& valid) {
+        if (valid.limit != UINT_MAX) {
+            nlohmann::json rows = nlohmann::json::array();
+            ValidationRule page = valid;
+            // An empty page means the end to the client: go on if every key of this one was deleted before it was read
+            while (rows.empty()) {
+                std::vector<std::string> keys = this->firstMatchingKeys(page, &PerfMonitoring::addGetByStats);
+                if (keys.empty()) {
+                    break;
+                }
+                for (const auto& key : keys) {
+                    ResultType r = this->peek(key);
+                    if (r.code == ResultType::Code::Success) {
+                        rows.push_back(nlohmann::json::object({ { key, std::move(r.response) } }));
+                    }
+                }
+                page.startAfter(std::move(keys.back()));
+            }
+            return { ResultType::Code::Success, rows.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), static_cast<long long>(rows.size()) };
+        }
+
         // The shards share this counter to respect the limit together; it lives on this stack frame, which outlives
         // every task since the futures are all waited for below
         std::atomic<unsigned int> globalCount(0);
@@ -101,11 +128,11 @@ namespace Zest {
         return { ResultType::Code::Success, std::move(merged), totalMatches };
     }
 
-    std::vector<std::string> ShardManager::firstMatchingKeys(const ValidationRule& valid, bool recordKeysStats) {
+    std::vector<std::string> ShardManager::firstMatchingKeys(const ValidationRule& valid, Shard::AddStats addStats) {
         std::vector<std::future<std::vector<std::string>>> perShard;
         for (auto& shard : this->shards) {
             Shard* rawShard = shard.get();
-            perShard.push_back(this->threadPool->enqueue([rawShard, &valid, recordKeysStats]() { return rawShard->matchingKeys(valid, recordKeysStats); }));
+            perShard.push_back(this->threadPool->enqueue([rawShard, &valid, addStats]() { return rawShard->matchingKeys(valid, addStats); }));
         }
         std::vector<std::string> keys;
         for (auto& f : perShard) {
@@ -216,7 +243,7 @@ namespace Zest {
     }
 
     ResultType ShardManager::keys(const ValidationRule& valid) {
-        const std::vector<std::string> keys = this->firstMatchingKeys(valid, true);
+        const std::vector<std::string> keys = this->firstMatchingKeys(valid, &PerfMonitoring::addKeysStats);
         return { ResultType::Code::Success, nlohmann::json(keys).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), static_cast<long long>(keys.size()) };
     }
 
@@ -251,6 +278,134 @@ namespace Zest {
             locks.emplace_back(shard->compactionMutex());
         }
         return locks;
+    }
+
+    ResultType ShardManager::compare(ResultType stored, const std::string* expected) {
+        if (!expected) {
+            if (stored.code == ResultType::Code::KeyNotFound) {
+                return { ResultType::Code::Success };
+            }
+            return { stored.code == ResultType::Code::Success ? ResultType::Code::KeyExists : stored.code };
+        }
+        if (stored.code != ResultType::Code::Success) {
+            return stored;
+        }
+        if (stored.response != *expected) {
+            return { ResultType::Code::ValueMismatch };
+        }
+        return { ResultType::Code::Success, "", 1 };
+    }
+
+    ResultType::Code ShardManager::transact(const std::vector<TransactionOp>& ops, const std::function<ResultType::Code(const std::string&, const std::string&)>& log, std::vector<ResultType>& results) {
+        using Kind = TransactionOp::Kind;
+        const auto start = std::chrono::high_resolution_clock::now();
+
+        // Always taken in shard order, like lockAllWrites(), so two transactions cannot wait for each other
+        std::set<int> ids;
+        for (const TransactionOp& op : ops) {
+            ids.insert(this->getShardId(op.key));
+        }
+        std::vector<std::unique_lock<std::mutex>> order;
+        std::vector<std::unique_lock<std::shared_mutex>> data;
+        order.reserve(ids.size());
+        data.reserve(ids.size());
+        for (const int id : ids) {
+            order.emplace_back(this->shards[static_cast<size_t>(id)]->writeOrderMutex());
+        }
+        for (const int id : ids) {
+            data.push_back(this->shards[static_cast<size_t>(id)]->lockData());
+        }
+
+        // What each written key becomes: the next ops see it, the shards do not yet
+        struct Pending {
+            const TransactionOp* op = nullptr; // null once deleted
+            IndexEntry entry;
+        };
+
+        std::map<std::string, Pending> pending;
+        const auto shardOf = [this](const std::string& key) -> Shard& { return *this->shards[static_cast<size_t>(this->getShardId(key))]; };
+        const auto read = [&](const std::string& key, bool withValue) -> ResultType {
+            if (const auto it = pending.find(key); it != pending.end()) {
+                const TransactionOp* op = it->second.op;
+                if (!op || (op->expiresAt != 0 && op->expiresAt <= nowMs())) {
+                    return { ResultType::Code::KeyNotFound };
+                }
+                return { ResultType::Code::Success, withValue ? op->value : "", 1 };
+            }
+            if (!withValue) {
+                return shardOf(key).existsLocked(key) ? ResultType{ ResultType::Code::Success, "", 1 } : ResultType{ ResultType::Code::KeyNotFound };
+            }
+            uint64_t unused = 0;
+            return shardOf(key).readLocked(key, unused);
+        };
+
+        std::string record = "multi";
+        for (const TransactionOp& op : ops) {
+            ResultType result = { ResultType::Code::Success, "", 1 };
+            if (op.kind == Kind::Check || op.kind == Kind::CheckAbsent) {
+                result = compare(read(op.key, true), op.kind == Kind::Check ? &op.value : nullptr);
+            } else if (op.kind != Kind::Set) {
+                result = read(op.key, op.kind != Kind::Del);
+            }
+            results.push_back(result);
+            if (result.code == ResultType::Code::ReadFailed) {
+                return result.code;
+            }
+
+            switch (op.kind) {
+            case Kind::Check:
+            case Kind::CheckAbsent:
+                if (result.code != ResultType::Code::Success) {
+                    return ResultType::Code::TransactionConflict;
+                }
+                break;
+            case Kind::Set:
+            case Kind::GetSet:
+                results.back().code = ResultType::Code::Success; // getset: there may be no previous value
+                results.back().affectedRows = 1;
+                pending[op.key].op = &op;
+                record += '\n' + op.record;
+                break;
+            case Kind::Del:
+            case Kind::GetDel:
+                if (result.code == ResultType::Code::Success) {
+                    pending[op.key].op = nullptr;
+                    record += '\n' + op.record;
+                }
+                break;
+            }
+        }
+        if (pending.empty()) {
+            return ResultType::Code::Success;
+        }
+
+        for (auto& [key, change] : pending) {
+            if (change.op) {
+                change.entry = shardOf(key).storeLocked(key, change.op->value, change.op->expiresAt);
+                if (change.entry.segmentId == INVALID_SEGMENT_ID) {
+                    return ResultType::Code::WriteFailed;
+                }
+            }
+        }
+        const ResultType::Code logged = log(pending.begin()->first, record);
+        if (logged == ResultType::Code::WriteFailed) {
+            return logged;
+        }
+        for (const auto& [key, change] : pending) {
+            Shard& shard = shardOf(key);
+            if (change.op) {
+                shard.applyLocked(change.entry, change.op->value);
+            } else {
+                shard.removeLocked(key);
+            }
+            const double latency = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - start).count();
+            if (change.op) {
+                shard.getPerfMonitoring().addSetStats(false, latency);
+            } else {
+                shard.getPerfMonitoring().addDelStats(false, latency);
+            }
+        }
+        return logged;
     }
 
     void ShardManager::clearAllWAL() {
@@ -290,6 +445,10 @@ namespace Zest {
             ok = shard->getWAL().sync() && ok;
         }
         return ok;
+    }
+
+    bool ShardManager::syncWAL(const std::string& key) {
+        return this->shards[static_cast<size_t>(this->getShardId(key))]->getWAL().sync();
     }
 
     bool ShardManager::appendToWAL(const std::string& key, const std::string& command, uint64_t* seq) {

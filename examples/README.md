@@ -5,6 +5,7 @@
 | [`lua-scripts/`](lua-scripts/) | Lua functions and triggers for real cases: validation, audit, secondary index, bank transfers, rate limits, sessions, locks, and an API built from them with `zest.call` |
 | [`app/`](app/) | A FastAPI web app on ZestDB (a link shortener), with its Docker Compose file |
 | [`observe/`](observe/) | Two short Python scripts on `observe`: print the changes of some keys, and keep a local copy of them up to date |
+| [`transactions/`](transactions/) | A short Python script: several customers book seats side by side at the same time, each booking entirely or not at all |
 | [`monitoring/`](monitoring/) | ZestDB scraped by Prometheus, with a ready-made Grafana dashboard |
 | [`replication/`](replication/) | One primary and two replicas |
 | [`full/`](full/) | All of it together: a shop that uses almost every command, an admin panel that watches and queries the replicas, Prometheus and Grafana |
@@ -21,11 +22,11 @@ docker compose down -v           # removes the containers and their data
 
 ## app
 
-A link shortener: `link:<code>` holds the URL, `clicks:<code>` counts the redirects (`incr`). A link can have a TTL, and both keys then expire together (`setnx`, `expire`, `setex`).
+A link shortener: `link:<code>` holds the URL, `clicks:<code>` counts the redirects (`incr`). A transaction writes both keys at once, only if the code is free, so a link never exists without its counter; they share the same TTL.
 
 - http://localhost:8000: the web page.
 - http://localhost:8000/docs: the JSON API (`POST /api/links`, `GET /api/links/{code}`, `DELETE ...`, `GET /api/stats` for `info`).
-- It talks to ZestDB through the official Python client, [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py): one connection, typed commands and pipelines.
+- It talks to ZestDB through the official Python client, [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py): one connection, typed commands, pipelines and transactions.
 
 To run the app without Docker, against a server on `127.0.0.1:7321` with the user of [`app/zestdb.yaml`](app/zestdb.yaml) (Python 3.11+):
 
@@ -52,6 +53,18 @@ Then change some keys from the server's REPL, such as `s config:theme "dark"`.
 - [`mirror.py`](observe/mirror.py): a thread keeps a `dict` up to date, so reads cost no round trip. It observes before it reads the keys, and does both again after a lost connection, because the changes made meanwhile are not sent again.
 
 The admin panel of [`full/`](#full) shows the same thing in a web app.
+
+## transactions
+
+A Python script (3.11+) for transactions (`multi`), with the same server and variables as [observe](#observe).
+
+```bash
+cd transactions
+pip install -r requirements.txt
+python seats.py                  # six customers book seats at the same time
+```
+
+[`seats.py`](transactions/seats.py) shows the usual loop: read, prepare the writes, `check` that what was read is still true, and start over on a `TransactionConflictError`. Other uses: [`app/`](#app) writes a link and its counter together, the admin panel of [`full/`](#full) a product with its price and stock, and its checkout does the same from Lua with `zest.multi`.
 
 ## monitoring
 
@@ -102,12 +115,12 @@ A coffee gear shop on one primary and two replicas, with Prometheus and Grafana.
 
 The shop writes to the primary as `shop` (role `write`) and reads its catalog from a replica as `reader` (role `read`), in turn. It uses [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py), and [`zest.py`](full/app/zest.py) records each of its calls: each page ends with the list of calls it made, with the node, the code and the time of each.
 
-- **Shop:** accounts (`setnx`), sessions renewed on every page (`expire`), a cart of counters (`incr`, `decr`, `persist`, `delby`), sales that expire (`setex`, `ttl`). Orders go through [`shop.lua`](full/app/shop.lua): `call checkout` takes the stock of every line or of none, and its triggers check prices and sales, delete a product's keys with it, and audit each order.
+- **Shop:** accounts (`setnx`), sessions renewed on every page (`expire`), a cart of counters (`incr`, `decr`, `persist`, `delby`), sales that expire (`setex`, `ttl`). Orders go through [`shop.lua`](full/app/shop.lua): `call checkout` takes the stock, writes the order and empties the cart in one transaction (`zest.multi`), and its triggers check prices and sales, delete a product's keys with it, and audit each order.
 - **Admin panel** (`/admin`):
   - Replication: the state of each node, refreshed every second (role, link, `nextSeq`, lag). A test writes 1, 1000 or 10000 keys on the primary (or 1 key 20 times), then shows how long each replica took to catch up.
   - A live feed of every change of the products, prices, stocks, sales and orders: one `observe` on the primary, sent on to each open page as server-sent events.
   - A console that sends any command to any node, as admin. A write on a replica gives code `312`.
   - A key browser by node and prefix (`keys`, `count`), with values and TTLs.
-  - Products (`setnx`, `cas` on the price, `setexat`, `expireat`), orders (`setby`, `delby`), the database (`save`, `lsaves`, `restore`, `flush`, `reload`, `readOnly` through `scfg`), users (`user add`, `passwd`, `role`, `del`) and the script (`script load`, `unload`).
+  - Products (a transaction to add one with its price and stock, `cas` on the price, `setexat`, `expireat`), orders (`setby`, `delby`), the database (`save`, `lsaves`, `restore`, `flush`, `reload`, `readOnly` through `scfg`), users (`user add`, `passwd`, `role`, `del`) and the script (`script load`, `unload`).
 
 The accounts of the servers are in [`full/config/`](full/config/): `shop`, `reader`, `admin` and `repl`, with the passwords `<name>-secret`.

@@ -292,18 +292,30 @@ namespace Zest {
         return { ResultType::Code::KeyNotFound };
     }
 
-    ResultType Shard::set(const std::string& key, const std::string& value, uint64_t expiresAt) {
+    ResultType Shard::set(const std::string& key, const std::string& value, uint64_t expiresAt, bool returnOld) {
         std::unique_lock<std::shared_mutex> lock(this->readMtx);
-        return this->writeLocked(key, value, expiresAt);
+        ResultType old;
+        if (returnOld) {
+            uint64_t unused = 0;
+            old = this->readLocked(key, unused);
+            if (old.code != ResultType::Code::Success && old.code != ResultType::Code::KeyNotFound) {
+                return old;
+            }
+        }
+        ResultType written = this->writeLocked(key, value, expiresAt);
+        if (written.code == ResultType::Code::Success) {
+            written.response = std::move(old.response);
+        }
+        return written;
     }
 
-    ResultType Shard::setnx(const std::string& key, const std::string& value) {
+    ResultType Shard::setnx(const std::string& key, const std::string& value, uint64_t expiresAt) {
         std::unique_lock<std::shared_mutex> lock(this->readMtx);
         IndexEntry existing = this->indexManager->search(key);
         if (existing.segmentId != INVALID_SEGMENT_ID && !existing.isTombstone) {
             return { ResultType::Code::KeyExists };
         }
-        return this->writeLocked(key, value, 0);
+        return this->writeLocked(key, value, expiresAt);
     }
 
     ResultType Shard::replace(const std::string& key, const std::string& value, uint64_t& expiresAt) {
@@ -322,7 +334,7 @@ namespace Zest {
 
         // The value goes to disk first, then the index points to it: a crash in between leaves an orphan value,
         // never an index entry pointing to nothing
-        IndexEntry entry = this->storageManager->append(value);
+        const IndexEntry entry = this->storeLocked(key, value, expiresAt);
 
         if (entry.segmentId == INVALID_SEGMENT_ID) {
             ZestLog(LogLevel::Error, std::format("Shard::set - FAILED to write key: {} in shard {} "
@@ -334,13 +346,7 @@ namespace Zest {
             return { ResultType::Code::WriteFailed };
         }
 
-        entry.key = key;
-        entry.expiresAt = expiresAt;
-
-        this->indexManager->insert(entry);
-
-        // Only refresh a key that is already cached: writes must not evict the keys that are read often
-        this->cache->update(entry, value);
+        this->applyLocked(entry, value);
 
         auto end = std::chrono::high_resolution_clock::now();
         double latency = std::chrono::duration<double, std::milli>(end - start).count();
@@ -348,23 +354,57 @@ namespace Zest {
         return { ResultType::Code::Success, "", 1 };
     }
 
-    ResultType Shard::del(const std::string& key) {
+    IndexEntry Shard::storeLocked(const std::string& key, const std::string& value, uint64_t expiresAt) {
+        IndexEntry entry = this->storageManager->append(value);
+        entry.key = key;
+        entry.expiresAt = expiresAt;
+        return entry;
+    }
+
+    void Shard::applyLocked(const IndexEntry& entry, const std::string& value) {
+        this->indexManager->insert(entry);
+
+        // Only refresh a key that is already cached: writes must not evict the keys that are read often
+        this->cache->update(entry, value);
+    }
+
+    bool Shard::existsLocked(const std::string& key) {
+        const IndexEntry entry = this->indexManager->search(key);
+        return entry.segmentId != INVALID_SEGMENT_ID && !entry.isTombstone;
+    }
+
+    bool Shard::removeLocked(const std::string& key) {
+        this->cache->remove(key);
+        IndexEntry entry = this->indexManager->search(key);
+        if (entry.segmentId == INVALID_SEGMENT_ID || entry.isTombstone) {
+            return false;
+        }
+        entry.isTombstone = true;
+        this->indexManager->update(key, entry);
+        return true;
+    }
+
+    ResultType Shard::del(const std::string& key, const std::string* expected, bool returnOld) {
         auto start = std::chrono::high_resolution_clock::now();
         std::unique_lock<std::shared_mutex> lock(this->readMtx);
 
-        this->cache->remove(key);
-        IndexEntry entry = this->indexManager->search(key);
+        ResultType stored;
+        if (expected || returnOld) {
+            uint64_t expiresAt = 0;
+            stored = this->readLocked(key, expiresAt);
+            if (stored.code != ResultType::Code::Success) {
+                return stored;
+            }
+            if (expected && stored.response != *expected) {
+                return { ResultType::Code::ValueMismatch };
+            }
+        }
 
-        if (entry.segmentId != INVALID_SEGMENT_ID && !entry.isTombstone) {
-            entry.isTombstone = true;
-
-            this->indexManager->update(key, entry);
-            this->cache->remove(key);
-
+        if (this->removeLocked(key)) {
             auto end = std::chrono::high_resolution_clock::now();
             double latency = std::chrono::duration<double, std::milli>(end - start).count();
             this->perfMonitor.addDelStats(false, latency);
-            return { ResultType::Code::Success, "", 1 };
+            return { ResultType::Code::Success, returnOld ? std::move(stored.response) : "", 1 };
         }
 
         auto end = std::chrono::high_resolution_clock::now();
@@ -525,6 +565,12 @@ namespace Zest {
         return { ResultType::Code::Success, "", matchCount };
     }
 
+    ResultType Shard::peek(const std::string& key) {
+        std::shared_lock<std::shared_mutex> lock(this->readMtx);
+        uint64_t expiresAt = 0;
+        return this->readLocked(key, expiresAt);
+    }
+
     ResultType Shard::readLocked(const std::string& key, uint64_t& expiresAt) {
         expiresAt = 0;
         CacheEntry cached = this->cache->get(key);
@@ -601,18 +647,13 @@ namespace Zest {
         return n;
     }
 
-    std::vector<std::string> Shard::matchingKeys(const ValidationRule& valid, bool recordKeysStats) {
+    std::vector<std::string> Shard::matchingKeys(const ValidationRule& valid, AddStats addStats) {
         auto start = std::chrono::high_resolution_clock::now();
         std::shared_lock<std::shared_mutex> lock(this->readMtx);
-        std::vector<std::string> keys = this->indexManager->keys(valid.func);
-        // Keep the `limit` smallest keys in O(n) without sorting them all; ShardManager merges the shards and sorts the result
-        if (keys.size() > valid.limit) {
-            std::nth_element(keys.begin(), keys.begin() + valid.limit, keys.end());
-            keys.resize(valid.limit);
-        }
-        if (recordKeysStats) {
+        std::vector<std::string> keys = this->indexManager->keys(valid.func, valid.limit);
+        if (addStats) {
             auto end = std::chrono::high_resolution_clock::now();
-            this->perfMonitor.addKeysStats(false, std::chrono::duration<double, std::milli>(end - start).count());
+            (this->perfMonitor.*addStats)(false, std::chrono::duration<double, std::milli>(end - start).count());
         }
         return keys;
     }

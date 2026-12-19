@@ -1,6 +1,6 @@
 # Return codes
 
-Every response carries a numeric `code`: `0` on success, otherwise one of the error codes below. On an error, `response` is empty, except for the script errors `600`, `603` and `604`, where it holds the Lua error message (for example `lib.lua:3: JSON expected`).
+Every response carries a numeric `code`: `0` on success, otherwise one of the error codes below. On an error, `response` is empty, with two exceptions: the script errors `600`, `603` and `604`, where it holds the Lua error message (for example `lib.lua:3: JSON expected`), and a [`multi`](commands.md#transactions) that a command stopped, where it is `{"index":N,"code":N}`, with the Lua message in `message`.
 
 ```json
 {"affectedRows":0,"code":200,"response":""}
@@ -22,26 +22,26 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 
 | Code | Name | Meaning |
 | ---: | --- | --- |
-| 0 | `Success` | The command succeeded. `response` holds the data it returns (value, `getby` results, `ttl`, `gcfg`, `help`), or is empty. `affectedRows` counts the entries read or modified. |
+| 0 | `Success` | The command succeeded. `response` holds the data it returns (value, previous value for `getdel` / `getset`, `getby` results, `ttl`, `gcfg`, `help`), or is empty. `affectedRows` counts the entries read or modified. |
 
 ## 1xx - Malformed command or request
 
 | Code | Name | Meaning |
 | ---: | --- | --- |
 | 100 | `NoCommand` | The command is empty or only whitespace. |
-| 101 | `UnknownCommand` | The command name, or the `script` sub-command, does not exist. |
+| 101 | `UnknownCommand` | The command name, or the `script` sub-command, does not exist, or the command cannot be in a `multi`. |
 | 102 | `MissingKey` | The command needs a key. |
 | 103 | `MissingValue` | The command needs a value (or `script load` needs the code). |
 | 104 | `MissingPattern` | `delby` needs a mode and a pattern; `count` / `keys` got a mode without a pattern. |
 | 105 | `MissingArguments` | Not enough arguments (`getby`, `observe`, `expire`, `scfg`, `restore`, `script`, `call`...). |
 | 106 | `InvalidMode` | `delby` mode is not `re`, `eq`, `sw`, `ct` or `ew`; `observe`: something other than `on set` or `on del` follows the pattern. |
 | 107 | `InvalidRegex` | `getby` / `setby` / `count` / `keys` / `observe`: invalid mode, or regex invalid, too complex or using back-references. |
-| 108 | `InvalidLimit` | `lim` is not followed by a whole number. |
-| 109 | `InvalidTtl` | The TTL is not a positive integer (`setex`, `expire`, `setexat`, `expireat`). |
+| 108 | `InvalidLimit` | `lim` is not followed by a whole number, or (`keys` / `getby`) something other than `lim <n>` or `after <key>` follows the pattern. |
+| 109 | `InvalidTtl` | The TTL is not a positive integer (`setex`, `expire`, `setexat`, `expireat`, `setnx` with `ex`). |
 | 110 | `MalformedBatch` | A command length in the batch frame does not match its content. |
 | 111 | `PayloadTooLarge` | The request exceeds 1 MiB before authentication or 64 MiB after; the connection is closed. |
 | 112 | `InvalidIncrement` | The increment of `incr` / `decr` is not an integer. |
-| 113 | `InvalidValueFormat` | A value (or a `call` argument) is not between double quotes, its closing quote is missing, or something other than `lim <n>` (for `setby`) follows it. |
+| 113 | `InvalidValueFormat` | A value (or a `call` argument) is not between double quotes, its closing quote is missing, or something other than `lim <n>` (for `setby`) or `ex <seconds>` (for `setnx`) follows it. |
 
 ## 2xx - Key or value
 
@@ -54,10 +54,11 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | 204 | `JsonOnly` | `jsonOnly` is enabled and the value is not valid JSON. |
 | 205 | `NotAnInteger` | `incr` / `decr`: the stored value is not a 64-bit integer; it is left unchanged. |
 | 206 | `IntegerOverflow` | `incr` / `decr`: the result would leave the 64-bit integer range; the value is left unchanged. |
-| 207 | `KeyExists` | `setnx`: the key already exists; its value is left unchanged. |
-| 208 | `ValueMismatch` | `cas`: the current value differs from the expected one; it is left unchanged. |
+| 207 | `KeyExists` | `setnx`: the key already exists; its value is left unchanged. `check … absent`: the key exists. |
+| 208 | `ValueMismatch` | `cas` / `delif` / `check`: the current value differs from the expected one; it is left unchanged. |
 | 209 | `ArchiveNotFound` | `restore`: no such `.zip` file in `ArchiveStoragePath` (a path, rather than a file name, is refused the same way). |
 | 210 | `InvalidArchive` | `restore`: the file is not a readable zip, holds no `shards/` data, or has an entry that would be written outside the database folder. The database is left unchanged. |
+| 211 | `TransactionConflict` | `multi`: a `check` failed, and nothing was applied. Read the values again and retry. |
 
 ## 3xx - Authentication and permissions
 
@@ -92,8 +93,8 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | ---: | --- | --- |
 | 500 | `InternalError` | The command raised an unexpected exception. |
 | 501 | `ReadFailed` | The value could not be read from its data segment, failed its checksum (corrupted on disk) or could not be decompressed. |
-| 502 | `WriteFailed` | The value could not be written to a data segment, or a script file could not be written or removed. |
-| 503 | `WalWriteFailed` | The write was applied but could not be logged in the WAL. |
+| 502 | `WriteFailed` | The value could not be written to a data segment (for a `multi`, nothing was applied), or a script file could not be written or removed. |
+| 503 | `WalWriteFailed` | The write was applied but could not be logged in the WAL. For `getdel` / `getset`, `response` still holds the previous value. |
 | 504 | `ArchiveFailed` | `save` could not create the archive (or an archive or a restore is already in progress). |
 | 505 | `RestoreFailed` | `restore` could not extract or swap the files, or an archive or a restore is already in progress. The database keeps its previous data. |
 

@@ -62,7 +62,7 @@ N bytes      events, each a 4-byte length followed by `<seq> <command>`
 ```
 
 - The events come in sequence order, from `fromSeq` on, up to 1024 per frame. The sequence numbers may skip a number, taken by a write whose WAL append failed.
-- The commands are the WAL records: the effect of each write (`s`, `setexat`, `expireat`, `persist`, `d`), with one record per key for `setby` / `delby`.
+- The commands are the WAL records: the effect of each write (`s`, `setexat`, `expireat`, `persist`, `d`), with one record per key for `setby` / `delby`, and a single one for a `multi`: the word `multi`, then one effect per line. A replica older than this command logs an error and misses those writes: upgrade the replicas before the primary.
 - An empty frame (length `0`) is a heartbeat, sent every second when there is nothing else: a replica that gets nothing for a few seconds can take the link as dead.
 - An event is sent once it is in the primary's WAL buffer, possibly before the batch's WAL sync. If the primary crashes in between, the replica may hold a write the primary lost; the primary's next run has a new `historyId`, so the replica then gets a full sync.
 - A replica that falls more than `historySize` writes behind is disconnected; at its next handshake it gets `fullsync`.
@@ -89,7 +89,7 @@ After a successful `observe` (see [observing keys](commands.md#observing-keys)),
 {"event":"del","key":"sensor:12","seq":1043}
 ```
 
-- `seq` grows with each write, with gaps for the writes that do not match. It starts over when the server restarts.
+- `seq` grows with each write, with gaps for the writes that do not match. The events of one `multi` share the same number. It starts over when the server restarts.
 - `value` is always a string, even when it holds JSON (unlike the response of `get`). Bytes that are not valid UTF-8 are replaced, as in every response.
 - An empty line is a heartbeat, sent every second when there is nothing else: a client that gets nothing for a few seconds can take the link as dead.
 - The idle timeout no longer applies. The client sends nothing more: any request, even a second `observe`, closes the link. In the same batch, a second `observe` gets code `301`.

@@ -17,7 +17,7 @@ import zestdb
 from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
-from zestdb import Match, ZestError
+from zestdb import Match, TransactionConflictError, ZestError
 
 CODE = re.compile(r"[A-Za-z0-9_-]{1,32}")  # codes come from URLs: nothing else may reach a command
 
@@ -68,14 +68,14 @@ def create(url: str, ttl: int | None) -> str:
     check_url(url)
     if ttl is not None and ttl <= 0:
         raise HTTPException(422, "the TTL must be a positive number of seconds")
-    code = secrets.token_urlsafe(4)
-    while not db.setnx(f"link:{code}", url):
+    while True:
         code = secrets.token_urlsafe(4)
-    if ttl:
-        db.pipeline().expire(f"link:{code}", ttl).set(f"clicks:{code}", 0, ttl=ttl).execute()
-    else:
-        db.set(f"clicks:{code}", 0)
-    return code
+        link, clicks = f"link:{code}", f"clicks:{code}"
+        try:  # both keys or none: a link never exists without its counter
+            db.transaction().check(link, None).set(link, url, ttl=ttl).set(clicks, 0, ttl=ttl).execute()
+            return code
+        except TransactionConflictError:  # this code is taken
+            continue
 
 
 def describe(code: str) -> dict[str, Any]:
@@ -108,7 +108,7 @@ def api_get(code: str) -> dict[str, Any]:
 @app.delete("/api/links/{code}", status_code=204)
 def api_delete(code: str) -> None:
     check_code(code)
-    if not db.pipeline().delete(f"link:{code}").delete(f"clicks:{code}").execute()[0]:
+    if not db.transaction().delete(f"link:{code}").delete(f"clicks:{code}").execute()[0]:
         raise HTTPException(404, "no such link")
 
 

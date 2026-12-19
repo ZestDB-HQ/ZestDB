@@ -26,7 +26,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 from zestdb import ConnectionError as ZestConnectionError
-from zestdb import FunctionNotFoundError, Match, ScriptingError, ZestError
+from zestdb import FunctionNotFoundError, Match, ScriptingError, TransactionConflictError, ZestError
 
 from zest import Node, trace
 
@@ -365,12 +365,14 @@ def admin_page(request: Request, user: SessionUser = Depends(require_admin)) -> 
 def admin_product(pid: str = Form(...), name: str = Form(...), description: str = Form(""), price: int = Form(...),
                   stock: int = Form(...), _: SessionUser = Depends(require_admin)) -> RedirectResponse:
     check(PRODUCT, pid, "product id (a-z, 0-9, -)")
-    if not shop.setnx(f"product:{pid}", {"name": name, "description": description}):
+    product = {"name": name, "description": description}
+    try:
+        (shop.transaction().check(f"product:{pid}", None).set(f"product:{pid}", product)
+         .set(f"price:{pid}", price).set(f"stock:{pid}", stock).execute())
+    except TransactionConflictError:
         return redirect("/admin", err=f"{pid} exists already")
-    refused, _ = shop.pipeline(raise_on_error=False).set(f"price:{pid}", price).set(f"stock:{pid}", stock).execute()
-    if isinstance(refused, ZestError):  # the price_is_cents trigger refused it
-        shop.delete(f"product:{pid}")
-        return redirect("/admin", err=refused.message or str(refused))
+    except ScriptingError as e:  # the price_is_cents trigger refused it, so the product was not created either
+        return redirect("/admin", err=e.message or str(e))
     return redirect("/admin", msg=f"{pid} added")
 
 

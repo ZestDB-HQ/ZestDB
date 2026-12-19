@@ -1192,7 +1192,10 @@ TEST_CASE_METHOD(ExamplesFixture, "example maintenance", "[scripts][examples]") 
     REQUIRE(std::stoi(call("ttl invoice:42")) > 0);
     REQUIRE(call(R"(call rename_key "invoice:42" "invoice:43")") == "renamed");
     REQUIRE(db->execCmd("g invoice:42").code == ResultType::Code::KeyNotFound);
+    REQUIRE(std::stoi(call("ttl invoice:43")) > 0);
     REQUIRE(db->execCmd(R"(call rename_key "template:invoice" "invoice:43")").code == ResultType::Code::ScriptError);
+    REQUIRE(call("g template:invoice") == "Dear customer");
+    REQUIRE(db->execCmd(R"(call copy_key "missing" "invoice:44")").code == ResultType::Code::ScriptError);
 }
 
 static bool contains(const std::string& text, const std::string& part) {

@@ -71,13 +71,13 @@ namespace Zest {
         return it->second.role;
     }
 
-    std::optional<Role> ZestDB::roleOf(const std::string& username, const std::string& tokenHash) const {
+    std::optional<UserRights> ZestDB::rightsOf(const std::string& username, const std::string& tokenHash) const {
         std::shared_lock<std::shared_mutex> lock(this->usersMtx);
         auto it = this->users.find(username);
         if (it == this->users.end() || it->second.tokenHash != tokenHash) {
             return std::nullopt;
         }
-        return it->second.role;
+        return UserRights{ it->second.role, it->second.keyPrefix };
     }
 
     std::shared_ptr<UserLimiter> ZestDB::limiterOf(const std::string& username) const {

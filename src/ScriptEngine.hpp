@@ -60,13 +60,18 @@ namespace Zest {
         struct Caller {
             std::string user;
             Role role;
+            std::string keyPrefix; // the keys the client is limited to, empty for no limit
         };
+
+        /// The keys the command being run on this thread is limited to, empty for no limit. A function called by a limited
+        /// client keeps the limit; the triggers run without it, since they are the rules of the database, not the client's.
+        static const std::string& callerPrefix();
 
         /// Makes the client of the current command visible to the scripts it runs on this thread, for the lifetime of
         /// the scope; the previous caller is restored afterwards. ZestDB::execCmd opens one per command.
         class CallerScope {
         public:
-            CallerScope(const std::string& user, Role role);
+            CallerScope(const std::string& user, Role role, const std::string& keyPrefix);
             ~CallerScope();
 
             CallerScope(const CallerScope&) = delete;

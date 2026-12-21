@@ -137,7 +137,7 @@ namespace Zest {
         /// `replicate <historyId> <fromSeq>`, for the `replica` role only, once per session (see ZestDB::replicationHandshake).
         ResultType handle_replicate(const std::string& cmd, Role role);
         /// `observe <mode> <pattern> [on set|del]`, once per session: from its reply on, the session only sends events.
-        ResultType handle_observe(const std::string& cmd, Role role);
+        ResultType handle_observe(const std::string& cmd, Role role, const std::string& keyPrefix);
         /// Sends events to an observer, or closes its link if it does not read them fast enough (MAX_UNSENT).
         void push_events(const std::string& lines);
         /// Turns the session into the sender of a replica: from `fromSeq` on, every write of the replication log is

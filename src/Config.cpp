@@ -175,6 +175,12 @@ namespace Zest {
         return !name.empty() && name.size() <= 64 && std::ranges::all_of(name, [](char c) { return c > ' ' && c < 127 && c != '.' && c != '"' && c != '\\'; });
     }
 
+    /// Whether a user with `role` can be limited to a key prefix: an admin reaches everything anyway, by its scripts and
+    /// archives, and a replica needs every key.
+    static bool allowsPrefix(Role role) {
+        return role == Role::Read || role == Role::Write;
+    }
+
     /// The number of admins in `users`.
     static size_t adminCount(const std::unordered_map<std::string, UserEntry>& users) {
         return static_cast<size_t>(std::ranges::count_if(users, [](const auto& entry) { return entry.second.role == Role::Admin; }));
@@ -273,6 +279,13 @@ namespace Zest {
                     if (!role) {
                         throw std::runtime_error(std::format("user {}: unknown role '{}' (use read, write, admin or replica)", username, roleName));
                     }
+                    const std::string keyPrefix = user_node.contains("keyPrefix") ? user_node["keyPrefix"].get_value<std::string>() : "";
+                    if (user_node.contains("keyPrefix") && (keyPrefix.empty() || keyPrefix.find_first_of(" \t\r\n") != std::string::npos)) {
+                        throw std::runtime_error(std::format("user {}: keyPrefix must be a non-empty string without spaces", username));
+                    }
+                    if (!keyPrefix.empty() && !allowsPrefix(*role)) {
+                        throw std::runtime_error(std::format("user {}: keyPrefix only applies to the read and write roles", username));
+                    }
                     std::string tokenHash = user_node.contains("tokenHash") ? user_node["tokenHash"].get_value<std::string>() : sha256(sha256(username + user_node["password"].get_value<std::string>()));
                     // Each limit the user does not set falls back to the top-level one, then to unlimited. The top-level
                     // burst goes with the top-level rateLimit: a user who sets a rateLimit without a burst gets a burst
@@ -281,7 +294,7 @@ namespace Zest {
                     const UserLimits& top = result.defaultLimits;
                     const std::optional<double> burst = own.burst ? own.burst : (own.rateLimit ? std::nullopt : top.burst);
                     const UserLimits limits{ own.rateLimit ? own.rateLimit : top.rateLimit, burst, own.bandwidthLimit ? own.bandwidthLimit : top.bandwidthLimit };
-                    parsedUsers[username] = { std::move(tokenHash), *role, limits };
+                    parsedUsers[username] = { std::move(tokenHash), *role, limits, keyPrefix };
                 }
             }
         } catch (const std::exception& e) {
@@ -338,10 +351,11 @@ namespace Zest {
             std::vector<std::string> revoked;
             {
                 std::unique_lock<std::shared_mutex> usersLock(this->usersMtx);
-                // The sessions of a user that is gone, or whose password changed, are closed below
+                // The sessions of a user that is gone, or whose password or keys changed, are closed below: an observer
+                // only checks its keys when it starts
                 for (const auto& [name, user] : this->users) {
                     auto it = newUsers.find(name);
-                    if (it == newUsers.end() || it->second.tokenHash != user.tokenHash) {
+                    if (it == newUsers.end() || it->second.tokenHash != user.tokenHash || it->second.keyPrefix != user.keyPrefix) {
                         revoked.push_back(name);
                     }
                 }
@@ -435,6 +449,9 @@ namespace Zest {
             if (it->second.role == Role::Admin && *parsed != Role::Admin && adminCount(list) == 1) {
                 return { ResultType::Code::LastAdmin };
             }
+            if (!it->second.keyPrefix.empty() && !allowsPrefix(*parsed)) {
+                return { ResultType::Code::InvalidRole };
+            }
             it->second.role = *parsed;
             return { ResultType::Code::Success };
         });
@@ -478,15 +495,14 @@ namespace Zest {
 
     ResultType ZestDB::listUsers() const {
         std::shared_lock<std::shared_mutex> lock(this->usersMtx);
-        std::vector<std::pair<std::string, Role>> sorted;
-        sorted.reserve(this->users.size());
-        for (const auto& [name, user] : this->users) {
-            sorted.emplace_back(name, user.role);
-        }
-        std::ranges::sort(sorted);
+        const std::map<std::string, UserEntry> sorted(this->users.begin(), this->users.end());
         json out = json::array();
-        for (const auto& [name, role] : sorted) {
-            out.push_back({ { "user", name }, { "role", roleName(role) } });
+        for (const auto& [name, user] : sorted) {
+            json entry = { { "user", name }, { "role", roleName(user.role) } };
+            if (!user.keyPrefix.empty()) {
+                entry["keyPrefix"] = user.keyPrefix;
+            }
+            out.push_back(std::move(entry));
         }
         return { ResultType::Code::Success, out.dump(-1, ' ', false, json::error_handler_t::replace), static_cast<long long>(sorted.size()) };
     }

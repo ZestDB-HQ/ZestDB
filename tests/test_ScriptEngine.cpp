@@ -485,6 +485,51 @@ TEST_CASE_METHOD(ScriptFixture, "a procedure runs several operations in one call
     REQUIRE(db->execCmd("g bob").response == "30");
 }
 
+TEST_CASE_METHOD(ScriptFixture, "a limited user keeps its prefix inside the scripts, not in the triggers", "[scripts][call][prefix]") {
+    REQUIRE(load("shared", R"lua(
+        zest.register_function("read", function(key) return zest.get(key) end)
+        zest.register_function("nested", function(key) return zest.call("read", key) end)
+        zest.register_function("list", function() return table.concat(zest.keys(), ",") .. " " .. zest.count() end)
+        zest.register_function("attempts", function(key)
+            local calls = {
+                function() zest.set(key, "x") end, function() zest.del(key) end, function() zest.exists(key) end,
+                function() zest.ttl(key) end, function() zest.expire(key, 5) end, function() zest.persist(key) end,
+                function() zest.incr(key) end, function() zest.setnx(key, "x") end, function() zest.cas(key, "a", "b") end,
+                function() zest.delif(key, "a") end, function() zest.getdel(key) end, function() zest.getset(key, "x") end,
+                function() zest.jget(key, "/a") end, function() zest.jset(key, "/a", "1") end, function() zest.jdel(key, "/a") end,
+                function() zest.multi({ { "check", key } }) end, function() zest.multi({ { "set", key, "x" } }) end,
+            }
+            for i, fn in ipairs(calls) do
+                local done, err = pcall(fn)
+                assert(not done and tostring(err):find("301", 1, true), i .. ": " .. tostring(err))
+            end
+            return #calls
+        end)
+        zest.register_trigger{ name = "audit", phase = "after", event = "set", mode = "sw", pattern = "app1:",
+            fn = function(key) zest.set("audit:" .. zest.caller().user, zest.call("read", "app2:k") .. key) end }
+    )lua")
+                .code == ResultType::Code::Success);
+    db->execCmd(R"(s app2:k "secret")");
+    const auto as = [&](const std::string& cmd) { return db->execCmd(cmd, Role::Write, true, "tenant", "app1:"); };
+
+    for (const char* cmd : { R"(call read "app2:k")", R"(call nested "app2:k")" }) {
+        const ResultType r = as(cmd);
+        REQUIRE(r.code == ResultType::Code::ScriptError);
+        REQUIRE(r.response.find("301") != std::string::npos);
+        REQUIRE(r.response.find("secret") == std::string::npos);
+    }
+    REQUIRE(as(R"(call attempts "app2:k")").response == "17");
+    REQUIRE(db->execCmd("g app2:k").response == "secret");
+
+    // The trigger is a rule of the database: it reaches the other keys, and the limit is back after it
+    REQUIRE(as(R"(set app1:a "1")").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd("g audit:tenant").response == "secretapp1:a");
+    REQUIRE(as("call list").response == "app1:a 1");
+    REQUIRE(as("multi\nset app1:b \"1\"\nset app2:k \"1\"").code == ResultType::Code::PermissionDenied);
+    REQUIRE(as("setby re .* \"2\"").affectedRows == 1);
+    REQUIRE(db->execCmd("g app2:k").response == "secret");
+}
+
 TEST_CASE_METHOD(ScriptFixture, "zest.multi applies every command or none", "[scripts][call][multi]") {
     REQUIRE(load("tx", R"lua(
         zest.register_trigger{ name = "upper", phase = "before", event = "set", mode = "sw", pattern = "up:",

@@ -10,6 +10,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
 
 #include "Logger.hpp"
 #include "ZestDB.hpp"
@@ -33,6 +34,28 @@ namespace Zest {
 
         // The client of the command running on this thread (see ScriptEngine::CallerScope)
         thread_local std::optional<ScriptEngine::Caller> currentCaller;
+
+        /// Lifts the caller's key prefix while triggers run (see ScriptEngine::callerPrefix).
+        class TriggerScope {
+        public:
+            TriggerScope() {
+                if (currentCaller) {
+                    this->saved = std::exchange(currentCaller->keyPrefix, {});
+                }
+            }
+
+            ~TriggerScope() {
+                if (currentCaller) {
+                    currentCaller->keyPrefix = std::move(this->saved);
+                }
+            }
+
+            TriggerScope(const TriggerScope&) = delete;
+            TriggerScope& operator=(const TriggerScope&) = delete;
+
+        private:
+            std::string saved;
+        };
 
         /// Name of a role as scripts see it in `zest.caller().role`.
         const char* roleName(Role role) {
@@ -173,9 +196,14 @@ namespace Zest {
         std::unique_ptr<LuaContext> ctx;
     };
 
-    ScriptEngine::CallerScope::CallerScope(const std::string& user, Role role)
+    ScriptEngine::CallerScope::CallerScope(const std::string& user, Role role, const std::string& keyPrefix)
         : previous(currentCaller) {
-        currentCaller = Caller{ user, role };
+        currentCaller = Caller{ user, role, keyPrefix };
+    }
+
+    const std::string& ScriptEngine::callerPrefix() {
+        static const std::string none;
+        return currentCaller ? currentCaller->keyPrefix : none;
     }
 
     ScriptEngine::CallerScope::~CallerScope() {
@@ -383,6 +411,7 @@ namespace Zest {
             return { ResultType::Code::Success };
         }
 
+        const TriggerScope rights;
         LuaContext::Scope scope(ctx);
         if (!scope.ok) {
             return { ResultType::Code::ScriptLimitExceeded, std::format("{}: scripts nested more than {} levels", LIMIT_MARK, MAX_DEPTH) };
@@ -421,6 +450,7 @@ namespace Zest {
             return { ResultType::Code::Success };
         }
 
+        const TriggerScope rights;
         LuaContext::Scope scope(ctx);
         if (!scope.ok) {
             return { ResultType::Code::ScriptLimitExceeded, std::format("{}: scripts nested more than {} levels", LIMIT_MARK, MAX_DEPTH) };

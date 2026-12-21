@@ -68,14 +68,14 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | Code | Name | Meaning |
 | ---: | --- | --- |
 | 300 | `AuthFailed` | Wrong user or token, malformed `Authorization` line, or the user is locked out from this address after too many failures; the connection is closed. |
-| 301 | `PermissionDenied` | The user's role does not allow this command. |
+| 301 | `PermissionDenied` | The user's role does not allow this command, or the key is outside the user's [`keyPrefix`](configuration.md#limiting-a-user-to-a-key-prefix). |
 | 302 | `SessionRevoked` | The user was deleted or its password changed (`user del`, `user passwd` or a `reload`); the connection is closed. |
 | 303 | `ReadOnly` | `readOnly` is enabled and the command writes. |
 | 304 | `RateLimited` | The user's `rateLimit` or `bandwidthLimit` is exceeded: the command was not run. Retry later (see [rate limits](configuration.md#rate-limits)). |
 | 305 | `UserExists` | `user add`: a user of that name already exists. |
 | 306 | `UserNotFound` | `user passwd`, `role` or `del`: no user of that name. |
 | 307 | `InvalidUserName` | `user add`: the name is empty, longer than 64 characters, or holds a `.`, a space, a quote or a backslash. |
-| 308 | `InvalidRole` | The role is not `read`, `write`, `admin` or `replica`. |
+| 308 | `InvalidRole` | The role is not `read`, `write`, `admin` or `replica`, or it is `admin` or `replica` for a user that has a `keyPrefix`. |
 | 309 | `LastAdmin` | `user del` or `user role` would leave no admin. |
 | 310 | `ReplicaNotAllowed` | `replicate`: the replica's address does not match `allowedReplicas`. |
 | 311 | `NotPrimary` | `replicate`: this instance is itself a replica, and serves no replica. |

@@ -370,22 +370,22 @@ namespace Zest {
         }
 
         // The role is looked up on every command rather than kept from the login, so a `reload` that removes the user or
-        // changes its role applies to the open session at once
-        std::optional<Role> role = this->db_.roleOf(this->username_, this->tokenHash_);
-        if (!role) {
+        // changes its rights applies to the open session at once
+        const std::optional<UserRights> rights = this->db_.rightsOf(this->username_, this->tokenHash_);
+        if (!rights) {
             should_close = true;
             return ZestDB::responseToJson({ ResultType::Code::SessionRevoked });
         }
 
         if (cmd == "replicate" || cmd.starts_with("replicate ")) {
-            return ZestDB::responseToJson(this->handle_replicate(cmd, *role));
+            return ZestDB::responseToJson(this->handle_replicate(cmd, rights->role));
         }
         if (ZestDB::isObserve(cmd)) {
-            return ZestDB::responseToJson(this->handle_observe(cmd, *role));
+            return ZestDB::responseToJson(this->handle_observe(cmd, rights->role, rights->keyPrefix));
         }
 
         try {
-            return ZestDB::responseToJson(this->db_.execCmd(cmd, *role, false, this->username_));
+            return ZestDB::responseToJson(this->db_.execCmd(cmd, rights->role, false, this->username_, rights->keyPrefix));
         } catch (const std::exception& e) {
             ZestLog(LogLevel::Error, std::format("Session: command failed with an exception: {}", e.what()));
             return ZestDB::responseToJson({ ResultType::Code::InternalError });
@@ -421,12 +421,12 @@ namespace Zest {
         return result;
     }
 
-    ResultType Session::handle_observe(const std::string& cmd, Role role) {
+    ResultType Session::handle_observe(const std::string& cmd, Role role, const std::string& keyPrefix) {
         if (this->pushOnly_) {
             return { ResultType::Code::PermissionDenied };
         }
         auto observer = std::make_unique<Observer>();
-        ResultType result = this->db_.parseObserve(cmd, role, *observer);
+        ResultType result = this->db_.parseObserve(cmd, role, *observer, keyPrefix);
         if (result.code == ResultType::Code::Success) {
             this->db_.startReplicationLog();
             this->observer_ = std::move(observer);

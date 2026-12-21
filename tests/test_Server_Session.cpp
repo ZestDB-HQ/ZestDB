@@ -28,7 +28,7 @@ public:
 
     static constexpr int MAX_CONNECTIONS = 16;
 
-    void writeConfig(bool withAlice) {
+    void writeConfig(bool withAlice, const std::string& tenantPrefix = "app1:") {
         std::ofstream cfg(testDir / "config.yaml");
         cfg << "DbPath: " << (testDir / "db").string() << "\n";
         cfg << "MaxKeySize: 255\n";
@@ -58,6 +58,9 @@ public:
         cfg << "  - user: narrow\n";
         cfg << "    password: n\n";
         cfg << "    bandwidthLimit: 1KB\n";
+        cfg << "  - user: tenant\n";
+        cfg << "    password: t\n";
+        cfg << "    keyPrefix: '" << tenantPrefix << "'\n";
         cfg << "  - user: repl\n";
         cfg << "    role: replica\n";
         cfg << "    password: p\n";
@@ -894,6 +897,34 @@ TEST_CASE_METHOD(SessionFixture, "An observer gets the writes of the matching ke
 
     // Not replicas: `info` must not count them as such
     REQUIRE(nlohmann::json::parse(db->execCmd("info").response)["replication"]["replicas"] == 0);
+}
+
+TEST_CASE_METHOD(SessionFixture, "A connection is limited to its user's prefix, observe included", "[session][prefix]") {
+    db->execCmd(R"(s app2:k "secret")");
+    Client c;
+    REQUIRE(login(c, "tenant", "t").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(c.send("g app2:k").find(codeOf(ResultType::Code::PermissionDenied)) != std::string::npos);
+    REQUIRE(c.send(R"(s app1:k "v")").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(c.send("keys").find(R"(["app1:k"])") != std::string::npos);
+
+    ReplicaClient observer;
+    REQUIRE(observer.request("Authorization: tenant." + sha256("tenantt")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(observer.request("observe re .*").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    db->execCmd("multi\nset app2:k \"secret2\"\nset app1:seen \"1\"\ndel app2:k");
+    db->execCmd("d app1:seen");
+    REQUIRE(observer.event()["key"] == "app1:seen");
+    const auto deleted = observer.event();
+    REQUIRE(deleted["event"] == "del");
+    REQUIRE(deleted["key"] == "app1:seen");
+
+    // New keys apply to every connection: those of the user are closed, the observer first of all
+    writeConfig(true, "app3:");
+    REQUIRE(db->execCmd("reload").code == ResultType::Code::Success);
+    REQUIRE(observer.closes());
+    Client again;
+    REQUIRE(login(again, "tenant", "t").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(again.send("g app1:k").find(codeOf(ResultType::Code::PermissionDenied)) != std::string::npos);
+    REQUIRE(again.send("g app3:k").find(codeOf(ResultType::Code::KeyNotFound)) != std::string::npos);
 }
 
 TEST_CASE_METHOD(SessionFixture, "clients lists the connections and closes one", "[session][clients]") {

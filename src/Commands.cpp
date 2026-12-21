@@ -279,7 +279,7 @@ namespace Zest {
         return head == "observe" || head == "observe ";
     }
 
-    ResultType ZestDB::parseObserve(const std::string& command, Role role, Observer& out) const {
+    ResultType ZestDB::parseObserve(const std::string& command, Role role, Observer& out, const std::string& keyPrefix) const {
         if (role == Role::Replica) {
             return { ResultType::Code::PermissionDenied };
         }
@@ -292,6 +292,7 @@ namespace Zest {
             return { ResultType::Code::InvalidRegex };
         }
         out.rule = std::move(rule);
+        out.rule.restrictTo(keyPrefix);
         if (c.words.size() > 3) {
             const std::string event = c.words.size() == 5 && toLowerStr(c.words[3]) == "on" ? toLowerStr(c.words[4]) : "";
             if (event != "set" && event != "del") {
@@ -377,8 +378,8 @@ namespace Zest {
         return table;
     }
 
-    ResultType ZestDB::execCmd(const std::string& command, Role role, bool syncWal, const std::string& user) {
-        ScriptEngine::CallerScope caller(user, role);
+    ResultType ZestDB::execCmd(const std::string& command, Role role, bool syncWal, const std::string& user, const std::string& keyPrefix) {
+        ScriptEngine::CallerScope caller(user, role, keyPrefix);
         Command cmd;
         if (!parseCommand(command, cmd)) {
             return { ResultType::Code::NoCommand };
@@ -390,6 +391,10 @@ namespace Zest {
         }
         const CommandSpec& spec = it->second;
         if (role == Role::Replica || (spec.access == Access::Write && role == Role::Read) || (spec.access == Access::Admin && role != Role::Admin)) {
+            return { ResultType::Code::PermissionDenied };
+        }
+        // The size and activity of the whole instance are not the business of a user limited to some keys
+        if (!keyPrefix.empty() && cmd.name == "info") {
             return { ResultType::Code::PermissionDenied };
         }
         // A replica takes its data from its primary only; `replicator` is set before any client connects

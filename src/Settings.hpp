@@ -18,6 +18,13 @@ namespace Zest {
         // Set by ShardManager during a parallel command with a limit: the rows already taken by every shard
         std::atomic<unsigned int>* globalMatchCount = nullptr;
 
+        /// Also requires the key to start with `prefix`. An empty prefix changes nothing.
+        void restrictTo(const std::string& prefix) {
+            if (!prefix.empty()) {
+                this->func = [prefix, matches = std::move(this->func)](std::string_view k) { return k.starts_with(prefix) && (!matches || matches(k)); };
+            }
+        }
+
         /// Also requires the key to sort after `key` (`after <key>`), in byte order.
         void startAfter(std::string key) {
             this->func = [last = std::move(key), matches = std::move(this->func)](std::string_view k) { return k > last && (!matches || matches(k)); };

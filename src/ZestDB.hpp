@@ -61,7 +61,14 @@ namespace Zest {
     struct UserEntry {
         std::string tokenHash; // sha256 of the token the client sends
         Role role;
-        UserLimits limits; // already resolved against the top-level limits
+        UserLimits limits;          // already resolved against the top-level limits
+        std::string keyPrefix = ""; // the only keys the user reaches start with it; empty for no limit
+    };
+
+    /// What a user may do.
+    struct UserRights {
+        Role role;
+        std::string keyPrefix;
     };
 
     /// The database: parses commands, checks permissions and values, runs the triggers, writes the WAL and coordinates the shards.
@@ -178,7 +185,7 @@ namespace Zest {
         /// Parses `observe <mode> <pattern> [on set|del]` into `out`. Only a Session runs this command: it needs a
         /// connection to push the events on.
         static bool isObserve(std::string_view command);
-        ResultType parseObserve(const std::string& command, Role role, Observer& out) const;
+        ResultType parseObserve(const std::string& command, Role role, Observer& out, const std::string& keyPrefix = "") const;
         /// What a write of the replication log changed: nothing for a TTL change, several keys for a transaction. The
         /// events point into `event`.
         static std::vector<KeyEvent> keyEvents(const ReplicationEvent& event);
@@ -188,7 +195,8 @@ namespace Zest {
         /// Parses and runs one command line, after checking that `role` allows it.
         /// @param syncWal  sync the WAL before returning; the server passes false and syncs once per batch (group commit).
         /// @param user     the authenticated user, visible to scripts through `zest.caller()`.
-        ResultType execCmd(const std::string& command, Role role = Role::Admin, bool syncWal = true, const std::string& user = "");
+        /// @param keyPrefix  the keys the user is limited to (see checkKey()), empty for no limit.
+        ResultType execCmd(const std::string& command, Role role = Role::Admin, bool syncWal = true, const std::string& user = "", const std::string& keyPrefix = "");
         /// Syncs the WAL of every shard. @return false if one failed, in which case the batch must not be acknowledged.
         bool syncWAL();
         /// True if `token` is valid for `username`.
@@ -197,8 +205,9 @@ namespace Zest {
         std::optional<Role> authenticate(const std::string& username, const std::string& token) const;
         /// The current role of `username`, nullopt if the user was removed (checked on every command, so a reload applies at once).
         std::optional<Role> roleOf(const std::string& username) const;
-        /// Like roleOf(), but nullopt as well once the user's password changed: `tokenHash` is the one the session logged in with.
-        std::optional<Role> roleOf(const std::string& username, const std::string& tokenHash) const;
+        /// The current rights of `username`, nullopt if it was removed or its password changed: `tokenHash` is the one the
+        /// session logged in with.
+        std::optional<UserRights> rightsOf(const std::string& username, const std::string& tokenHash) const;
         /// The rate limiter of `username`, shared by all of its sessions; null when the user has no limit.
         std::shared_ptr<UserLimiter> limiterOf(const std::string& username) const;
         /// False while `username` is locked out from `ip` after too many failed authentications.
@@ -358,7 +367,8 @@ namespace Zest {
         bool scripted() const;
         /// True while the WAL is replayed or a replicated write runs: the values were checked when first written.
         bool unchecked() const;
-        /// True when setby / delby must log each key they touch, not the command: for the triggers, or for the replicas.
+        /// True when setby / delby must log each key they touch, not the command: for the triggers, for the replicas, or for
+        /// a user limited to a prefix (replayed as is, the command would touch every key).
         bool logsRows() const;
         /// Runs the `before set` triggers on `value` (which they may change), then checks the new value again.
         ResultType beforeWrite(const std::string& key, std::string& value);
@@ -387,6 +397,9 @@ namespace Zest {
         ResultType checkWrite(const std::string& key, const std::string& value) const;
         /// Loads config.yaml and creates DbPath.
         void boot();
+        /// Every method that takes a key calls it, so the limit of a user holds for the commands and for the scripts it
+        /// calls: PermissionDenied for a key outside the caller's prefix, InvalidKey for a key longer than MaxKeySize.
+        ResultType::Code checkKey(std::string_view key) const;
         bool validateKey(std::string_view key) const;
         bool validateValue(std::string_view value) const;
         bool isJsonValid(std::string_view value) const;

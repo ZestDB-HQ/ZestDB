@@ -32,6 +32,7 @@ public:
         std::ofstream cfg(testDir / "config.yaml");
         cfg << "DbPath: " << (testDir / "db").string() << "\n";
         cfg << "MaxKeySize: 255\n";
+        cfg << "AuditLogPath: " << (testDir / "audit.log").string() << "\n";
         cfg << "DBPort: " << TEST_DB_PORT << "\n";
         cfg << "WebPort: 29522\n";
         cfg << "ArchiveStoragePath: " << (testDir / "archive").string() << "\n";
@@ -925,6 +926,22 @@ TEST_CASE_METHOD(SessionFixture, "A connection is limited to its user's prefix, 
     REQUIRE(login(again, "tenant", "t").find(codeOf(ResultType::Code::Success)) != std::string::npos);
     REQUIRE(again.send("g app1:k").find(codeOf(ResultType::Code::PermissionDenied)) != std::string::npos);
     REQUIRE(again.send("g app3:k").find(codeOf(ResultType::Code::KeyNotFound)) != std::string::npos);
+}
+
+TEST_CASE_METHOD(SessionFixture, "The audit log names the user and the address", "[session][audit]") {
+    Client root;
+    login(root, "root", "r");
+    root.send("gcfg");
+    Client bob;
+    login(bob, "bob", "bob");
+    bob.send("clients");
+    std::ifstream in(testDir / "audit.log");
+    std::string first;
+    std::string second;
+    std::getline(in, first);
+    std::getline(in, second);
+    REQUIRE(first.ends_with(R"("user":"root","ip":"127.0.0.1","command":"gcfg","code":0})"));
+    REQUIRE(second.ends_with(R"("user":"bob","ip":"127.0.0.1","command":"clients","code":301})"));
 }
 
 TEST_CASE_METHOD(SessionFixture, "clients lists the connections and closes one", "[session][clients]") {

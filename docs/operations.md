@@ -132,6 +132,23 @@ sum(rate(zestdb_cache_misses_total[5m])) / sum(rate(zestdb_requests_total[5m])) 
 1 - sum(zestdb_live_bytes) / sum(zestdb_stored_bytes)                                    # share of dead data
 ```
 
+## Audit log
+
+Set `AuditLogPath` in `config.yaml` to record every admin command, one JSON object per line:
+
+```json
+{"time":"2026-12-21T09:14:03.512Z","user":"root","ip":"10.0.0.8","command":"user passwd bob \"***\"","code":0}
+{"time":"2026-12-21T09:15:40.087Z","user":"bob","ip":"10.0.0.9","command":"flush","code":301}
+```
+
+- The admin commands are those of the [`admin` role](configuration.md#users-and-roles). The refused (`301`) and the failed ones are there too, with their [code](return-codes.md).
+- `time` is in UTC. `ip` is `null` for the server's console, whose user is `ZestLocalAdmin`. Behind a proxy, it is the proxy's address.
+- Passwords are replaced by `***`, and the code of a `script load` is left out. A command longer than 500 characters is cut.
+- The server never deletes nor empties the file. It opens it for each line, so you can move it or use `logrotate` without a restart.
+- The server refuses to start if it cannot write the file. If a write fails later, the command still runs and the error goes to the server's log.
+- Changing the path needs a restart. Keep the file outside `DbPath`: a `restore` replaces that folder, and archives and replicas get a copy of it.
+- Failed logins are not commands, so they are not there.
+
 ## Logging
 
 - Multi-level colored logging (`INFO`, `DEBUG`, `WARNING`, `ERROR`, `CRITICAL`) with timestamps. Control characters in messages are escaped.

@@ -200,7 +200,8 @@ namespace Zest {
         /// @param syncWal  sync the WAL before returning; the server passes false and syncs once per batch (group commit).
         /// @param user     the authenticated user, visible to scripts through `zest.caller()`.
         /// @param keyPrefix  the keys the user is limited to (see checkKey()), empty for no limit.
-        ResultType execCmd(const std::string& command, Role role = Role::Admin, bool syncWal = true, const std::string& user = "", const std::string& keyPrefix = "");
+        /// @param ip       the client's address for the audit log, empty for the console.
+        ResultType execCmd(const std::string& command, Role role = Role::Admin, bool syncWal = true, const std::string& user = "", const std::string& keyPrefix = "", const std::string& ip = "");
         /// Syncs the WAL of every shard. @return false if one failed, in which case the batch must not be acknowledged.
         bool syncWAL();
         /// True if `token` is valid for `username`.
@@ -320,6 +321,10 @@ namespace Zest {
             Access access;
             Locking locking;
         };
+
+        /// Appends an admin command, its result and who sent it to the audit log. A failure to write is only logged: it must
+        /// not stop an admin from repairing the server.
+        void audit(const Command& c, const std::string& user, const std::string& ip, ResultType::Code code);
 
         /// Every command name (short forms, after alias resolution) and how execCmd runs it.
         static const std::unordered_map<std::string_view, CommandSpec>& commandTable();
@@ -454,6 +459,9 @@ namespace Zest {
         /// Rewrites the `users` list of config.yaml from `updated`, keeping the other fields of each entry (its limits),
         /// through a temporary file and a rename. @return false if the file could not be written.
         bool writeUsers(const std::unordered_map<std::string, UserEntry>& updated);
+
+        std::filesystem::path auditPath; // AuditLogPath, which a reload cannot change; empty for no audit log
+        std::mutex auditMtx;
 
         std::mutex authFailuresMtx;
         std::map<std::pair<std::string, std::string>, std::pair<unsigned int, std::chrono::steady_clock::time_point>> authFailures; // (user, address) -> failures, locked until

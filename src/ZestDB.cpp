@@ -240,6 +240,15 @@ namespace Zest {
 
     void ZestDB::boot() {
         this->settings = this->loadConfig(this->users);
+        this->auditPath = this->settings.AuditLogPath;
+        if (!this->auditPath.empty()) {
+            if (this->auditPath.has_parent_path()) {
+                fs::create_directories(this->auditPath.parent_path());
+            }
+            if (!std::ofstream(this->auditPath, std::ios::app)) {
+                throw std::runtime_error("cannot write the audit log " + this->auditPath.string());
+            }
+        }
         this->replicationLog = std::make_unique<ReplicationLog>(this->settings.replication.historySize);
         // A new id for each run: the sequence numbers restart once the WAL was cleared, so a replica's position in the
         // previous run means nothing in this one

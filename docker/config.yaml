@@ -21,6 +21,9 @@ useSSL: false
 SSLCertPath: ./cert.pem
 SSLKeyPath: ./key.pem
 
+# Who ran which admin command, when and from where
+# AuditLogPath: /data/archive/audit.log
+
 ArchiveStoragePath: /data/archive
 ArchiveCreationDelay: 3600
 AutoArchiveSaving: false

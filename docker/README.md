@@ -8,7 +8,7 @@ ZestDB is a sharded key-value store written in C++20. Each of its 32 shards has 
 - Change notifications: `observe` pushes every write or deletion of the matching keys to a client
 - Lua scripting: functions called in one round trip, and triggers that validate, transform or react to writes, in a sandbox
 - Replication: a primary streams its writes to replicas, which catch up after a disconnection or get a full sync
-- Users with `read`, `write`, `admin` or `replica` roles, that can be limited to a key prefix, auth lockout, idle and auth timeouts
+- Users with `read`, `write`, `admin` or `replica` roles, that can be limited to a key prefix, audit log of the admin commands, auth lockout, idle and auth timeouts
 - Zip archives with retention, and `restore`
 - HTTP stats server, with Prometheus metrics
 

@@ -282,6 +282,7 @@ namespace Zest {
             result.useSSL = getOr<bool>(node, "useSSL", defaults.useSSL);
             result.SSLCertPath = getOr<std::string>(node, "SSLCertPath", "");
             result.SSLKeyPath = getOr<std::string>(node, "SSLKeyPath", "");
+            result.AuditLogPath = getOr<std::string>(node, "AuditLogPath", "");
 
             result.ArchiveStoragePath = getOr<std::string>(node, "ArchiveStoragePath", (current_path / "archive/").string());
             result.ArchiveCreationDelay = getOr<unsigned int>(node, "ArchiveCreationDelay", defaults.ArchiveCreationDelay);
@@ -378,7 +379,7 @@ namespace Zest {
             Settings s = this->loadConfig(newUsers);
 
             if (s.DbPath != oldSettings.DbPath || s.ArchiveStoragePath != oldSettings.ArchiveStoragePath || s.IndexPath != oldSettings.IndexPath || s.WalPath != oldSettings.WalPath || s.SSLCertPath != oldSettings.SSLCertPath ||
-                s.SSLKeyPath != oldSettings.SSLKeyPath) {
+                s.SSLKeyPath != oldSettings.SSLKeyPath || s.AuditLogPath != oldSettings.AuditLogPath) {
                 ZestLog(LogLevel::Error, "Cannot change path settings during "
                                          "hot-reload. Paths are immutable.");
                 return { ResultType::Code::ConfigNotReloadable };
@@ -698,6 +699,7 @@ namespace Zest {
         j["useSSL"] = this->settings.useSSL;
         j["SSLCertPath"] = this->settings.SSLCertPath.string();
         j["SSLKeyPath"] = this->settings.SSLKeyPath.string();
+        j["AuditLogPath"] = this->settings.AuditLogPath.string();
         j["ArchiveCreationDelay"] = this->settings.ArchiveCreationDelay;
         j["AutoArchiveSaving"] = this->settings.AutoArchiveSaving;
         j["ArchiveRetention"] = this->settings.ArchiveRetention;

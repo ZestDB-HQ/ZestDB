@@ -378,7 +378,40 @@ namespace Zest {
         return table;
     }
 
-    ResultType ZestDB::execCmd(const std::string& command, Role role, bool syncWal, const std::string& user, const std::string& keyPrefix) {
+    void ZestDB::audit(const Command& c, const std::string& user, const std::string& ip, ResultType::Code code) {
+        const std::vector<std::string_view>& words = c.words;
+        const std::string sub = words.size() > 1 ? toLowerStr(words[1]) : "";
+        std::string text(c.line);
+        if (c.name == "script" && words.size() > 2) {
+            text = std::format("script {} {}", words[1], words[2]); // not the code
+        } else if (c.name == "user" && words.size() > 2 && sub != "role" && sub != "prefix" && sub != "del") {
+            // add, passwd or a mistyped one: no password may reach the log, however the command is written. What follows the
+            // password is only known to be a role and a prefix once the command succeeded.
+            text = std::format("user {} {}", words[1], words[2].starts_with('"') ? "***" : words[2]);
+            if (words.size() > 3) {
+                size_t pos = static_cast<size_t>(words[3].data() - c.line.data());
+                std::string password;
+                const bool known = code == ResultType::Code::Success && readQuoted(c.line, pos, password);
+                text += " \"***\"" + (known ? std::string(c.line.substr(pos)) : "");
+            }
+        }
+        if (text.size() > 500) {
+            text = text.substr(0, 500) + "...";
+        }
+        const auto now = std::chrono::floor<std::chrono::milliseconds>(std::chrono::system_clock::now());
+        const nlohmann::ordered_json entry = {
+            { "time", std::format("{:%FT%TZ}", now) }, { "user", user.empty() ? json(nullptr) : json(user) }, { "ip", ip.empty() ? json(nullptr) : json(ip) }, { "command", text }, { "code", static_cast<int>(code) },
+        };
+        // Opened for each line, so the file can be moved or rotated while the server runs
+        std::lock_guard<std::mutex> lock(this->auditMtx);
+        std::ofstream out(this->auditPath, std::ios::app);
+        out << entry.dump(-1, ' ', false, json::error_handler_t::replace) << '\n';
+        if (!out.flush()) {
+            ZestLog(LogLevel::Error, std::format("Cannot write the audit log {}: {} ran `{}`", this->auditPath.string(), user, text));
+        }
+    }
+
+    ResultType ZestDB::execCmd(const std::string& command, Role role, bool syncWal, const std::string& user, const std::string& keyPrefix, const std::string& ip) {
         ScriptEngine::CallerScope caller(user, role, keyPrefix);
         Command cmd;
         if (!parseCommand(command, cmd)) {
@@ -390,7 +423,11 @@ namespace Zest {
             return { ResultType::Code::UnknownCommand };
         }
         const CommandSpec& spec = it->second;
+        const bool audited = spec.access == Access::Admin && !this->auditPath.empty();
         if (role == Role::Replica || (spec.access == Access::Write && role == Role::Read) || (spec.access == Access::Admin && role != Role::Admin)) {
+            if (audited) {
+                this->audit(cmd, user, ip, ResultType::Code::PermissionDenied);
+            }
             return { ResultType::Code::PermissionDenied };
         }
         // The size and activity of the whole instance are not the business of a user limited to some keys
@@ -426,7 +463,18 @@ namespace Zest {
         }
         cmd.rowsLogged = setOrDelBy && !loggedAsOne;
 
-        ResultType result = (this->*spec.handler)(cmd);
+        ResultType result = { ResultType::Code::InternalError };
+        try {
+            result = (this->*spec.handler)(cmd);
+        } catch (...) {
+            if (audited) {
+                this->audit(cmd, user, ip, ResultType::Code::InternalError);
+            }
+            throw;
+        }
+        if (audited) {
+            this->audit(cmd, user, ip, result.code);
+        }
 
         if (!this->replaying.load() && spec.access == Access::Write) {
             bool walOk = true;

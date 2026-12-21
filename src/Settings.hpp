@@ -150,6 +150,7 @@ namespace Zest {
         std::filesystem::path WalPath;
         std::filesystem::path SSLCertPath;
         std::filesystem::path SSLKeyPath;
+        std::filesystem::path AuditLogPath; // empty: no audit log
         std::filesystem::path ArchiveStoragePath;
 
         unsigned long SegSize = 128000;

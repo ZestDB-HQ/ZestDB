@@ -1053,6 +1053,92 @@ TEST_CASE("The setby and delby of a limited user are replayed within its prefix"
     REQUIRE(db.execCmd("getby re .* lim 10").response == R"([{"app1:a":"new"},{"app2:a":"old"},{"app2:b":"old"}])");
 }
 
+TEST_CASE("The audit log holds every admin command, without any password", "[commands][audit]") {
+    TempDbDir tmp("zestdb_test_audit", "AuditLogPath: logs/audit.log\nusers:\n  - user: root\n    role: admin\n    password: r\n", 29569);
+    const fs::path file = tmp.dir / "logs" / "audit.log";
+    const auto lines = [&] {
+        std::ifstream in(file);
+        std::vector<nlohmann::ordered_json> all;
+        for (std::string line; std::getline(in, line);) {
+            all.push_back(nlohmann::ordered_json::parse(line));
+        }
+        return all;
+    };
+    ZestDB db;
+    REQUIRE(lines().empty());
+
+    const auto run = [&](const std::string& cmd, Role role = Role::Admin) { return db.execCmd(cmd, role, true, "ada", "", "10.0.0.7").code; };
+    run(R"(s k "v")"); // not an admin command
+    run("get k");
+    run("nope");
+    REQUIRE(lines().empty());
+
+    REQUIRE(run("SCFG  CacheSize 50") == ResultType::Code::Success);
+    REQUIRE(run("flush", Role::Write) == ResultType::Code::PermissionDenied);
+    REQUIRE(run("restore missing.zip") != ResultType::Code::Success);
+    db.execCmd("save", Role::Admin, true, "ZestLocalAdmin");
+    auto log = lines();
+    REQUIRE(log.size() == 4);
+    REQUIRE(std::regex_match(log[0]["time"].get<std::string>(), std::regex(R"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)")));
+    log[0].erase("time");
+    REQUIRE(log[0].dump() == R"({"user":"ada","ip":"10.0.0.7","command":"SCFG  CacheSize 50","code":0})");
+    REQUIRE(log[1]["command"] == "flush");
+    REQUIRE(log[1]["code"] == 301);
+    REQUIRE(log[2]["code"] != 0);
+    REQUIRE(log[3]["user"] == "ZestLocalAdmin");
+    REQUIRE(log[3]["ip"].is_null());
+
+    // However it is typed, a password never reaches the file
+    for (const auto& [cmd, logged] : std::vector<std::pair<std::string, std::string>>{
+             { R"(user add bob "S3cr\"et x" write  app1:)", R"(user add bob "***" write  app1:)" },
+             { R"(user passwd bob "S3cret")", R"(user passwd bob "***")" },
+             { R"(user passwd bob S3cret)", R"(user passwd bob "***")" },
+             { R"(user passwd bob "S3cret)", R"(user passwd bob "***")" },
+             { R"(user passwd bob "a" S3cret)", R"(user passwd bob "***")" },
+             { R"(user add eve "a"S3cret" admin)", R"(user add eve "***")" },
+             { R"(user add eve "a" S3cret)", R"(user add eve "***")" },
+             { R"(user add "S3cret" eve)", R"(user add *** "***")" },
+             { R"(user pasword bob "S3cret")", R"(user pasword bob "***")" },
+             { "USER PASSWD bob \"S3cret\"", R"(user PASSWD bob "***")" },
+             { "user role bob read", "user role bob read" },
+             { "user prefix bob", "user prefix bob" },
+             { "user del bob", "user del bob" },
+             { "user ls", "user ls" },
+             { R"(script load lib "local token = 'S3cret'")", "script load lib" },
+             { "script del lib", "script del lib" },
+             { "script ls", "script ls" },
+         }) {
+        INFO(cmd);
+        run(cmd);
+        REQUIRE(lines().back()["command"] == logged);
+    }
+    std::ifstream in(file);
+    const std::string all(std::istreambuf_iterator<char>(in), {});
+    REQUIRE(all.find("S3cret") == std::string::npos);
+    REQUIRE(all.find("S3cr") == std::string::npos);
+
+    // One line per command, whatever it holds
+    const size_t before = lines().size();
+    run("restore a\nforged \xff " + std::string(100000, 'x'));
+    REQUIRE(lines().size() == before + 1);
+    REQUIRE(lines().back()["command"].get<std::string>().size() < 600);
+
+    // The file can be rotated under the server, and its path only changes with a restart
+    in.close();
+    fs::rename(file, tmp.dir / "logs" / "audit.log.1");
+    run("gcfg");
+    REQUIRE(lines().size() == 1);
+    tmp.writeConfig(std::format("DbPath: {}\nMaxKeySize: 255\nDBPort: 29569\nWebPort: 29570\nAutoArchiveSaving: false\n", (tmp.dir / "db").string()));
+    REQUIRE(run("reload") == ResultType::Code::ConfigNotReloadable);
+    REQUIRE(lines().size() == 2);
+}
+
+TEST_CASE("The server refuses to start without the audit log it was asked for", "[commands][audit]") {
+    TempDbDir tmp("zestdb_test_audit_bad", "AuditLogPath: logs\n", 29569);
+    fs::create_directories(tmp.dir / "logs");
+    REQUIRE_THROWS(ZestDB());
+}
+
 TEST_CASE("Rewriting config.yaml keeps the strings that need quotes", "[commands][config]") {
     for (const std::string value : { "[0-9:]+", "10.0.0.1 #x", "a: b", "app:", "-x", "- x", "*", "&a", "!t", "%d", "@h", "{a}", "x\\\\.y \\\"q\\\"", "null", "12", "'q'" }) {
         INFO(value);

@@ -27,6 +27,7 @@ Configuration is provided through `config.yaml` in the working directory. The fi
 | `useSSL` | false | Enable TLS on the servers. |
 | `SSLCertPath` | "" | Path to the TLS certificate (PEM). |
 | `SSLKeyPath` | "" | Path to the TLS private key (PEM). |
+| `AuditLogPath` | "" | File that records the admin commands (see [audit log](operations.md#audit-log)); no audit log when empty. |
 | `ArchiveStoragePath` | ./archive/ | Folder where zip archives are written. |
 | `ArchiveCreationDelay` | 3600 | Seconds between automatic archives. |
 | `AutoArchiveSaving` | true | Enable automatic archiving. |

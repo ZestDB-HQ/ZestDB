@@ -1176,7 +1176,7 @@ TEST_CASE("slowlog keeps the latest commands above the threshold", "[commands][s
     REQUIRE(list().empty());
 }
 
-TEST_CASE("/health and /ready tell a lost replica from a stopped server", "[commands][health]") {
+TEST_CASE("The probes /health and /ready tell a lost replica from a stopped server", "[commands][health]") {
     const auto probe = [](const std::string& name, const std::string& config) {
         TempDbDir tmp(name, config, 29569);
         ZestDB db;

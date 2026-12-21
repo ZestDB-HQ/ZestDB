@@ -31,6 +31,9 @@ namespace Zest {
           activeSessions_(std::move(activeSessions)),
           hub_(std::move(hub)) {
         this->activeSessions_->fetch_add(1);
+        static std::atomic<uint64_t> nextId{ 1 };
+        this->info_.id = nextId.fetch_add(1);
+        this->info_.since = std::chrono::steady_clock::now();
     }
 
     Session::~Session() {
@@ -54,6 +57,11 @@ namespace Zest {
             return;
         }
         this->remote_ip_ = clientAddress(remote.address().to_string());
+        {
+            std::lock_guard<std::mutex> lock(this->infoMtx_);
+            this->info_.ip = this->remote_ip_;
+            this->info_.port = remote.port();
+        }
 
         if (!this->db_.isAddressAllowed(this->remote_ip_)) {
             ZestLog(LogLevel::Warning, std::format("Session: Unauthorized IP: {}", this->remote_ip_));
@@ -353,6 +361,10 @@ namespace Zest {
             this->db_.recordAuthResult(username, this->remote_ip_, true);
             this->authenticated_ = true;
             this->username_ = std::move(username);
+            {
+                std::lock_guard<std::mutex> lock(this->infoMtx_);
+                this->info_.user = this->username_;
+            }
             should_close = false;
             return ZestDB::responseToJson({ ResultType::Code::Success });
         }
@@ -394,6 +406,10 @@ namespace Zest {
         ResultType result = this->db_.replicationHandshake(this->remote_ip_, historyId, fromSeq, &stream);
         if (result.code == ResultType::Code::Success) {
             this->pushOnly_ = true;
+            {
+                std::lock_guard<std::mutex> lock(this->infoMtx_);
+                this->info_.kind = "replica";
+            }
             this->touch();
             // Posted, so what follows goes after the handshake reply, which is queued once the batch is done
             if (stream) {
@@ -415,6 +431,10 @@ namespace Zest {
             this->db_.startReplicationLog();
             this->observer_ = std::move(observer);
             this->pushOnly_ = true;
+            {
+                std::lock_guard<std::mutex> lock(this->infoMtx_);
+                this->info_.kind = "observer";
+            }
             this->touch();
             // The hub runs later on this thread, so the events go after the reply
             this->hub_->add(this->shared_from_this());
@@ -691,6 +711,29 @@ namespace Zest {
                 asio::post(session->executor(), [session] { session->closeIfStream(); });
             }
         }
+    }
+
+    std::vector<ClientInfo> Server::clients() {
+        std::vector<ClientInfo> open;
+        std::lock_guard<std::mutex> lock(this->sessionsMtx_);
+        open.reserve(this->sessions_.size());
+        for (auto& weak : this->sessions_) {
+            if (auto session = weak.lock()) {
+                open.push_back(session->info());
+            }
+        }
+        return open;
+    }
+
+    bool Server::closeClient(uint64_t id) {
+        std::lock_guard<std::mutex> lock(this->sessionsMtx_);
+        for (auto& weak : this->sessions_) {
+            if (auto session = weak.lock(); session && session->info().id == id) {
+                asio::post(session->executor(), [session] { session->kill(); });
+                return true;
+            }
+        }
+        return false;
     }
 
     void Server::revokeUser(const std::string& username) {

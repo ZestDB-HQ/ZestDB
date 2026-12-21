@@ -51,9 +51,11 @@ Every command returns one JSON object with `code`, `response` and `affectedRows`
 | `user role <name> <role>` | Change a user's role; its open connections get it from their next command. |
 | `user del <name>` | Delete a user and close its open connections. |
 | `user ls` | List the users and their roles as a JSON array, sorted by name (e.g. `[{"role":"admin","user":"root"}]`). |
+| `clients` | List the open connections as a JSON array, the oldest first (see [connections](operations.md#connections)). |
+| `clients kill <id>` | Close a connection at once. |
 | `help` / `h` | Print command and usage help. |
 
-`script`, `user`, `scfg`, `reload`, `gcfg`, `save`, `restore`, `lsaves` and `flush` require the `admin` role; `call` and the commands that write require the `write` role (see [roles](configuration.md#users-and-roles)). A replica refuses `call`, `restore` and every write from its clients with code `312` (see [replication](configuration.md#replication)). `useSSL`, the ports, the connection limits and the `replication` block can only be changed in `config.yaml`, followed by a restart.
+`script`, `user`, `clients`, `scfg`, `reload`, `gcfg`, `save`, `restore`, `lsaves` and `flush` require the `admin` role; `call` and the commands that write require the `write` role (see [roles](configuration.md#users-and-roles)). A replica refuses `call`, `restore` and every write from its clients with code `312` (see [replication](configuration.md#replication)). `useSSL`, the ports, the connection limits and the `replication` block can only be changed in `config.yaml`, followed by a restart.
 
 ## Values
 

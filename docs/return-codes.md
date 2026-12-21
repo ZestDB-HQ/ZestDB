@@ -29,7 +29,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | Code | Name | Meaning |
 | ---: | --- | --- |
 | 100 | `NoCommand` | The command is empty or only whitespace. |
-| 101 | `UnknownCommand` | The command name, or the `script` sub-command, does not exist, or the command cannot be in a `multi`. |
+| 101 | `UnknownCommand` | The command name, or the `script`, `user` or `clients` sub-command, does not exist, or the command cannot be in a `multi`. |
 | 102 | `MissingKey` | The command needs a key. |
 | 103 | `MissingValue` | The command needs a value (or `script load` needs the code). |
 | 104 | `MissingPattern` | `delby` needs a mode and a pattern; `count` / `keys` got a mode without a pattern. |
@@ -80,6 +80,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | 310 | `ReplicaNotAllowed` | `replicate`: the replica's address does not match `allowedReplicas`. |
 | 311 | `NotPrimary` | `replicate`: this instance is itself a replica, and serves no replica. |
 | 312 | `ReplicaReadOnly` | A write, a `call` or a `restore` sent to a replica: its data comes from its primary only. |
+| 313 | `ClientNotFound` | `clients kill`: no open connection has this id. |
 
 ## 4xx - Configuration
 

@@ -82,6 +82,7 @@ namespace Zest {
             ReplicaNotAllowed = 310,
             NotPrimary = 311,
             ReplicaReadOnly = 312,
+            ClientNotFound = 313,
 
             UnknownConfigParam = 400,
             InvalidConfigValue = 401,

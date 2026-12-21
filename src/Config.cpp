@@ -454,6 +454,28 @@ namespace Zest {
         });
     }
 
+    ResultType ZestDB::listClients() {
+        const std::vector<ClientInfo> open = this->socket ? this->socket->clients() : std::vector<ClientInfo>{};
+        const auto now = std::chrono::steady_clock::now();
+        json out = json::array();
+        for (const ClientInfo& client : open) {
+            out.push_back({ { "id", client.id },
+                            { "user", client.user.empty() ? json(nullptr) : json(client.user) },
+                            { "ip", client.ip },
+                            { "port", client.port },
+                            { "kind", client.kind },
+                            { "age", std::chrono::duration_cast<std::chrono::seconds>(now - client.since).count() } });
+        }
+        return { ResultType::Code::Success, out.dump(-1, ' ', false, json::error_handler_t::replace), static_cast<long long>(open.size()) };
+    }
+
+    ResultType ZestDB::closeClient(uint64_t id) {
+        if (!this->socket || !this->socket->closeClient(id)) {
+            return { ResultType::Code::ClientNotFound };
+        }
+        return { ResultType::Code::Success, "", 1 };
+    }
+
     ResultType ZestDB::listUsers() const {
         std::shared_lock<std::shared_mutex> lock(this->usersMtx);
         std::vector<std::pair<std::string, Role>> sorted;

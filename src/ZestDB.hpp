@@ -142,6 +142,11 @@ namespace Zest {
         /// `user ls`: the users and their roles as a JSON array, sorted by name.
         ResultType listUsers() const;
 
+        /// `clients`: the open connections as a JSON array, the oldest first.
+        ResultType listClients();
+        /// `clients kill`: closes a connection at once. ClientNotFound if it is not open.
+        ResultType closeClient(uint64_t id);
+
         /// `info` / `stats`: the number of keys, the size of DbPath on disk, the cache hit ratio of the reads and the most
         /// recent archive, as a JSON object. The caller holds `writeMtx`.
         ResultType info() const;
@@ -333,6 +338,7 @@ namespace Zest {
         ResultType cmdHelp(Command& c);
         ResultType cmdInfo(Command& c);
         ResultType cmdUser(Command& c);
+        ResultType cmdClients(Command& c);
         ResultType cmdFlush(Command& c);
         ResultType cmdReload(Command& c);
         ResultType cmdSetConfig(Command& c);

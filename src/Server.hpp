@@ -38,6 +38,16 @@ namespace Zest {
 
     class Session;
 
+    /// An open connection, as `clients` lists it.
+    struct ClientInfo {
+        uint64_t id = 0;  // never reused while the server runs
+        std::string user; // empty before the authentication
+        std::string ip;
+        uint16_t port = 0;
+        const char* kind = "client"; // or "observer", "replica"
+        std::chrono::steady_clock::time_point since;
+    };
+
     /// The observers (`observe`) of one IO thread. It reads each write of the replication log once for all of them, and at
     /// most every MIN_INTERVAL: the writers then pay the same whatever the number of observers.
     ///
@@ -92,6 +102,17 @@ namespace Zest {
         void revokeIfUser(const std::string& username);
         /// Closes the session if it is the link of a replica or an observer. Must run on the session's executor.
         void closeIfStream();
+
+        /// Closes the connection at once, whatever it is doing. Must run on the session's executor.
+        void kill() {
+            this->close_stream();
+        }
+
+        /// What `clients` shows of the session. The only method safe from any thread, with executor().
+        ClientInfo info() const {
+            std::lock_guard<std::mutex> lock(this->infoMtx_);
+            return this->info_;
+        }
 
         /// The executor (IO thread) the session runs on.
         asio::any_io_executor executor() {
@@ -163,6 +184,8 @@ namespace Zest {
         Limits limits_;
         std::shared_ptr<std::atomic<size_t>> activeSessions_;
 
+        mutable std::mutex infoMtx_;
+        ClientInfo info_;
         std::string remote_ip_;
         std::string username_;
         std::string tokenHash_; // of the token the session logged in with: a new password makes it stale
@@ -209,6 +232,10 @@ namespace Zest {
 
         /// Closes every session of `username`: an idle one at once, a busy one once its current command is answered.
         void revokeUser(const std::string& username);
+        /// The open connections, by id.
+        std::vector<ClientInfo> clients();
+        /// Closes the connection `id` at once. @return false if it is not open.
+        bool closeClient(uint64_t id);
         /// Closes the link of every replica and observer (after a `restore`: the data changed without any event).
         void closeStreams();
 

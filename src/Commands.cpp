@@ -363,6 +363,7 @@ namespace Zest {
             { "h", { &ZestDB::cmdHelp, Access::Read, Locking::Shared } },
             { "info", { &ZestDB::cmdInfo, Access::Read, Locking::Shared } },
             { "user", { &ZestDB::cmdUser, Access::Admin, Locking::Exclusive } },
+            { "clients", { &ZestDB::cmdClients, Access::Admin, Locking::Shared } },
             { "f", { &ZestDB::cmdFlush, Access::Admin, Locking::None } },
             { "r", { &ZestDB::cmdReload, Access::Admin, Locking::Exclusive } },
             { "scfg", { &ZestDB::cmdSetConfig, Access::Admin, Locking::Exclusive } },
@@ -867,6 +868,21 @@ namespace Zest {
         return result;
     }
 
+    ResultType ZestDB::cmdClients(Command& c) {
+        const std::vector<std::string_view>& words = c.words;
+        if (words.size() == 1) {
+            return this->listClients();
+        }
+        if (toLowerStr(words[1]) != "kill") {
+            return { ResultType::Code::UnknownCommand };
+        }
+        if (words.size() != 3) {
+            return { ResultType::Code::MissingArguments };
+        }
+        uint64_t id = 0;
+        return parseNumber(words[2], id) ? this->closeClient(id) : ResultType{ ResultType::Code::ClientNotFound };
+    }
+
     ResultType ZestDB::cmdUser(Command& c) {
         const std::vector<std::string_view>& words = c.words;
         const std::string_view sv = c.line;
@@ -1223,6 +1239,8 @@ namespace Zest {
         oss << "user role <name> <role>                - Change the role of a user" << "\n";
         oss << "user del <name>                        - Delete a user and close its connections" << "\n";
         oss << "user ls                                - List the users and their roles" << "\n";
+        oss << "clients                                - List the open connections (id, user, address, age, kind)" << "\n";
+        oss << "clients kill <id>                      - Close a connection" << "\n";
         oss << "script load <name> \"<lua code>\"        - Save a Lua script and register its functions and triggers" << "\n";
         oss << "script del <name>                      - Remove a script with its functions and triggers" << "\n";
         oss << "script reload <name>                   - Reload DbPath/scripts/<name>.lua after editing it on disk" << "\n";

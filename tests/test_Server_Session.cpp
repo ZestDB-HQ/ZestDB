@@ -896,6 +896,97 @@ TEST_CASE_METHOD(SessionFixture, "An observer gets the writes of the matching ke
     REQUIRE(nlohmann::json::parse(db->execCmd("info").response)["replication"]["replicas"] == 0);
 }
 
+TEST_CASE_METHOD(SessionFixture, "clients lists the connections and closes one", "[session][clients]") {
+    const auto list = [&] { return nlohmann::json::parse(db->execCmd("clients").response); };
+    const auto idOf = [&](const std::string& kind, const nlohmann::json& user) {
+        for (const auto& client : list()) {
+            if (client["kind"] == kind && client["user"] == user) {
+                return client["id"].get<uint64_t>();
+            }
+        }
+        return uint64_t{ 0 };
+    };
+    REQUIRE(list().empty());
+
+    Client root;
+    REQUIRE(login(root, "root", "r").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    ReplicaClient observer;
+    startObserving(observer, "sw k");
+    ReplicaClient replica;
+    REQUIRE(replica.request("Authorization: repl." + sha256("replp")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(replica.request("replicate - 0").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    Client anonymous;
+    for (int i = 0; i < 100 && list().size() < 4; i++) { // the server may not have accepted it yet
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+
+    REQUIRE(root.send("clients").find("\"user\":\"root\"") != std::string::npos);
+    const auto open = list();
+    REQUIRE(db->execCmd("clients").affectedRows == static_cast<long long>(open.size()));
+    REQUIRE(open.size() == 4);
+    REQUIRE(open[0]["ip"] == "127.0.0.1");
+    REQUIRE(open[0]["port"] > 0);
+    REQUIRE(open[0]["age"] >= 0);
+    REQUIRE(open[0]["id"] < open[1]["id"]);
+    REQUIRE(idOf("client", "root") > 0);
+    REQUIRE(idOf("client", nullptr) > 0);
+    REQUIRE(idOf("replica", "repl") > 0);
+
+    REQUIRE(root.send(std::format("clients kill {}", idOf("observer", "reader"))).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(observer.closes());
+    for (int i = 0; i < 100 && idOf("observer", "reader") != 0; i++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    REQUIRE(list().size() == 3);
+    REQUIRE(root.send("g k").find(codeOf(ResultType::Code::KeyNotFound)) != std::string::npos);
+    REQUIRE(db->execCmd(std::format("clients kill {}", idOf("client", "root"))).code == ResultType::Code::Success);
+    REQUIRE(root.send("g k").empty());
+
+    for (const auto& [cmd, code] : std::vector<std::pair<std::string, ResultType::Code>>{
+             { "clients kill 999999", ResultType::Code::ClientNotFound },
+             { "clients kill bob", ResultType::Code::ClientNotFound },
+             { "clients kill", ResultType::Code::MissingArguments },
+             { "clients close 1", ResultType::Code::UnknownCommand },
+         }) {
+        INFO(cmd);
+        REQUIRE(db->execCmd(cmd).code == code);
+    }
+    REQUIRE(db->execCmd("clients", Role::Write).code == ResultType::Code::PermissionDenied);
+}
+
+TEST_CASE_METHOD(SessionFixture, "Listing and closing connections while others come and go", "[session][clients]") {
+    std::atomic<bool> done{ false };
+    std::vector<std::thread> admins;
+    for (int t = 0; t < 2; t++) {
+        admins.emplace_back([&] {
+            Client admin;
+            login(admin, "root", "r");
+            while (!done) {
+                const auto reply = nlohmann::json::parse(admin.send("clients"), nullptr, false);
+                if (reply.is_discarded()) {
+                    return;
+                }
+                for (const auto& client : reply["response"]) {
+                    if (client["user"] == "bob") {
+                        admin.send(std::format("clients kill {}", client["id"].get<uint64_t>()));
+                    }
+                }
+            }
+        });
+    }
+    for (int i = 0; i < 60; i++) {
+        Client c;
+        login(c, "bob", "bob");
+        c.send("s k \"v\""); // may be cut at any point
+        c.send("g k");
+    }
+    done = true;
+    for (auto& admin : admins) {
+        admin.join();
+    }
+    REQUIRE(db->execCmd("g k").code == ResultType::Code::Success);
+}
+
 TEST_CASE_METHOD(SessionFixture, "An observer finds its key among thousands of other writes", "[session][observe]") {
     ReplicaClient c;
     startObserving(c, "eq wanted");

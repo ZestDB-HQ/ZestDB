@@ -20,6 +20,20 @@ The process also starts the HTTP monitoring server and an interactive REPL. Type
 
 A client that loses its connection without a reply cannot know whether its last request was applied. The writes of a request that ran are in the WAL either way, so retry it only if it is safe to apply twice.
 
+## Connections
+
+`clients` (admin role) lists the open connections, and `clients kill <id>` closes one:
+
+```json
+[{"age":3600,"id":1,"ip":"10.0.0.5","kind":"replica","port":51234,"user":"repl"},
+ {"age":12,"id":42,"ip":"10.0.0.8","kind":"client","port":40022,"user":"bob"}]
+```
+
+- `age` is in seconds. `user` is `null` until the client logs in.
+- `kind` is `client`, `observer` (the link of an `observe`) or `replica`.
+- `clients kill` closes at once: a command already running finishes, but its reply may not be sent. Code `313` means that no open connection has this id.
+- The client may connect again, and most libraries do so by themselves. To keep someone out, change the password or delete the user (`user passwd`, `user del`), which also closes their connections, or restrict the addresses with `NetworkValidation`.
+
 ## Docker
 
 An image is published on Docker Hub as `benahmedadam/zestdb`: `latest` and `sha-<commit>` for each merge into `main`, `dev` and `dev-sha-<commit>` for each merge into `dev`. To build it locally: `docker build -t zestdb .` The Docker Hub page is [`docker/README.md`](https://github.com/ZestDB-HQ/ZestDB/blob/main/docker/README.md): update it with the image. Docker Compose examples (an app, monitoring, replication, and a full stack with all three) are in [`examples/`](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples).

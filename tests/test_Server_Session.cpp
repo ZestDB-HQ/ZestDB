@@ -284,6 +284,41 @@ TEST_CASE_METHOD(SessionFixture, "Session locks a user out after repeated failed
 
     Client other;
     REQUIRE(login(other, "reader", "r").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+
+    // The lock holds for that address only
+    if (dualStackAvailable()) {
+        Client elsewhere("::1");
+        REQUIRE(login(elsewhere, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    }
+    Client stillLockedOut;
+    REQUIRE(login(stillLockedOut, "bob", "bob").find(codeOf(ResultType::Code::AuthFailed)) != std::string::npos);
+}
+
+TEST_CASE_METHOD(SessionFixture, "The lockout counts the failures by user and address", "[session][auth]") {
+    const auto fail = [&](const std::string& user, const std::string& ip, int times) {
+        for (int i = 0; i < times; i++) {
+            db->recordAuthResult(user, ip, false);
+        }
+    };
+    fail("bob", "10.0.0.1", 4);
+    REQUIRE(db->authAllowed("bob", "10.0.0.1"));
+    db->recordAuthResult("bob", "10.0.0.2", true); // a success elsewhere forgets nothing here
+    fail("bob", "10.0.0.1", 1);
+    REQUIRE_FALSE(db->authAllowed("bob", "10.0.0.1"));
+    REQUIRE(db->authAllowed("bob", "10.0.0.2"));
+    REQUIRE(db->authAllowed("reader", "10.0.0.1"));
+
+    // An IPv6 client may take any address of its /64: they count as one
+    for (int i = 1; i <= 5; i++) {
+        fail("bob", std::format("2001:db8:0:1::{}", i), 1);
+    }
+    REQUIRE_FALSE(db->authAllowed("bob", "2001:db8:0:1:ffff::9"));
+    REQUIRE(db->authAllowed("bob", "2001:db8:0:2::1"));
+
+    // A new password lifts the lock everywhere
+    REQUIRE(db->execCmd(R"(user passwd bob "new")").code == ResultType::Code::Success);
+    REQUIRE(db->authAllowed("bob", "10.0.0.1"));
+    REQUIRE(db->authAllowed("bob", "2001:db8:0:1::1"));
 }
 
 TEST_CASE("clientAddress unwraps IPv4-mapped addresses only", "[session][ipv6]") {

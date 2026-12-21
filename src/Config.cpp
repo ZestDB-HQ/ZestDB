@@ -384,7 +384,7 @@ namespace Zest {
         if (revoke) {
             {
                 std::lock_guard<std::mutex> lock(this->authFailuresMtx);
-                this->authFailures.erase(name);
+                std::erase_if(this->authFailures, [&name](const auto& entry) { return entry.first.first == name; });
             }
             if (this->socket) {
                 this->socket->revokeUser(name);

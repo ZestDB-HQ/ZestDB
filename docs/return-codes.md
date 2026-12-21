@@ -67,7 +67,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 
 | Code | Name | Meaning |
 | ---: | --- | --- |
-| 300 | `AuthFailed` | Wrong user or token, malformed `Authorization` line, or the user is locked out after too many failures; the connection is closed. |
+| 300 | `AuthFailed` | Wrong user or token, malformed `Authorization` line, or the user is locked out from this address after too many failures; the connection is closed. |
 | 301 | `PermissionDenied` | The user's role does not allow this command. |
 | 302 | `SessionRevoked` | The user was deleted or its password changed (`user del`, `user passwd` or a `reload`); the connection is closed. |
 | 303 | `ReadOnly` | `readOnly` is enabled and the command writes. |

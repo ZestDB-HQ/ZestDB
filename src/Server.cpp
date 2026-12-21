@@ -339,18 +339,18 @@ namespace Zest {
             }
 
             std::string username = cmd.substr(authPrefix.size(), dotPos - authPrefix.size());
-            if (!this->db_.authAllowed(username)) {
-                ZestLog(LogLevel::Warning, std::format("Session: user {} is locked out after too many failed authentications ({})", username, this->remote_ip_));
+            if (!this->db_.authAllowed(username, this->remote_ip_)) {
+                ZestLog(LogLevel::Warning, std::format("Session: user {} is locked out from {} after too many failed authentications", username, this->remote_ip_));
                 return ZestDB::responseToJson({ ResultType::Code::AuthFailed });
             }
             const std::string token = cmd.substr(dotPos + 1);
             if (!this->db_.authenticate(username, token)) {
-                this->db_.recordAuthResult(username, false);
+                this->db_.recordAuthResult(username, this->remote_ip_, false);
                 return ZestDB::responseToJson({ ResultType::Code::AuthFailed });
             }
             this->tokenHash_ = sha256(token);
 
-            this->db_.recordAuthResult(username, true);
+            this->db_.recordAuthResult(username, this->remote_ip_, true);
             this->authenticated_ = true;
             this->username_ = std::move(username);
             should_close = false;

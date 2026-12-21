@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <map>
 #include <memory>
 #include <optional>
 #include <shared_mutex>
@@ -195,10 +196,11 @@ namespace Zest {
         std::optional<Role> roleOf(const std::string& username, const std::string& tokenHash) const;
         /// The rate limiter of `username`, shared by all of its sessions; null when the user has no limit.
         std::shared_ptr<UserLimiter> limiterOf(const std::string& username) const;
-        /// False while `username` is locked out after too many failed authentications.
-        bool authAllowed(const std::string& username);
-        /// Counts a failed authentication (5 in a row lock the user out for 60 s), or forgets the failures after a success.
-        void recordAuthResult(const std::string& username, bool success);
+        /// False while `username` is locked out from `ip` after too many failed authentications.
+        bool authAllowed(const std::string& username, const std::string& ip);
+        /// Counts a failed authentication, or forgets the failures after a success. 5 failures in a row lock the user out
+        /// for 60 s from that address only, so nobody can lock a known user out for everyone.
+        void recordAuthResult(const std::string& username, const std::string& ip, bool success);
         /// True if `ip` matches the `NetworkValidation` regex.
         bool isAddressAllowed(const std::string& ip);
         bool isRunning() const;
@@ -431,7 +433,7 @@ namespace Zest {
         bool writeUsers(const std::unordered_map<std::string, UserEntry>& updated);
 
         std::mutex authFailuresMtx;
-        std::unordered_map<std::string, std::pair<unsigned int, std::chrono::steady_clock::time_point>> authFailures; // user -> failures, locked until
+        std::map<std::pair<std::string, std::string>, std::pair<unsigned int, std::chrono::steady_clock::time_point>> authFailures; // (user, address) -> failures, locked until
 
         std::atomic<bool> running{ true };
         std::atomic<bool> archiving{ false }; // an archive or a restore is in progress: only one at a time

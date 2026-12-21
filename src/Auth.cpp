@@ -106,16 +106,30 @@ namespace Zest {
     static constexpr unsigned int MAX_AUTH_FAILURES = 5;
     static constexpr std::chrono::seconds AUTH_LOCKOUT{ 60 };
 
-    bool ZestDB::authAllowed(const std::string& username) {
+    /// The address the failures of `ip` are counted for: an IPv6 client usually owns a whole /64 network, and could take
+    /// a new address for each attempt, so its last 64 bits are left out.
+    static std::string lockoutAddress(const std::string& ip) {
+        std::error_code ec;
+        const auto address = asio::ip::make_address_v6(ip, ec);
+        if (ec) {
+            return ip; // IPv4
+        }
+        auto bytes = address.to_bytes();
+        std::fill(bytes.begin() + 8, bytes.end(), static_cast<unsigned char>(0));
+        return asio::ip::address_v6(bytes).to_string();
+    }
+
+    bool ZestDB::authAllowed(const std::string& username, const std::string& ip) {
         std::lock_guard<std::mutex> lock(this->authFailuresMtx);
-        auto it = this->authFailures.find(username);
+        auto it = this->authFailures.find({ username, lockoutAddress(ip) });
         return it == this->authFailures.end() || it->second.first < MAX_AUTH_FAILURES || std::chrono::steady_clock::now() >= it->second.second;
     }
 
-    void ZestDB::recordAuthResult(const std::string& username, bool success) {
+    void ZestDB::recordAuthResult(const std::string& username, const std::string& ip, bool success) {
+        const std::pair key(username, lockoutAddress(ip));
         std::lock_guard<std::mutex> lock(this->authFailuresMtx);
         if (success) {
-            this->authFailures.erase(username);
+            this->authFailures.erase(key);
             return;
         }
 
@@ -123,7 +137,7 @@ namespace Zest {
         if (this->authFailures.size() > 10000) {
             std::erase_if(this->authFailures, [now](const auto& entry) { return now >= entry.second.second; });
         }
-        auto& [failures, until] = this->authFailures[username];
+        auto& [failures, until] = this->authFailures[key];
         if (now >= until) {
             failures = 0;
         }

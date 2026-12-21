@@ -63,6 +63,7 @@ The project ships a test suite built with Catch2, covering every subsystem:
 | Shard manager | `tests/test_ShardManager.cpp` |
 | WAL | `tests/test_WAL.cpp` |
 | LRU cache | `tests/test_LRUCache.cpp` |
+| JSON Pointer | `tests/test_JsonPointer.cpp` |
 | Thread pool | `tests/test_ThreadPool.cpp` |
 | Rate limiter | `tests/test_RateLimiter.cpp` |
 | Replication log | `tests/test_ReplicationLog.cpp` |
@@ -204,6 +205,7 @@ The branch must be up to date with its target, and only merge commits are allowe
 │   ├── DataSegment.{hpp,cpp}     # append-only value segments
 │   ├── LRUCache.{hpp,cpp}        # per-shard LRU cache
 │   ├── WAL.{hpp,cpp}             # write-ahead log
+│   ├── JsonPointer.{hpp,cpp}     # reads and changes one part of a JSON text
 │   ├── PerfMonitoring.{hpp,cpp}  # statistics counters
 │   ├── ThreadPool.{hpp,cpp}      # parallel task execution
 │   ├── Logger.{hpp,cpp}          # multi-level colored logging

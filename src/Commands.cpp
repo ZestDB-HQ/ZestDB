@@ -345,6 +345,9 @@ namespace Zest {
             { "cas", { &ZestDB::cmdCas, Access::Write, Locking::Shared } },
             { "delif", { &ZestDB::cmdDelif, Access::Write, Locking::Shared } },
             { "multi", { &ZestDB::cmdMulti, Access::Write, Locking::Shared } },
+            { "jget", { &ZestDB::cmdJson, Access::Read, Locking::Shared } },
+            { "jset", { &ZestDB::cmdJson, Access::Write, Locking::Shared } },
+            { "jdel", { &ZestDB::cmdJson, Access::Write, Locking::Shared } },
             { "check", { &ZestDB::cmdCheck, Access::Read, Locking::Shared } },
             { "getdel", { &ZestDB::cmdDel, Access::Write, Locking::Shared } },
             { "getset", { &ZestDB::cmdSet, Access::Write, Locking::Shared } },
@@ -562,6 +565,36 @@ namespace Zest {
             return { ResultType::Code::InvalidValueFormat };
         }
         return this->del(std::string(words[1]), &expected);
+    }
+
+    ResultType ZestDB::cmdJson(Command& c) {
+        const std::vector<std::string_view>& words = c.words;
+        const std::string_view sv = c.line;
+        if (words.size() < 2) {
+            return { ResultType::Code::MissingKey };
+        }
+        if (words.size() < 3) {
+            return { ResultType::Code::MissingArguments };
+        }
+        // A pointer may be quoted, for a field name with a space or for the whole document
+        std::string pointer(words[2]);
+        size_t pos = static_cast<size_t>(words[2].data() - sv.data()) + pointer.size();
+        if (pointer.starts_with('"')) {
+            pos -= pointer.size();
+            if (!readQuoted(sv, pos, pointer)) {
+                return { ResultType::Code::InvalidValueFormat };
+            }
+        }
+        const std::string key(words[1]);
+        const bool set = c.name == "jset";
+        if (set && onlySpacesFrom(sv, pos)) {
+            return { ResultType::Code::MissingValue };
+        }
+        std::string value;
+        if ((set && !readQuoted(sv, pos, value)) || !onlySpacesFrom(sv, pos)) {
+            return { ResultType::Code::InvalidValueFormat };
+        }
+        return c.name == "jget" ? this->jget(key, pointer) : this->jset(key, pointer, set ? &value : nullptr);
     }
 
     ResultType ZestDB::cmdCheck(Command& c) {
@@ -1150,6 +1183,9 @@ namespace Zest {
         oss << "decr <key> [n]                         - Subtract n (default 1) from an integer value" << "\n";
         oss << "cas <key> \"<expected>\" \"<new>\"         - Replace the value only if it equals <expected>" << "\n";
         oss << "setnx <key> \"<value>\" [ex <seconds>]   - Set the value only if the key does not exist, with an optional TTL" << "\n";
+        oss << "jget <key> <pointer>                   - Part of a JSON value, by JSON Pointer (/address/city, /tags/0)" << "\n";
+        oss << "jset <key> <pointer> \"<json>\"          - Replace or add a part of a JSON value (/tags/- appends)" << "\n";
+        oss << "jdel <key> <pointer>                   - Delete a part of a JSON value" << "\n";
         oss << "check <key> \"<expected>\"               - Succeed only if the value equals <expected>" << "\n";
         oss << "check <key> absent                     - Succeed only if the key does not exist" << "\n";
         oss << "multi, then one command per line       - Apply every set, setex, getset, del and getdel together, or none if a check fails" << "\n";

@@ -1045,6 +1045,76 @@ TEST_CASE("A crash keeps the whole of a multi, or nothing of it", "[commands][mu
     }
 }
 
+TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd jget, jset and jdel work on a part of a JSON value", "[commands][json]") {
+    db->execCmd(R"(setex u 600 "{\"name\": \"Bob\", \"address\": {\"city\": \"Paris\"}, \"first name\": 1, \"tags\": [1.50]}")");
+    const auto get = [&](const std::string& pointer) { return db->execCmd("jget u " + pointer).response; };
+    REQUIRE(get("/address/city") == "\"Paris\"");
+    REQUIRE(get("/address") == R"({"city": "Paris"})");
+    REQUIRE(get(R"("/first name")") == "1");
+    REQUIRE(get(R"("")") == db->get("u").response);
+    REQUIRE(db->execCmd("JGET u /tags/0").affectedRows == 1);
+
+    auto set = db->execCmd(R"(jset u /address/city "\"Lyon\"")");
+    REQUIRE(set.code == ResultType::Code::Success);
+    REQUIRE(set.affectedRows == 1);
+    REQUIRE(db->execCmd(R"(jset u "/first name" "{\"a\": null}")").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd(R"(jset u /tags/- "true")").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd("jdel u /name").code == ResultType::Code::Success);
+    REQUIRE(db->get("u").response == R"({"address": {"city": "Lyon"}, "first name": {"a": null}, "tags": [1.50,true]})");
+    REQUIRE(std::stoi(db->execCmd("ttl u").response) > 0);
+
+    const std::string before = db->get("u").response;
+    db->execCmd(R"(s text "not json")");
+    for (const auto& [cmd, code] : std::vector<std::pair<std::string, ResultType::Code>>{
+             { "jget", ResultType::Code::MissingKey },
+             { "jget u", ResultType::Code::MissingArguments },
+             { "jset u /a", ResultType::Code::MissingValue },
+             { "jset u /a 1", ResultType::Code::InvalidValueFormat },
+             { R"(jset u /a "1" x)", ResultType::Code::InvalidValueFormat },
+             { "jget u /a x", ResultType::Code::InvalidValueFormat },
+             { R"(jdel u "/a)", ResultType::Code::InvalidValueFormat },
+             { "jget u address", ResultType::Code::InvalidPointer },
+             { R"(jset u /a~ "1")", ResultType::Code::InvalidPointer },
+             { R"(jdel u "")", ResultType::Code::InvalidPointer },
+             { R"(jset u /a "Lyon")", ResultType::Code::JsonOnly },
+             { R"(jset u /a "")", ResultType::Code::JsonOnly },
+             { "jget missing /a", ResultType::Code::KeyNotFound },
+             { R"(jset missing /a "1")", ResultType::Code::KeyNotFound },
+             { "jget text /a", ResultType::Code::NotJson },
+             { "jdel text /a", ResultType::Code::NotJson },
+             { "jget u /nope", ResultType::Code::PathNotFound },
+             { R"(jset u /nope/a "1")", ResultType::Code::PathNotFound },
+             { "jdel u /nope", ResultType::Code::PathNotFound },
+             { "jset u /a \"\\\"" + std::string(10000, 'x') + "\\\"\"", ResultType::Code::InvalidValue },
+         }) {
+        INFO(cmd.substr(0, 60));
+        REQUIRE(db->execCmd(cmd).code == code);
+    }
+    REQUIRE(db->execCmd("jget u /tags", Role::Read).code == ResultType::Code::Success);
+    REQUIRE(db->execCmd("jdel u /tags", Role::Read).code == ResultType::Code::PermissionDenied);
+    db->execCmd("scfg readonly true");
+    REQUIRE(db->execCmd("jdel u /tags").code == ResultType::Code::ReadOnly);
+    REQUIRE(db->get("u").response == before);
+}
+
+TEST_CASE_METHOD(ZestDBCmdFixture, "Concurrent jset on one key lose no field", "[commands][json]") {
+    db->execCmd(R"(s doc "{}")");
+    std::atomic<int> failed{ 0 };
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 8; t++) {
+        workers.emplace_back([&, t] {
+            for (int i = 0; i < 50; i++) {
+                failed += db->execCmd(std::format(R"(jset doc /f{}-{} "{}")", t, i, i)).code != ResultType::Code::Success;
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+    REQUIRE(failed == 0);
+    REQUIRE(nlohmann::json::parse(db->get("doc").response).size() == 400);
+}
+
 TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd getdel returns the value it deletes", "[commands][getdel]") {
     db->execCmd(R"(s token "user \"42\"")");
     auto taken = db->execCmd("getdel token");

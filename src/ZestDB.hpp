@@ -88,6 +88,12 @@ namespace Zest {
         /// Success if the value of `key` equals `expected`, KeyNotFound or ValueMismatch otherwise. With a null `expected`,
         /// Success if the key does not exist, KeyExists otherwise.
         ResultType check(const std::string& key, const std::string* expected);
+        /// The text of the JSON value at `pointer` (RFC 6901) in the value of `key`. PathNotFound if there is none, NotJson
+        /// if the value of `key` is not JSON.
+        ResultType jget(const std::string& key, std::string_view pointer);
+        /// Replaces or adds the JSON `value` at `pointer`, without a value deletes what is there. The rest of the document
+        /// and the TTL are kept. Written with cas, so another write is never lost: it starts over on a conflict.
+        ResultType jset(const std::string& key, std::string_view pointer, const std::string* value);
         /// Stores `value` (expiry date in ms, 0 for none), with validation, triggers and WAL.
         /// With `returnOld`, `response` holds the value it replaced, empty if there was none.
         ResultType set(const std::string& key, const std::string& value, uint64_t expiresAt = 0, bool returnOld = false);
@@ -312,6 +318,7 @@ namespace Zest {
         ResultType cmdCas(Command& c);
         ResultType cmdDelif(Command& c);
         ResultType cmdCheck(Command& c);
+        ResultType cmdJson(Command& c);
         ResultType cmdMulti(Command& c);
         ResultType cmdIncr(Command& c);
         ResultType cmdDel(Command& c);

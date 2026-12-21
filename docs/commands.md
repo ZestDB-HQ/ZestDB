@@ -20,6 +20,9 @@ Every command returns one JSON object with `code`, `response` and `affectedRows`
 | `keys [<mode> <pattern>] [lim <n>] [after <key>]` | Live keys as a sorted JSON array, or the keys matching the pattern; with `lim`, the `n` smallest ones (e.g. `keys sw user: lim 100`). Values are not read. See [reading page by page](#reading-page-by-page) for `after`. |
 | `setnx <key> "<value>" [ex <seconds>]` | Store a value only if the key does not exist (an expired key counts as absent); otherwise returns code `207`. With `ex`, the key expires after `<seconds>`. |
 | `delif <key> "<expected>"` | Delete a key only if its value equals `<expected>`; otherwise returns code `208`. |
+| `jget <key> <pointer>` | Get a part of a JSON value (see [JSON fields](#json-fields)). |
+| `jset <key> <pointer> "<json>"` | Replace or add a part of a JSON value; the rest and the TTL are kept. |
+| `jdel <key> <pointer>` | Delete a part of a JSON value. |
 | `check <key> "<expected>"` | Succeed (code `0`) only if the value equals `<expected>`, byte for byte; otherwise returns code `208`, or `200` if the key does not exist. Changes nothing and does not return the value. |
 | `check <key> absent` | Succeed only if the key does not exist; otherwise returns code `207`. Without quotes: `"absent"` is a value. |
 | `multi`, then one command per line | Apply several writes together, or none of them (see [transactions](#transactions)). |
@@ -71,6 +74,34 @@ zestdb> g user
 ```
 A stored value that is valid JSON is embedded as is in the response; any other value is returned as a JSON string.
 
+### JSON fields
+
+`jget`, `jset` and `jdel` read or change one part of a JSON value, without sending the rest:
+
+```
+set user:1 "{\"name\":\"Bob\",\"address\":{\"city\":\"Paris\"},\"tags\":[\"a\"]}"
+jget user:1 /address/city               # "Paris", with its quotes
+jset user:1 /address/city "\"Lyon\""    # replaces a field
+jset user:1 /age "42"                   # adds a field
+jset user:1 /tags/- "\"b\""             # appends to an array
+jdel user:1 /name
+```
+
+- The pointer is a [JSON Pointer](https://datatracker.ietf.org/doc/html/rfc6901): `/` before each field name or array index (from 0). In a name, write `~1` for `/` and `~0` for `~`.
+- Put the pointer between double quotes if a name holds a space, as in `jget user:1 "/first name"`. An empty pointer, `""`, is the whole document.
+- Both sides are JSON: `jget` returns a string with its quotes, and `jset` needs them. So the text `"42"` and the number `42` stay different.
+- `jset` only creates the last part of the pointer: with no `address`, `/address/city` is refused with code `213`. The key must exist too.
+- Everything else in the document is kept as it was written: order of the fields, spacing, numbers.
+- Clients that change different fields of a key at the same time lose nothing: each change is applied to the latest value.
+- The server still writes the whole value to disk, to the WAL and to the replicas, and `observe` sends it whole: these commands save network and conflicts, not disk.
+
+| Code | Meaning |
+| ---: | --- |
+| `114` | The pointer is invalid, or `jdel` was given the whole document (use `del`). |
+| `204` | The value given to `jset` is not JSON. |
+| `212` | The stored value is not JSON. |
+| `213` | The pointer leads nowhere in the document. |
+
 ## Expiration (TTL)
 
 - `setex`, `expire`, `ttl` and `persist` give keys a time to live; the expiry is stored as an absolute date in the index.
@@ -78,7 +109,7 @@ A stored value that is valid JSON is embedded as is in the response; any other v
 
 ## Atomic operations
 
-- `incr` / `decr` on integer values, `setnx` (write only if the key is absent), `cas` (compare and swap), `delif` (compare and delete), `getdel` (read and delete) and `getset` (read and replace).
+- `incr` / `decr` on integer values, `setnx` (write only if the key is absent), `cas` (compare and swap), `jset` and `jdel` (change a part of a JSON value), `delif` (compare and delete), `getdel` (read and delete) and `getset` (read and replace).
 - Each one reads and writes under the shard's exclusive lock, so concurrent clients never lose an update.
 
 `check` only tells what was true when it ran: another client can change the key right after it, and a failed `check` does not stop the next commands of a batch. To write only if a value has not changed, use `cas`, `delif` or `setnx`, which compare and write at once, or `check` inside a [transaction](#transactions).
@@ -186,7 +217,7 @@ observe re sensor:\d+ on del   # every deletion
 ```
 
 - It needs the `read` role and a client connection: the console and the scripts cannot run it. The connection then only receives events (see [the protocol](protocol.md#observe-stream) for their format), so use a separate one for other commands. `client.observe()` does it in [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py) and [zestdb-js](https://github.com/ZestDB-HQ/zestdb-js), from version 0.3.0 ([examples](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples/observe)).
-- `set` covers every command that writes a value (`set`, `setex`, `setnx`, `cas`, `getset`, `incr`, `decr`, `setby`, a script...), and `del` covers `del`, `delif`, `getdel` and `delby`. `setby`, `delby` and `multi` send one event per key written; those of a `multi` have the same `seq`.
+- `set` covers every command that writes a value (`set`, `setex`, `setnx`, `cas`, `getset`, `jset`, `jdel`, `incr`, `decr`, `setby`, a script...), and `del` covers `del`, `delif`, `getdel` and `delby`. `setby`, `delby` and `multi` send one event per key written; those of a `multi` have the same `seq`.
 - A key that expires sends nothing, and neither do `expire` and `persist`.
 - Only the changes made after the reply are sent. There is no way to get the ones missed while disconnected: after a reconnection, read the keys again.
 - It works on a replica too, with the writes it receives from its primary.

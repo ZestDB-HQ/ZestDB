@@ -52,6 +52,7 @@ namespace Zest {
             PayloadTooLarge = 111,
             InvalidIncrement = 112,
             InvalidValueFormat = 113,
+            InvalidPointer = 114,
 
             KeyNotFound = 200,
             InvalidKey = 201,
@@ -65,6 +66,8 @@ namespace Zest {
             ArchiveNotFound = 209,
             InvalidArchive = 210,
             TransactionConflict = 211,
+            NotJson = 212,
+            PathNotFound = 213,
 
             AuthFailed = 300,
             PermissionDenied = 301,

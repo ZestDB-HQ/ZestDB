@@ -304,6 +304,9 @@ TEST_CASE_METHOD(ScriptFixture, "triggers apply to every write command of their 
     )lua")
                 .code == ResultType::Code::Success);
 
+    db->execCmd(R"(s up:doc "[\"a\"]")");
+    REQUIRE(db->execCmd(R"(jset up:doc /- "\"b\"")").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd("g up:doc").response == R"(["A","B"])");
     REQUIRE(db->execCmd(R"(getset up:kept "a")").response.empty());
     REQUIRE(db->execCmd(R"(getset up:kept "b")").response == "A");
     REQUIRE(db->execCmd("getdel up:kept").code == ResultType::Code::TriggerRejected);
@@ -557,6 +560,12 @@ TEST_CASE_METHOD(ScriptFixture, "the zest API maps to the database commands", "[
             assert(zest.getset("gs", "1") == nil and zest.getset("gs", "2", 60) == "1")
             assert(zest.ttl("gs") > 0)
             assert(zest.getdel("gs") == "2" and zest.getdel("gs") == nil)
+            zest.set("doc", '{"n": 1, "l": []}')
+            assert(zest.jget("doc", "/n") == "1" and zest.jget("doc", "/x") == nil and zest.jget("none", "/n") == nil)
+            assert(zest.jset("doc", "/l/-", '"a"') == true and zest.jset("doc", "/x/y", "1") == false)
+            assert(zest.jdel("doc", "/n") == true and zest.jdel("doc", "/n") == false)
+            assert(zest.get("doc") == '{"l": ["a"]}')
+            assert(not pcall(zest.jget, "doc", "n") and not pcall(zest.jset, "doc", "/a", "text"))
             assert(zest.cas("a", "1", "3") == true)
             assert(zest.get("a") == "3")
             zest.set("t", "x", 60)

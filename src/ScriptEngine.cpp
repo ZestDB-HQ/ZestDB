@@ -754,6 +754,37 @@ namespace Zest {
             return r.code == ResultType::Code::Success;
         });
 
+        const auto notThere = [](const ResultType& r) { return r.code == ResultType::Code::KeyNotFound || r.code == ResultType::Code::PathNotFound; };
+        zest.set_function("jget", [this, requireRun, notThere](sol::this_state ts, const std::string& key, const std::string& pointer) {
+            requireRun("jget");
+            ResultType r = this->db.jget(key, pointer);
+            if (notThere(r)) {
+                return sol::make_object(ts, sol::lua_nil);
+            }
+            if (r.code != ResultType::Code::Success) {
+                fail(r);
+            }
+            return sol::make_object(ts, r.response);
+        });
+
+        zest.set_function("jset", [this, requireRun, notThere](const std::string& key, const std::string& pointer, const std::string& value) {
+            requireRun("jset");
+            ResultType r = this->db.jset(key, pointer, &value);
+            if (r.code != ResultType::Code::Success && !notThere(r)) {
+                fail(r);
+            }
+            return r.code == ResultType::Code::Success;
+        });
+
+        zest.set_function("jdel", [this, requireRun, notThere](const std::string& key, const std::string& pointer) {
+            requireRun("jdel");
+            ResultType r = this->db.jset(key, pointer, nullptr);
+            if (r.code != ResultType::Code::Success && !notThere(r)) {
+                fail(r);
+            }
+            return r.code == ResultType::Code::Success;
+        });
+
         zest.set_function("getdel", [this, requireRun](sol::this_state ts, const std::string& key) {
             requireRun("getdel");
             ResultType r = this->db.del(key, nullptr, true);

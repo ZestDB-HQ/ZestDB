@@ -33,7 +33,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | 102 | `MissingKey` | The command needs a key. |
 | 103 | `MissingValue` | The command needs a value (or `script load` needs the code). |
 | 104 | `MissingPattern` | `delby` needs a mode and a pattern; `count` / `keys` got a mode without a pattern. |
-| 105 | `MissingArguments` | Not enough arguments (`getby`, `observe`, `expire`, `scfg`, `restore`, `script`, `call`...). |
+| 105 | `MissingArguments` | Not enough arguments (`jget`, `getby`, `observe`, `expire`, `scfg`, `restore`, `script`, `call`...). |
 | 106 | `InvalidMode` | `delby` mode is not `re`, `eq`, `sw`, `ct` or `ew`; `observe`: something other than `on set` or `on del` follows the pattern. |
 | 107 | `InvalidRegex` | `getby` / `setby` / `count` / `keys` / `observe`: invalid mode, or regex invalid, too complex or using back-references. |
 | 108 | `InvalidLimit` | `lim` is not followed by a whole number, or (`keys` / `getby`) something other than `lim <n>` or `after <key>` follows the pattern. |
@@ -41,7 +41,8 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | 110 | `MalformedBatch` | A command length in the batch frame does not match its content. |
 | 111 | `PayloadTooLarge` | The request exceeds 1 MiB before authentication or 64 MiB after; the connection is closed. |
 | 112 | `InvalidIncrement` | The increment of `incr` / `decr` is not an integer. |
-| 113 | `InvalidValueFormat` | A value (or a `call` argument) is not between double quotes, its closing quote is missing, or something other than `lim <n>` (for `setby`) or `ex <seconds>` (for `setnx`) follows it. |
+| 113 | `InvalidValueFormat` | A value (or a `call` argument, or a quoted pointer) is not between double quotes, its closing quote is missing, or something other than `lim <n>` (for `setby`) or `ex <seconds>` (for `setnx`) follows it. |
+| 114 | `InvalidPointer` | `jget` / `jset` / `jdel`: the JSON Pointer does not start with `/` or has a `~` not followed by `0` or `1`, or `jdel` was given the whole document. |
 
 ## 2xx - Key or value
 
@@ -51,7 +52,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | 201 | `InvalidKey` | The key is longer than `MaxKeySize`. |
 | 202 | `InvalidValue` | The value is longer than `MaxValueSize`. |
 | 203 | `EmptyValue` | The value is empty. |
-| 204 | `JsonOnly` | `jsonOnly` is enabled and the value is not valid JSON. |
+| 204 | `JsonOnly` | `jsonOnly` is enabled, or the command is `jset`, and the value is not valid JSON. |
 | 205 | `NotAnInteger` | `incr` / `decr`: the stored value is not a 64-bit integer; it is left unchanged. |
 | 206 | `IntegerOverflow` | `incr` / `decr`: the result would leave the 64-bit integer range; the value is left unchanged. |
 | 207 | `KeyExists` | `setnx`: the key already exists; its value is left unchanged. `check … absent`: the key exists. |
@@ -59,6 +60,8 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | 209 | `ArchiveNotFound` | `restore`: no such `.zip` file in `ArchiveStoragePath` (a path, rather than a file name, is refused the same way). |
 | 210 | `InvalidArchive` | `restore`: the file is not a readable zip, holds no `shards/` data, or has an entry that would be written outside the database folder. The database is left unchanged. |
 | 211 | `TransactionConflict` | `multi`: a `check` failed, and nothing was applied. Read the values again and retry. |
+| 212 | `NotJson` | `jget` / `jset` / `jdel`: the stored value is not valid JSON. |
+| 213 | `PathNotFound` | `jget` / `jset` / `jdel`: the pointer leads nowhere in the document; it is left unchanged. |
 
 ## 3xx - Authentication and permissions
 

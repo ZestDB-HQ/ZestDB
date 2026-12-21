@@ -20,6 +20,7 @@
 #include <unordered_set>
 
 #include "IndexManager.hpp"
+#include "JsonPointer.hpp"
 #include "Logger.hpp"
 #include "lib/httplib.hpp"
 #include "lib/json.hpp"
@@ -317,6 +318,55 @@ namespace Zest {
             return { ResultType::Code::InvalidKey };
         }
         return ShardManager::compare(this->shardManager->peek(key), expected);
+    }
+
+    ResultType ZestDB::jget(const std::string& key, std::string_view pointer) {
+        const auto path = parseJsonPointer(pointer);
+        if (!path) {
+            return { ResultType::Code::InvalidPointer };
+        }
+        ResultType stored = this->get(key);
+        if (stored.code != ResultType::Code::Success) {
+            return stored;
+        }
+        if (!json::accept(stored.response)) {
+            return { ResultType::Code::NotJson };
+        }
+        std::optional<std::string> found = jsonGet(stored.response, *path);
+        if (!found) {
+            return { ResultType::Code::PathNotFound };
+        }
+        return { ResultType::Code::Success, std::move(*found), 1 };
+    }
+
+    ResultType ZestDB::jset(const std::string& key, std::string_view pointer, const std::string* value) {
+        const auto path = parseJsonPointer(pointer);
+        if (!path || (!value && path->empty())) {
+            return { ResultType::Code::InvalidPointer };
+        }
+        if (value && !json::accept(*value)) {
+            return { ResultType::Code::JsonOnly };
+        }
+        if (!this->validateKey(key)) {
+            return { ResultType::Code::InvalidKey };
+        }
+        while (true) {
+            ResultType stored = this->shardManager->peek(key);
+            if (stored.code != ResultType::Code::Success) {
+                return stored;
+            }
+            if (!json::accept(stored.response)) {
+                return { ResultType::Code::NotJson };
+            }
+            const std::optional<std::string> updated = value ? jsonSet(stored.response, *path, *value) : jsonRemove(stored.response, *path);
+            if (!updated) {
+                return { ResultType::Code::PathNotFound };
+            }
+            ResultType result = this->cas(key, stored.response, *updated);
+            if (result.code != ResultType::Code::ValueMismatch) {
+                return result;
+            }
+        }
     }
 
     ResultType ZestDB::checkWrite(const std::string& key, const std::string& value) const {

@@ -64,6 +64,9 @@ While a file is being loaded, it may only call `register_function` and `register
 | `zest.setnx(key, value [, ttl])` | `true` if the key was created; `ttl` is a positive number of seconds |
 | `zest.cas(key, expected, value)` | `true` if the value was replaced |
 | `zest.delif(key, expected)` | `true` if the key held `expected` and was deleted |
+| `zest.jget(key, pointer)` | The JSON text at a [JSON Pointer](commands.md#json-fields), or `nil` if the key or the field does not exist |
+| `zest.jset(key, pointer, json)` | `true` if the field was replaced or added, `false` if the key or its parent does not exist |
+| `zest.jdel(key, pointer)` | `true` if the field was deleted |
 | `zest.getdel(key)` | The value of the deleted key, or `nil` if it did not exist |
 | `zest.getset(key, value [, ttl])` | The value it replaced, or `nil` if there was none; without `ttl`, the key has no TTL |
 | `zest.multi(commands)` | Apply several writes together, or none: the list of their results, or `nil` if a check failed (see [transactions](#transactions)) |
@@ -98,6 +101,7 @@ Triggers run for these commands:
 | --- | --- | --- |
 | `s`, `setex`, `setexat` | ✓ | ✓ |
 | `setnx`, `cas`, `getset` | ✓ | ✓ |
+| `jset`, `jdel` | ✓ (whole new document; may run again if another client changes the key meanwhile) | ✓ |
 | `del`, `delif`, `getdel` | ✓ | ✓ |
 | `setby` / `delby` | ✓ (once per row) | ✓ (once per row) |
 | `multi` | ✓ (once per write) | ✓ (once per write) |

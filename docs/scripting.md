@@ -115,7 +115,7 @@ Some behaviours to know:
 
 - **When several triggers match a write**, they run in the order they were registered. Each `before` trigger receives the value returned by the previous one.
 - **The value a `before` trigger returns is checked again** like any value: it must not be empty, must fit in `MaxValueSize`, and must be valid JSON when `jsonOnly` is enabled.
-- **`setby` / `delby` run per row only while at least one trigger is loaded.** They then write and log each key on its own, which is slower than without triggers.
+- **`setby` / `delby` write and log each key on its own while a trigger is loaded**, which is slower than one operation for all of them. They also do so once a replica or an observer has connected, and for a user limited to a key prefix.
 - **A trigger without `mode` and `pattern`** runs Lua on every write of its event.
 - **Each write made by a trigger is logged in the WAL** as its own effect. When the WAL is replayed after a crash, the triggers are not run again.
 - **An `after` trigger cannot undo the write.** If it fails, the command returns its error, but the write stays.

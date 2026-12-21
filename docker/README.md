@@ -10,7 +10,7 @@ ZestDB is a sharded key-value store written in C++20. Each of its 32 shards has 
 - Replication: a primary streams its writes to replicas, which catch up after a disconnection or get a full sync
 - Users with `read`, `write`, `admin` or `replica` roles, that can be limited to a key prefix, audit log of the admin commands, auth lockout, idle and auth timeouts
 - Zip archives with retention, and `restore`
-- HTTP stats server, with Prometheus metrics
+- HTTP stats server, with Prometheus metrics and health probes, and the lists of open connections and slow commands
 
 Source and full documentation: https://github.com/ZestDB-HQ/ZestDB
 
@@ -122,4 +122,4 @@ The replica gets a full sync on its first link, then streams the primary's write
 
 Each tag is published when a pull request is merged, once its tests passed on Linux and Windows.
 
-Docker Compose examples (an app, Prometheus and Grafana, replication, and all of them together) are in [`examples/`](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples).
+Docker Compose examples (an app, TLS, Prometheus and Grafana, replication, and most of them together) are in [`examples/`](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples).

@@ -14,7 +14,7 @@ ZestDB is a high-performance, disk-persistent key-value store written in modern 
 - **Lua scripting**: functions called in one round trip and triggers that validate, transform or react to writes, in a sandbox with instruction and memory limits.
 - **Network server**: asynchronous TCP with batched commands, optional TLS, per-user roles (`read`, `write`, `admin`, `replica`) and key prefixes, an audit log of the admin commands and an IP allow-list.
 - **Replication**: asynchronous primary → replicas streaming, with catch-up after a disconnection, full sync from an archive, and TLS with certificate checks.
-- **Operations**: hot-reloadable configuration, zip archives with restore, and live per-shard statistics over HTTP, as JSON and as Prometheus metrics.
+- **Operations**: hot-reloadable configuration, zip archives with restore, live per-shard statistics over HTTP, as JSON and as Prometheus metrics, health probes, and the lists of open connections and slow commands.
 
 ## Quick start
 
@@ -74,11 +74,11 @@ Also as a website with search: **<https://zestdb-hq.github.io/ZestDB/>**
 | [Network protocol](docs/protocol.md) | Framing, authentication, responses, replication and observe streams |
 | [Lua scripting](docs/scripting.md) | Functions, triggers, API ([examples](examples/lua-scripts/)) |
 | [Return codes](docs/return-codes.md) | Every response code |
-| [Operations](docs/operations.md) | Docker, archives, replication, monitoring, logging |
+| [Operations](docs/operations.md) | Docker, connections, archives, replication, slow commands, health checks, monitoring, audit log |
 | [Architecture](docs/architecture.md) | How the storage engine works |
 | [Building and testing](docs/building.md) | Dependencies, Windows build, tests, CI, branches |
 | [Benchmarks](docs/benchmarks.md) | Full results and how to run them |
-| [Examples](examples/) | Lua scripts, a FastAPI app, Prometheus and Grafana, replication, and a full shop with an admin panel |
+| [Examples](examples/) | One for each feature: Lua and Python scripts, a FastAPI app, TLS, replication, Prometheus and Grafana, and a full shop with an admin panel |
 
 ## License
 

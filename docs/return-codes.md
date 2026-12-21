@@ -69,7 +69,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | ---: | --- | --- |
 | 300 | `AuthFailed` | Wrong user or token, malformed `Authorization` line, or the user is locked out from this address after too many failures; the connection is closed. |
 | 301 | `PermissionDenied` | The user's role does not allow this command, or the key is outside the user's [`keyPrefix`](configuration.md#limiting-a-user-to-a-key-prefix). |
-| 302 | `SessionRevoked` | The user was deleted or its password changed (`user del`, `user passwd` or a `reload`); the connection is closed. |
+| 302 | `SessionRevoked` | The user was deleted or its password changed (`user del`, `user passwd` or a `reload`) while its batch was running; the connection is closed. |
 | 303 | `ReadOnly` | `readOnly` is enabled and the command writes. |
 | 304 | `RateLimited` | The user's `rateLimit` or `bandwidthLimit` is exceeded: the command was not run. Retry later (see [rate limits](configuration.md#rate-limits)). |
 | 305 | `UserExists` | `user add`: a user of that name already exists. |

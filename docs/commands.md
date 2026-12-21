@@ -58,7 +58,7 @@ Every command returns one JSON object with `code`, `response` and `affectedRows`
 | `slowlog clear` | Forget them; `affectedRows` is how many there were. |
 | `help` / `h` | Print command and usage help. |
 
-`script`, `user`, `clients`, `slowlog`, `scfg`, `reload`, `gcfg`, `save`, `restore`, `lsaves` and `flush` require the `admin` role; `call` and the commands that write require the `write` role (see [roles](configuration.md#users-and-roles)). A user can also be [limited to a key prefix](configuration.md#limiting-a-user-to-a-key-prefix). A replica refuses `call`, `restore` and every write from its clients with code `312` (see [replication](configuration.md#replication)). `useSSL`, the ports, the connection limits and the `replication` block can only be changed in `config.yaml`, followed by a restart.
+`script`, `user`, `clients`, `slowlog`, `scfg`, `reload`, `gcfg`, `save`, `restore`, `lsaves` and `flush` require the `admin` role; `call` and the commands that write require the `write` role (see [roles](configuration.md#users-and-roles)). A user can also be [limited to a key prefix](configuration.md#limiting-a-user-to-a-key-prefix). A replica refuses `call`, `restore` and every write from its clients with code `312` (see [replication](configuration.md#replication)). The paths, `useSSL`, the ports, the connection limits and the `replication` block can only be changed in `config.yaml`, followed by a restart.
 
 ## Values
 

@@ -17,6 +17,8 @@ Complete scripts for real cases are in [`examples/lua-scripts/`](https://github.
 | [`rate_limit.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/rate_limit.lua) | A counter with a TTL as a time window |
 | [`sessions.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/sessions.lua) | `zest.setnx`, `zest.expire` |
 | [`locks.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/locks.lua) | `zest.setnx` with a TTL, `zest.delif` |
+| [`tokens.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/tokens.lua) | `zest.getdel` for values used once, `zest.getset` |
+| [`profiles.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/profiles.lua) | `zest.jget`, `zest.jset` and `zest.jdel` on the fields of a JSON value |
 | [`maintenance.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/maintenance.lua) | `zest.keys`, `zest.count`, `zest.ttl`, `zest.persist`, `zest.multi`, varargs |
 | [`api.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/api.lua) | `zest.call` to reuse the functions of other scripts, `pcall` to release a lock when a call fails |
 

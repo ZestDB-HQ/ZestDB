@@ -1066,7 +1066,7 @@ public:
 };
 
 TEST_CASE_METHOD(ExamplesFixture, "every example script loads together with the others", "[scripts][examples]") {
-    REQUIRE(loadedCount == 10);
+    REQUIRE(loadedCount == 12);
 }
 
 TEST_CASE_METHOD(ExamplesFixture, "example getting_started", "[scripts][examples]") {
@@ -1192,6 +1192,38 @@ TEST_CASE_METHOD(ExamplesFixture, "example locks", "[scripts][examples]") {
     REQUIRE(call(R"(call lock_release "report" "worker-1")") == "released");
     REQUIRE(call(R"(call lock_release "report" "worker-1")") == "free");
     REQUIRE(call(R"(call lock_acquire "report" "worker-2" "300")") == "acquired");
+}
+
+TEST_CASE_METHOD(ExamplesFixture, "example tokens", "[scripts][examples]") {
+    REQUIRE(call(R"(call reset_request "f3a9" "alice" "900")") == "sent");
+    REQUIRE(db->execCmd(R"(call reset_request "f3a9" "bob" "900")").code == ResultType::Code::ScriptError);
+    REQUIRE(std::stoi(call("ttl reset:f3a9")) > 0);
+    REQUIRE(call(R"(call reset_password "f3a9" "hash")") == "alice");
+    REQUIRE(call("g password:alice") == "hash");
+    REQUIRE(db->execCmd(R"(call reset_password "f3a9" "other")").code == ResultType::Code::ScriptError);
+
+    REQUIRE(call(R"(call key_rotate "alice" "k1")").empty());
+    REQUIRE(call("ttl apikey:k1") == "-1");
+    REQUIRE(call(R"(call key_rotate "alice" "k2")") == "k1");
+    REQUIRE(call(R"(call key_owner "k2")") == "alice");
+    REQUIRE(call(R"(call key_owner "k1")") == "alice");
+    REQUIRE(std::stoi(call("ttl apikey:k1")) > 0);
+}
+
+TEST_CASE_METHOD(ExamplesFixture, "example profiles", "[scripts][examples]") {
+    REQUIRE(call(R"(call profile_create "ada" "Ada \"L\"")") == "created");
+    REQUIRE(call(R"(call profile_create "ada" "x")") == "exists already");
+    REQUIRE(call(R"(call profile_set "ada" "theme" "\"dark\"")") == "saved");
+    REQUIRE(call(R"(call profile_set "ada" "a/b~c" "[1]")") == "saved");
+    REQUIRE(call(R"(call profile_get "ada" "theme")") == "\"dark\"");
+    REQUIRE(call(R"(call profile_get "ada" "a/b~c")") == "[1]");
+    REQUIRE(call(R"(call profile_get "ada" "none")").empty());
+    REQUIRE(call(R"(call profile_tag "ada" "admin")") == "saved");
+    REQUIRE(call(R"(call profile_unset "ada" "theme")") == "removed");
+    REQUIRE(call(R"(call profile_unset "ada" "theme")") == "not set");
+    REQUIRE(call("g profile:ada") == R"({"name":"Ada \u0022L\u0022","settings":{"a/b~c":[1]},"tags":["admin"]})");
+    REQUIRE(db->execCmd(R"(call profile_set "bob" "theme" "1")").code == ResultType::Code::ScriptError);
+    REQUIRE(db->execCmd(R"(call profile_set "ada" "theme" "dark")").code == ResultType::Code::ScriptError);
 }
 
 TEST_CASE_METHOD(ExamplesFixture, "example api", "[scripts][examples]") {

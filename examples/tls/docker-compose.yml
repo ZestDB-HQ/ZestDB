@@ -1,0 +1,29 @@
+# ZestDB over TLS, with a self-signed certificate made at the first start. From this folder: docker compose up --build
+services:
+  certs:
+    build: ../..
+    image: benahmedadam/zestdb
+    user: root
+    entrypoint: ["sh", "-c"]
+    # key.pem is made readable by the server's user: for a local test only
+    command:
+      - >
+        [ -f /certs/key.pem ] || { openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj /CN=localhost
+        -addext subjectAltName=DNS:localhost,IP:127.0.0.1 -keyout /certs/key.pem -out /certs/cert.pem && chmod 644 /certs/*.pem; }
+    volumes:
+      - ./certs:/certs
+
+  zestdb:
+    image: benahmedadam/zestdb
+    depends_on:
+      certs: { condition: service_completed_successfully }
+    stdin_open: true # docker compose attach zestdb opens the REPL
+    tty: true
+    ports: ["7321:7321", "1237:1237"]
+    volumes:
+      - ./zestdb.yaml:/data/config.yaml:ro
+      - ./certs:/certs:ro
+      - zestdb-db:/data/db
+
+volumes:
+  zestdb-db:

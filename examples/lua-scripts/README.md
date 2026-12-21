@@ -12,6 +12,8 @@ Each file is a complete script you can load as is. Together they cover the whole
 | [`rate_limit.lua`](rate_limit.lua) | Limit an API key to N requests per minute |
 | [`sessions.lua`](sessions.lua) | Login sessions with a sliding expiration |
 | [`locks.lua`](locks.lua) | A lock shared between workers |
+| [`tokens.lua`](tokens.lua) | Password resets that work once, API keys replaced without a cut |
+| [`profiles.lua`](profiles.lua) | User profiles in JSON, changed one field at a time |
 | [`maintenance.lua`](maintenance.lua) | Purge, bulk expiration, inventory, copy and rename (in a transaction) |
 | [`api.lua`](api.lua) | API endpoints built from the other scripts with `zest.call`: session check, rate limit, a lock, then a transfer |
 

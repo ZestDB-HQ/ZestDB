@@ -1,0 +1,13 @@
+DbPath: /data/db
+ArchiveStoragePath: /data/archive
+NetworkValidation: '.*'
+AutoArchiveSaving: false
+
+useSSL: true # for the clients and for the HTTP port
+SSLCertPath: /certs/cert.pem
+SSLKeyPath: /certs/key.pem
+
+users:
+  - user: demo # demo/demo
+    role: write
+    tokenHash: 5a352900b94109dafa2942adf0d536ccc7fc9240cf47bba094b4e2266f67ccea

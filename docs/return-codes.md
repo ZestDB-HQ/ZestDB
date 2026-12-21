@@ -73,7 +73,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | 303 | `ReadOnly` | `readOnly` is enabled and the command writes. |
 | 304 | `RateLimited` | The user's `rateLimit` or `bandwidthLimit` is exceeded: the command was not run. Retry later (see [rate limits](configuration.md#rate-limits)). |
 | 305 | `UserExists` | `user add`: a user of that name already exists. |
-| 306 | `UserNotFound` | `user passwd`, `role` or `del`: no user of that name. |
+| 306 | `UserNotFound` | `user passwd`, `role`, `prefix` or `del`: no user of that name. |
 | 307 | `InvalidUserName` | `user add`: the name is empty, longer than 64 characters, or holds a `.`, a space, a quote or a backslash. |
 | 308 | `InvalidRole` | The role is not `read`, `write`, `admin` or `replica`, or it is `admin` or `replica` for a user that has a `keyPrefix`. |
 | 309 | `LastAdmin` | `user del` or `user role` would leave no admin. |

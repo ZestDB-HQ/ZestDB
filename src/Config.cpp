@@ -169,6 +169,49 @@ namespace Zest {
         }
     }
 
+    /// `value` on one line of YAML.
+    static std::string yamlScalar(const fkyaml::node& value) {
+        if (value.is_sequence() || value.is_mapping()) {
+            return value.is_sequence() ? "[]" : "{}"; // only called for the empty ones
+        }
+        if (value.is_string()) {
+            const auto text = value.get_value<std::string>();
+            if (text.starts_with('-') || !std::ranges::all_of(text, [](unsigned char c) { return std::isalnum(c) || c == '_' || c == '.' || c == '/' || c == '-'; })) {
+                return json(text).dump(-1, ' ', false, json::error_handler_t::replace); // a JSON string is a YAML one too
+            }
+        }
+        std::string text = fkyaml::node::serialize(value);
+        text.erase(text.find_last_not_of('\n') + 1);
+        return text;
+    }
+
+    /// Appends `node`, a mapping or a sequence, to `out`. The library's own serializer writes strings such as `app1:` or
+    /// `[::1]:7321` without quotes, and they are then read back as something else.
+    static void writeYaml(std::string& out, const fkyaml::node& node, size_t indent = 0) {
+        const auto isBlock = [](const fkyaml::node& value) { return (value.is_sequence() || value.is_mapping()) && !value.empty(); };
+        if (node.is_mapping()) {
+            for (const auto& [key, value] : node.as_map()) {
+                out += std::string(indent, ' ') + yamlScalar(key) + ":";
+                if (isBlock(value)) {
+                    out += '\n';
+                    writeYaml(out, value, indent + 2);
+                } else {
+                    out += " " + yamlScalar(value) + "\n";
+                }
+            }
+            return;
+        }
+        for (const auto& item : node.as_seq()) {
+            std::string text = yamlScalar(item) + "\n";
+            if (isBlock(item)) {
+                text.clear();
+                writeYaml(text, item, indent + 2);
+                text.erase(0, indent + 2); // its first line follows the dash
+            }
+            out += std::string(indent, ' ') + "- " + text;
+        }
+    }
+
     /// A name usable in `Authorization: <user>.<token>`: 1 to 64 printable characters, without `.` (it ends the name
     /// in that line), spaces, quotes or backslashes.
     static bool validUserName(const std::string& name) {
@@ -407,12 +450,12 @@ namespace Zest {
         return { ResultType::Code::Success, "", 1 };
     }
 
-    ResultType ZestDB::addUser(const std::string& name, const std::string& password, const std::string& role) {
+    ResultType ZestDB::addUser(const std::string& name, const std::string& password, const std::string& role, const std::string& keyPrefix) {
         if (!validUserName(name)) {
             return { ResultType::Code::InvalidUserName };
         }
         const std::optional<Role> parsed = role.empty() ? std::optional<Role>(Role::Write) : parseRole(role);
-        if (!parsed) {
+        if (!parsed || (!keyPrefix.empty() && !allowsPrefix(*parsed))) {
             return { ResultType::Code::InvalidRole };
         }
         return this->changeUsers(name, false, [&](auto& list) -> ResultType {
@@ -420,7 +463,7 @@ namespace Zest {
                 return { ResultType::Code::UserExists };
             }
             // A new user has no limit of its own: the top-level ones apply, as for a user of config.yaml
-            list[name] = { sha256(sha256(name + password)), *parsed, this->settings.defaultLimits };
+            list[name] = { sha256(sha256(name + password)), *parsed, this->settings.defaultLimits, keyPrefix };
             return { ResultType::Code::Success };
         });
     }
@@ -453,6 +496,20 @@ namespace Zest {
                 return { ResultType::Code::InvalidRole };
             }
             it->second.role = *parsed;
+            return { ResultType::Code::Success };
+        });
+    }
+
+    ResultType ZestDB::setUserPrefix(const std::string& name, const std::string& keyPrefix) {
+        return this->changeUsers(name, true, [&](auto& list) -> ResultType {
+            auto it = list.find(name);
+            if (it == list.end()) {
+                return { ResultType::Code::UserNotFound };
+            }
+            if (!allowsPrefix(it->second.role)) {
+                return { ResultType::Code::InvalidRole };
+            }
+            it->second.keyPrefix = keyPrefix;
             return { ResultType::Code::Success };
         });
     }
@@ -530,6 +587,10 @@ namespace Zest {
                     kept.as_map().erase(fkyaml::node("password"));
                     kept["role"] = std::string(roleName(it->second.role));
                     kept["tokenHash"] = it->second.tokenHash;
+                    kept.as_map().erase(fkyaml::node("keyPrefix"));
+                    if (!it->second.keyPrefix.empty()) {
+                        kept["keyPrefix"] = it->second.keyPrefix;
+                    }
                     list.as_seq().push_back(std::move(kept));
                 }
             }
@@ -545,13 +606,18 @@ namespace Zest {
                 entry["user"] = name;
                 entry["role"] = std::string(roleName(updated.at(name).role));
                 entry["tokenHash"] = updated.at(name).tokenHash;
+                if (!updated.at(name).keyPrefix.empty()) {
+                    entry["keyPrefix"] = updated.at(name).keyPrefix;
+                }
                 list.as_seq().push_back(std::move(entry));
             }
             node["users"] = std::move(list);
 
             {
+                std::string yaml;
+                writeYaml(yaml, node);
                 std::ofstream out(tmpPath, std::ios::trunc);
-                out << node;
+                out << yaml;
                 if (!out.good()) {
                     throw std::runtime_error("cannot write " + tmpPath.string());
                 }
@@ -603,8 +669,10 @@ namespace Zest {
         node["AuthTimeout"] = this->settings.AuthTimeout;
         node["IdleTimeout"] = this->settings.IdleTimeout;
 
+        std::string yaml;
+        writeYaml(yaml, node);
         std::ofstream outFile(configPath);
-        outFile << node;
+        outFile << yaml;
         outFile.close();
 
         ZestLog(LogLevel::Info, "Configuration saved to config.yaml");

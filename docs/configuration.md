@@ -75,8 +75,8 @@ users:
 - **Scripts:** a function run with `call` keeps the limit of its caller, so `zest.get` on another key raises an error. The triggers have no limit: they are the rules of the database, and an audit trigger can write its own keys. Do not let a trigger copy other users' data under the prefix.
 - **End the prefix with a separator**, as in `app1:`. With `app1`, the user would also reach `app10:...`.
 - **What stays shared:** memory, disk, CPU and the settings. Give each user a [rate limit](#rate-limits) if one must not slow the others down. The HTTP port (`WebPort`) has no login and shows the statistics of the whole server: do not open it to these users.
-- The prefix is set in `config.yaml` only, then `reload`. A reload that changes it closes the user's connections. `user ls` shows it, and the other `user` commands keep it.
-- The `admin` and `replica` roles cannot have one: the server refuses to start, and `user role` answers `308`.
+- To set it without editing the file: `user prefix app1 app1:`, or `user add app1 "<password>" write app1:` for a new user. `user prefix app1` alone lifts the limit. A change closes the user's connections, as does a `reload` that changes it. `user ls` shows it.
+- The `admin` and `replica` roles cannot have one: the server refuses to start, and the `user` commands answer `308`.
 
 `tokenHash` is `sha256(token)`, where the token is `sha256(user+password)` (the value the client sends, see [authentication](protocol.md#authentication)). `config.yaml` only stores a hash of the token, so a leaked config does not grant access. To compute it:
 ```bash
@@ -89,19 +89,20 @@ A plaintext `password` field is still accepted but deprecated.
 The `user` commands (admin role) change the users without a restart, and write them to `config.yaml`:
 
 ```
-user add carol "s3cret" read      # role: read, write (default), admin or replica
+user add carol "s3cret" read      # role: read, write (default), admin or replica, then an optional key prefix
 user passwd carol "n3w-s3cret"
 user role carol write
+user prefix carol shop:           # only the keys that start with shop: (without a prefix: every key)
 user del carol
 user ls                           # [{"role":"write","user":"carol"}, ...]
 ```
 
 - The password is sent in clear, as a quoted value, and only its hash is kept: enable `useSSL` outside a trusted network. These commands are not written to the WAL.
 - A name has 1 to 64 printable characters, without `.` (it ends the name in the `Authorization` line), spaces, quotes or backslashes.
-- `user del` and `user passwd` close the user's open connections: an idle one at once; a busy one finishes its current command, answers `302` (`SessionRevoked`) to the rest of its batch, then closes. `user role` closes nothing: the new role applies from the next command. A `reload` that removes a user or changes its `tokenHash` closes its connections the same way.
+- `user del`, `user passwd` and `user prefix` close the user's open connections: an idle one at once; a busy one finishes its current command, answers `302` (`SessionRevoked`) to the rest of its batch, then closes. `user role` closes nothing: the new role applies from the next command. A `reload` that removes a user or changes its `tokenHash` closes its connections the same way.
 - The last admin cannot be deleted or lose the role (code `309`): the REPL stays admin, but remote administration would be lost.
 - `config.yaml` is rewritten through a temporary file and a rename. Each entry keeps its other fields (its rate limits and `keyPrefix`), a `password` field is replaced by the `tokenHash`, and new users are added at the end. Comments in the file are not kept.
-- A new user has no limit of its own: the top-level rate limits apply, and it reaches every key until you give it a [`keyPrefix`](#limiting-a-user-to-a-key-prefix).
+- A new user has no limit of its own: the top-level rate limits apply, and it reaches every key unless `user add` gives it a [prefix](#limiting-a-user-to-a-key-prefix).
 
 ## Replication
 

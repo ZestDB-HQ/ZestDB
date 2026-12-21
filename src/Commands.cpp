@@ -898,21 +898,24 @@ namespace Zest {
         if (sub == "ls" && words.size() == 2) {
             return this->listUsers();
         }
-        if (sub != "add" && sub != "passwd" && sub != "role" && sub != "del") {
+        if (sub != "add" && sub != "passwd" && sub != "role" && sub != "prefix" && sub != "del") {
             return { ResultType::Code::UnknownCommand };
         }
-        if (words.size() < 3 || (sub != "del" && words.size() < 4)) {
+        if (words.size() < 3 || (sub != "del" && sub != "prefix" && words.size() < 4)) {
             return { ResultType::Code::MissingArguments };
         }
         const std::string name(words[2]);
         if (sub == "del") {
             return words.size() == 3 ? this->deleteUser(name) : ResultType{ ResultType::Code::InvalidUserName };
         }
+        if (sub == "prefix") {
+            return words.size() <= 4 ? this->setUserPrefix(name, words.size() == 4 ? std::string(words[3]) : "") : ResultType{ ResultType::Code::InvalidUserName };
+        }
         if (sub == "role") {
             return words.size() == 4 ? this->setUserRole(name, std::string(words[3])) : ResultType{ ResultType::Code::InvalidRole };
         }
 
-        // add / passwd: a quoted password, then for add an optional role
+        // add / passwd: a quoted password, then for add an optional role and an optional key prefix
         auto pos = static_cast<size_t>(words[3].data() - sv.data());
         std::string password;
         if (!readQuoted(sv, pos, password)) {
@@ -927,7 +930,13 @@ namespace Zest {
         if (sub == "passwd") {
             return rest.empty() ? this->setUserPassword(name, password) : ResultType{ ResultType::Code::InvalidValueFormat };
         }
-        return this->addUser(name, password, std::string(rest));
+        const size_t roleEnd = std::min(rest.find_first_of(" \t"), rest.size());
+        const size_t prefixStart = std::min(rest.find_first_not_of(" \t", roleEnd), rest.size());
+        const std::string keyPrefix(rest.substr(prefixStart));
+        if (keyPrefix.find_first_of(" \t") != std::string::npos) {
+            return { ResultType::Code::InvalidValueFormat };
+        }
+        return this->addUser(name, password, std::string(rest.substr(0, roleEnd)), keyPrefix);
     }
 
     ResultType ZestDB::cmdInfo(Command& c) {
@@ -1239,7 +1248,8 @@ namespace Zest {
         oss << "restore <archive.zip>                  - Replace the database with an archive of ArchiveStoragePath" << "\n";
         oss << "lsaves                                 - List the archives of ArchiveStoragePath, oldest first" << "\n";
         oss << "info (or stats)                        - Number of keys, size on disk, cache hit ratio, last archive" << "\n";
-        oss << "user add <name> \"<password>\" [role]    - Create a user (role: read, write (default) or admin)" << "\n";
+        oss << "user add <name> \"<password>\" [role [prefix]] - Create a user (role: read, write (default) or admin), limited to a key prefix" << "\n";
+        oss << "user prefix <name> [<prefix>]          - Limit a user to the keys that start with a prefix, or lift the limit" << "\n";
         oss << "user passwd <name> \"<password>\"        - Change a password and close the user's connections" << "\n";
         oss << "user role <name> <role>                - Change the role of a user" << "\n";
         oss << "user del <name>                        - Delete a user and close its connections" << "\n";

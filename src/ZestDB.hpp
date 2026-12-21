@@ -139,11 +139,15 @@ namespace Zest {
         /// The archives of ArchiveStoragePath as a sorted JSON array.
         ResultType listSaves() const;
         /// `user add`: creates `name` with `password` and `roleName` (`write` when empty), in memory and in config.yaml.
-        ResultType addUser(const std::string& name, const std::string& password, const std::string& roleName);
+        /// With `keyPrefix`, the user only reaches the keys that start with it.
+        ResultType addUser(const std::string& name, const std::string& password, const std::string& roleName, const std::string& keyPrefix = "");
         /// `user passwd`: sets a new password and closes the user's open sessions.
         ResultType setUserPassword(const std::string& name, const std::string& password);
         /// `user role`: changes the role; open sessions get it from their next command.
         ResultType setUserRole(const std::string& name, const std::string& roleName);
+        /// `user prefix`: limits a user to the keys that start with `keyPrefix`, or lifts the limit when it is empty, and
+        /// closes the user's open sessions (an observer only checks its keys when it starts).
+        ResultType setUserPrefix(const std::string& name, const std::string& keyPrefix);
         /// `user del`: removes the user and closes its open sessions.
         ResultType deleteUser(const std::string& name);
         /// `user ls`: the users and their roles as a JSON array, sorted by name.

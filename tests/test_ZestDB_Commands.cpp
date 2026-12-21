@@ -1092,6 +1092,34 @@ TEST_CASE("keyPrefix is read from config.yaml and kept by the user commands", "[
         REQUIRE(db.execCmd("reload").code == ResultType::Code::Success); // from the file `user role` rewrote
         REQUIRE(rights(db)->keyPrefix == "app1:");
         REQUIRE(rights(db)->role == Role::Read);
+
+        // `user prefix` and `user add` write it to the file too
+        const auto listed = [&](const std::string& entry) {
+            REQUIRE(db.execCmd("reload").code == ResultType::Code::Success);
+            return db.execCmd("user ls").response.find(entry) != std::string::npos;
+        };
+        REQUIRE(db.execCmd("user prefix tenant b\"c#:").code == ResultType::Code::Success);
+        REQUIRE(listed(R"({"keyPrefix":"b\"c#:","role":"read","user":"tenant"})"));
+        REQUIRE(db.execCmd("user prefix tenant").code == ResultType::Code::Success);
+        REQUIRE(listed(R"({"role":"read","user":"tenant"})"));
+        REQUIRE(db.execCmd(R"(user add carol "c c" write  app2: )").code == ResultType::Code::Success);
+        REQUIRE(listed(R"({"keyPrefix":"app2:","role":"write","user":"carol"})"));
+        REQUIRE(db.rightsOf("carol", sha256(sha256("carolc c")))->keyPrefix == "app2:");
+        REQUIRE(db.execCmd(R"(user add dave "d")").code == ResultType::Code::Success);
+        REQUIRE(listed(R"({"role":"write","user":"dave"})"));
+        for (const auto& [cmd, code] : std::vector<std::pair<std::string, ResultType::Code>>{
+                 { "user prefix root app1:", ResultType::Code::InvalidRole },
+                 { "user prefix nobody app1:", ResultType::Code::UserNotFound },
+                 { "user prefix", ResultType::Code::MissingArguments },
+                 { "user prefix tenant a b", ResultType::Code::InvalidUserName },
+                 { R"(user add eve "e" admin app1:)", ResultType::Code::InvalidRole },
+                 { R"(user add eve "e" app1:)", ResultType::Code::InvalidRole },
+                 { R"(user add eve "e" write app1: x)", ResultType::Code::InvalidValueFormat },
+             }) {
+            INFO(cmd);
+            REQUIRE(db.execCmd(cmd).code == code);
+        }
+        REQUIRE_FALSE(listed("eve"));
     }
     for (const char* bad : { "keyPrefix: ''", "keyPrefix: 'a b'", "keyPrefix: 12", "keyPrefix:", "role: admin\n    keyPrefix: 'a:'", "role: replica\n    keyPrefix: 'a:'" }) {
         INFO(bad);

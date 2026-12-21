@@ -20,6 +20,7 @@
 #include <unordered_set>
 
 #include "IndexManager.hpp"
+#include "JsonPointer.hpp"
 #include "Logger.hpp"
 #include "lib/httplib.hpp"
 #include "lib/json.hpp"
@@ -195,6 +196,21 @@ namespace Zest {
             }
         });
 
+        // Two probes, as Kubernetes tells them apart: restarting a replica that lost its primary would not help it, but its
+        // reads get old, so it should stop receiving some
+        const auto probe = [this](httplib::Response& res, bool ready) {
+            const bool linked = !this->replicator || this->replicator->connected();
+            const bool ok = this->isRunning() && (linked || !ready);
+            json body = { { "status", ok ? "ok" : "unavailable" }, { "role", this->replicator ? "replica" : "primary" } };
+            if (this->replicator) {
+                body["connected"] = linked;
+            }
+            res.status = ok ? 200 : 503;
+            res.set_content(body.dump(), "application/json");
+        };
+        this->srv->Get("/health", [probe](const httplib::Request&, httplib::Response& res) { probe(res, false); });
+        this->srv->Get("/ready", [probe](const httplib::Request&, httplib::Response& res) { probe(res, true); });
+
         this->srv->Get("/metrics", [this](const httplib::Request&, httplib::Response& res) {
             try {
                 res.set_content(this->prometheusMetrics(), "text/plain; version=0.0.4; charset=utf-8");
@@ -239,6 +255,16 @@ namespace Zest {
 
     void ZestDB::boot() {
         this->settings = this->loadConfig(this->users);
+        this->slowLogThreshold = this->settings.SlowLogThreshold;
+        this->auditPath = this->settings.AuditLogPath;
+        if (!this->auditPath.empty()) {
+            if (this->auditPath.has_parent_path()) {
+                fs::create_directories(this->auditPath.parent_path());
+            }
+            if (!std::ofstream(this->auditPath, std::ios::app)) {
+                throw std::runtime_error("cannot write the audit log " + this->auditPath.string());
+            }
+        }
         this->replicationLog = std::make_unique<ReplicationLog>(this->settings.replication.historySize);
         // A new id for each run: the sequence numbers restart once the WAL was cleared, so a replica's position in the
         // previous run means nothing in this one
@@ -284,6 +310,13 @@ namespace Zest {
         return this->scriptEngine->call(name, args);
     }
 
+    ResultType::Code ZestDB::checkKey(std::string_view key) const {
+        if (!key.starts_with(ScriptEngine::callerPrefix())) {
+            return ResultType::Code::PermissionDenied;
+        }
+        return this->validateKey(key) ? ResultType::Code::Success : ResultType::Code::InvalidKey;
+    }
+
     bool ZestDB::validateKey(std::string_view key) const {
         if (key.size() > this->settings.MaxKeySize) {
             ZestLog(LogLevel::Error, std::format("ZestDB::validateKey - The key is too long ! MaxKeySize : {}", this->settings.MaxKeySize));
@@ -305,18 +338,67 @@ namespace Zest {
     }
 
     ResultType ZestDB::get(const std::string& key) {
-        if (!this->validateKey(key)) {
-            return { ResultType::Code::InvalidKey };
+        if (const ResultType::Code code = this->checkKey(key); code != ResultType::Code::Success) {
+            return { code };
         }
 
         return this->shardManager->get(key);
     }
 
     ResultType ZestDB::check(const std::string& key, const std::string* expected) {
-        if (!this->validateKey(key)) {
-            return { ResultType::Code::InvalidKey };
+        if (const ResultType::Code code = this->checkKey(key); code != ResultType::Code::Success) {
+            return { code };
         }
         return ShardManager::compare(this->shardManager->peek(key), expected);
+    }
+
+    ResultType ZestDB::jget(const std::string& key, std::string_view pointer) {
+        const auto path = parseJsonPointer(pointer);
+        if (!path) {
+            return { ResultType::Code::InvalidPointer };
+        }
+        ResultType stored = this->get(key);
+        if (stored.code != ResultType::Code::Success) {
+            return stored;
+        }
+        if (!json::accept(stored.response)) {
+            return { ResultType::Code::NotJson };
+        }
+        std::optional<std::string> found = jsonGet(stored.response, *path);
+        if (!found) {
+            return { ResultType::Code::PathNotFound };
+        }
+        return { ResultType::Code::Success, std::move(*found), 1 };
+    }
+
+    ResultType ZestDB::jset(const std::string& key, std::string_view pointer, const std::string* value) {
+        const auto path = parseJsonPointer(pointer);
+        if (!path || (!value && path->empty())) {
+            return { ResultType::Code::InvalidPointer };
+        }
+        if (value && !json::accept(*value)) {
+            return { ResultType::Code::JsonOnly };
+        }
+        if (const ResultType::Code code = this->checkKey(key); code != ResultType::Code::Success) {
+            return { code };
+        }
+        while (true) {
+            ResultType stored = this->shardManager->peek(key);
+            if (stored.code != ResultType::Code::Success) {
+                return stored;
+            }
+            if (!json::accept(stored.response)) {
+                return { ResultType::Code::NotJson };
+            }
+            const std::optional<std::string> updated = value ? jsonSet(stored.response, *path, *value) : jsonRemove(stored.response, *path);
+            if (!updated) {
+                return { ResultType::Code::PathNotFound };
+            }
+            ResultType result = this->cas(key, stored.response, *updated);
+            if (result.code != ResultType::Code::ValueMismatch) {
+                return result;
+            }
+        }
     }
 
     ResultType ZestDB::checkWrite(const std::string& key, const std::string& value) const {
@@ -326,8 +408,8 @@ namespace Zest {
             return { ResultType::Code::ReadOnly };
         }
 
-        if (enforce && !this->validateKey(key)) {
-            return { ResultType::Code::InvalidKey };
+        if (const ResultType::Code code = enforce ? this->checkKey(key) : ResultType::Code::Success; code != ResultType::Code::Success) {
+            return { code };
         }
 
         if (value.empty()) {
@@ -387,7 +469,7 @@ namespace Zest {
     }
 
     bool ZestDB::logsRows() const {
-        return this->scripted() || (!this->replaying.load() && this->replicationLog && this->replicationLog->active());
+        return this->scripted() || !ScriptEngine::callerPrefix().empty() || (!this->replaying.load() && this->replicationLog && this->replicationLog->active());
     }
 
     void ZestDB::newHistory() {
@@ -543,8 +625,8 @@ namespace Zest {
             return { ResultType::Code::ReadOnly };
         }
 
-        if (enforce && !this->validateKey(key)) {
-            return { ResultType::Code::InvalidKey };
+        if (const ResultType::Code code = enforce ? this->checkKey(key) : ResultType::Code::Success; code != ResultType::Code::Success) {
+            return { code };
         }
 
         std::unique_lock<std::mutex> order = this->shardManager->lockWrites(key);
@@ -553,8 +635,8 @@ namespace Zest {
     }
 
     ResultType ZestDB::getTTL(const std::string& key) {
-        if (!this->validateKey(key)) {
-            return { ResultType::Code::InvalidKey };
+        if (const ResultType::Code code = this->checkKey(key); code != ResultType::Code::Success) {
+            return { code };
         }
 
         return this->shardManager->getTTL(key);
@@ -567,8 +649,8 @@ namespace Zest {
             return { ResultType::Code::ReadOnly };
         }
 
-        if (enforce && !this->validateKey(key)) {
-            return { ResultType::Code::InvalidKey };
+        if (const ResultType::Code code = enforce ? this->checkKey(key) : ResultType::Code::Success; code != ResultType::Code::Success) {
+            return { code };
         }
         return { ResultType::Code::Success };
     }
@@ -623,8 +705,8 @@ namespace Zest {
                 check = this->checkWrite(op.key, op.value);
             } else if (isDel(op)) {
                 check = this->checkDel(op.key);
-            } else if (!this->validateKey(op.key)) {
-                check.code = ResultType::Code::InvalidKey;
+            } else {
+                check.code = this->checkKey(op.key);
             }
             if (check.code != ResultType::Code::Success) {
                 return stoppedAt(i, check);
@@ -675,6 +757,7 @@ namespace Zest {
     }
 
     ResultType ZestDB::getBy(ValidationRule& valid) {
+        valid.restrictTo(ScriptEngine::callerPrefix());
         return this->shardManager->getBy(valid);
     }
 
@@ -703,6 +786,7 @@ namespace Zest {
             }
         }
 
+        valid.restrictTo(ScriptEngine::callerPrefix());
         if (!perRow) {
             return this->shardManager->setBy(valid, value);
         }
@@ -722,6 +806,7 @@ namespace Zest {
             return { ResultType::Code::ReadOnly };
         }
 
+        valid.restrictTo(ScriptEngine::callerPrefix());
         if (!perRow) {
             return this->shardManager->delBy(valid);
         }
@@ -742,8 +827,8 @@ namespace Zest {
             return { ResultType::Code::ReadOnly };
         }
 
-        if (!this->validateKey(key)) {
-            return { ResultType::Code::InvalidKey };
+        if (const ResultType::Code code = this->checkKey(key); code != ResultType::Code::Success) {
+            return { code };
         }
 
         std::unique_lock<std::mutex> order = this->shardManager->lockWrites(key);
@@ -754,19 +839,23 @@ namespace Zest {
     }
 
     ResultType ZestDB::exists(const std::string& key) {
-        if (!this->validateKey(key)) {
-            return { ResultType::Code::InvalidKey };
+        if (const ResultType::Code code = this->checkKey(key); code != ResultType::Code::Success) {
+            return { code };
         }
 
         return this->shardManager->exists(key);
     }
 
     ResultType ZestDB::count(const ValidationRule& valid) {
-        return this->shardManager->count(valid);
+        ValidationRule reachable = valid;
+        reachable.restrictTo(ScriptEngine::callerPrefix());
+        return this->shardManager->count(reachable);
     }
 
     ResultType ZestDB::keys(const ValidationRule& valid) {
-        return this->shardManager->keys(valid);
+        ValidationRule reachable = valid;
+        reachable.restrictTo(ScriptEngine::callerPrefix());
+        return this->shardManager->keys(reachable);
     }
 
     bool ZestDB::appendToWAL(const std::string& key, const std::string& command) {

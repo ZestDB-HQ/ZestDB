@@ -169,10 +169,59 @@ namespace Zest {
         }
     }
 
+    /// `value` on one line of YAML.
+    static std::string yamlScalar(const fkyaml::node& value) {
+        if (value.is_sequence() || value.is_mapping()) {
+            return value.is_sequence() ? "[]" : "{}"; // only called for the empty ones
+        }
+        if (value.is_string()) {
+            const auto text = value.get_value<std::string>();
+            if (text.starts_with('-') || !std::ranges::all_of(text, [](unsigned char c) { return std::isalnum(c) || c == '_' || c == '.' || c == '/' || c == '-'; })) {
+                return json(text).dump(-1, ' ', false, json::error_handler_t::replace); // a JSON string is a YAML one too
+            }
+        }
+        std::string text = fkyaml::node::serialize(value);
+        text.erase(text.find_last_not_of('\n') + 1);
+        return text;
+    }
+
+    /// Appends `node`, a mapping or a sequence, to `out`. The library's own serializer writes strings such as `app1:` or
+    /// `[::1]:7321` without quotes, and they are then read back as something else.
+    static void writeYaml(std::string& out, const fkyaml::node& node, size_t indent = 0) {
+        const auto isBlock = [](const fkyaml::node& value) { return (value.is_sequence() || value.is_mapping()) && !value.empty(); };
+        if (node.is_mapping()) {
+            for (const auto& [key, value] : node.as_map()) {
+                out += std::string(indent, ' ') + yamlScalar(key) + ":";
+                if (isBlock(value)) {
+                    out += '\n';
+                    writeYaml(out, value, indent + 2);
+                } else {
+                    out += " " + yamlScalar(value) + "\n";
+                }
+            }
+            return;
+        }
+        for (const auto& item : node.as_seq()) {
+            std::string text = yamlScalar(item) + "\n";
+            if (isBlock(item)) {
+                text.clear();
+                writeYaml(text, item, indent + 2);
+                text.erase(0, indent + 2); // its first line follows the dash
+            }
+            out += std::string(indent, ' ') + "- " + text;
+        }
+    }
+
     /// A name usable in `Authorization: <user>.<token>`: 1 to 64 printable characters, without `.` (it ends the name
     /// in that line), spaces, quotes or backslashes.
     static bool validUserName(const std::string& name) {
         return !name.empty() && name.size() <= 64 && std::ranges::all_of(name, [](char c) { return c > ' ' && c < 127 && c != '.' && c != '"' && c != '\\'; });
+    }
+
+    /// Whether a user with `role` can be limited to a key prefix: an admin reaches everything anyway, by its scripts and
+    /// archives, and a replica needs every key.
+    static bool allowsPrefix(Role role) {
+        return role == Role::Read || role == Role::Write;
     }
 
     /// The number of admins in `users`.
@@ -233,6 +282,8 @@ namespace Zest {
             result.useSSL = getOr<bool>(node, "useSSL", defaults.useSSL);
             result.SSLCertPath = getOr<std::string>(node, "SSLCertPath", "");
             result.SSLKeyPath = getOr<std::string>(node, "SSLKeyPath", "");
+            result.AuditLogPath = getOr<std::string>(node, "AuditLogPath", "");
+            result.SlowLogThreshold = getOr<unsigned int>(node, "SlowLogThreshold", defaults.SlowLogThreshold);
 
             result.ArchiveStoragePath = getOr<std::string>(node, "ArchiveStoragePath", (current_path / "archive/").string());
             result.ArchiveCreationDelay = getOr<unsigned int>(node, "ArchiveCreationDelay", defaults.ArchiveCreationDelay);
@@ -273,6 +324,13 @@ namespace Zest {
                     if (!role) {
                         throw std::runtime_error(std::format("user {}: unknown role '{}' (use read, write, admin or replica)", username, roleName));
                     }
+                    const std::string keyPrefix = user_node.contains("keyPrefix") ? user_node["keyPrefix"].get_value<std::string>() : "";
+                    if (user_node.contains("keyPrefix") && (keyPrefix.empty() || keyPrefix.find_first_of(" \t\r\n") != std::string::npos)) {
+                        throw std::runtime_error(std::format("user {}: keyPrefix must be a non-empty string without spaces", username));
+                    }
+                    if (!keyPrefix.empty() && !allowsPrefix(*role)) {
+                        throw std::runtime_error(std::format("user {}: keyPrefix only applies to the read and write roles", username));
+                    }
                     std::string tokenHash = user_node.contains("tokenHash") ? user_node["tokenHash"].get_value<std::string>() : sha256(sha256(username + user_node["password"].get_value<std::string>()));
                     // Each limit the user does not set falls back to the top-level one, then to unlimited. The top-level
                     // burst goes with the top-level rateLimit: a user who sets a rateLimit without a burst gets a burst
@@ -281,7 +339,7 @@ namespace Zest {
                     const UserLimits& top = result.defaultLimits;
                     const std::optional<double> burst = own.burst ? own.burst : (own.rateLimit ? std::nullopt : top.burst);
                     const UserLimits limits{ own.rateLimit ? own.rateLimit : top.rateLimit, burst, own.bandwidthLimit ? own.bandwidthLimit : top.bandwidthLimit };
-                    parsedUsers[username] = { std::move(tokenHash), *role, limits };
+                    parsedUsers[username] = { std::move(tokenHash), *role, limits, keyPrefix };
                 }
             }
         } catch (const std::exception& e) {
@@ -322,7 +380,7 @@ namespace Zest {
             Settings s = this->loadConfig(newUsers);
 
             if (s.DbPath != oldSettings.DbPath || s.ArchiveStoragePath != oldSettings.ArchiveStoragePath || s.IndexPath != oldSettings.IndexPath || s.WalPath != oldSettings.WalPath || s.SSLCertPath != oldSettings.SSLCertPath ||
-                s.SSLKeyPath != oldSettings.SSLKeyPath) {
+                s.SSLKeyPath != oldSettings.SSLKeyPath || s.AuditLogPath != oldSettings.AuditLogPath) {
                 ZestLog(LogLevel::Error, "Cannot change path settings during "
                                          "hot-reload. Paths are immutable.");
                 return { ResultType::Code::ConfigNotReloadable };
@@ -335,13 +393,15 @@ namespace Zest {
             }
 
             this->settings = std::move(s);
+            this->slowLogThreshold = this->settings.SlowLogThreshold;
             std::vector<std::string> revoked;
             {
                 std::unique_lock<std::shared_mutex> usersLock(this->usersMtx);
-                // The sessions of a user that is gone, or whose password changed, are closed below
+                // The sessions of a user that is gone, or whose password or keys changed, are closed below: an observer
+                // only checks its keys when it starts
                 for (const auto& [name, user] : this->users) {
                     auto it = newUsers.find(name);
-                    if (it == newUsers.end() || it->second.tokenHash != user.tokenHash) {
+                    if (it == newUsers.end() || it->second.tokenHash != user.tokenHash || it->second.keyPrefix != user.keyPrefix) {
                         revoked.push_back(name);
                     }
                 }
@@ -384,7 +444,7 @@ namespace Zest {
         if (revoke) {
             {
                 std::lock_guard<std::mutex> lock(this->authFailuresMtx);
-                this->authFailures.erase(name);
+                std::erase_if(this->authFailures, [&name](const auto& entry) { return entry.first.first == name; });
             }
             if (this->socket) {
                 this->socket->revokeUser(name);
@@ -393,12 +453,12 @@ namespace Zest {
         return { ResultType::Code::Success, "", 1 };
     }
 
-    ResultType ZestDB::addUser(const std::string& name, const std::string& password, const std::string& role) {
+    ResultType ZestDB::addUser(const std::string& name, const std::string& password, const std::string& role, const std::string& keyPrefix) {
         if (!validUserName(name)) {
             return { ResultType::Code::InvalidUserName };
         }
         const std::optional<Role> parsed = role.empty() ? std::optional<Role>(Role::Write) : parseRole(role);
-        if (!parsed) {
+        if (!parsed || (!keyPrefix.empty() && !allowsPrefix(*parsed))) {
             return { ResultType::Code::InvalidRole };
         }
         return this->changeUsers(name, false, [&](auto& list) -> ResultType {
@@ -406,7 +466,7 @@ namespace Zest {
                 return { ResultType::Code::UserExists };
             }
             // A new user has no limit of its own: the top-level ones apply, as for a user of config.yaml
-            list[name] = { sha256(sha256(name + password)), *parsed, this->settings.defaultLimits };
+            list[name] = { sha256(sha256(name + password)), *parsed, this->settings.defaultLimits, keyPrefix };
             return { ResultType::Code::Success };
         });
     }
@@ -435,7 +495,24 @@ namespace Zest {
             if (it->second.role == Role::Admin && *parsed != Role::Admin && adminCount(list) == 1) {
                 return { ResultType::Code::LastAdmin };
             }
+            if (!it->second.keyPrefix.empty() && !allowsPrefix(*parsed)) {
+                return { ResultType::Code::InvalidRole };
+            }
             it->second.role = *parsed;
+            return { ResultType::Code::Success };
+        });
+    }
+
+    ResultType ZestDB::setUserPrefix(const std::string& name, const std::string& keyPrefix) {
+        return this->changeUsers(name, true, [&](auto& list) -> ResultType {
+            auto it = list.find(name);
+            if (it == list.end()) {
+                return { ResultType::Code::UserNotFound };
+            }
+            if (!allowsPrefix(it->second.role)) {
+                return { ResultType::Code::InvalidRole };
+            }
+            it->second.keyPrefix = keyPrefix;
             return { ResultType::Code::Success };
         });
     }
@@ -454,17 +531,38 @@ namespace Zest {
         });
     }
 
+    ResultType ZestDB::listClients() {
+        const std::vector<ClientInfo> open = this->socket ? this->socket->clients() : std::vector<ClientInfo>{};
+        const auto now = std::chrono::steady_clock::now();
+        json out = json::array();
+        for (const ClientInfo& client : open) {
+            out.push_back({ { "id", client.id },
+                            { "user", client.user.empty() ? json(nullptr) : json(client.user) },
+                            { "ip", client.ip },
+                            { "port", client.port },
+                            { "kind", client.kind },
+                            { "age", std::chrono::duration_cast<std::chrono::seconds>(now - client.since).count() } });
+        }
+        return { ResultType::Code::Success, out.dump(-1, ' ', false, json::error_handler_t::replace), static_cast<long long>(open.size()) };
+    }
+
+    ResultType ZestDB::closeClient(uint64_t id) {
+        if (!this->socket || !this->socket->closeClient(id)) {
+            return { ResultType::Code::ClientNotFound };
+        }
+        return { ResultType::Code::Success, "", 1 };
+    }
+
     ResultType ZestDB::listUsers() const {
         std::shared_lock<std::shared_mutex> lock(this->usersMtx);
-        std::vector<std::pair<std::string, Role>> sorted;
-        sorted.reserve(this->users.size());
-        for (const auto& [name, user] : this->users) {
-            sorted.emplace_back(name, user.role);
-        }
-        std::ranges::sort(sorted);
+        const std::map<std::string, UserEntry> sorted(this->users.begin(), this->users.end());
         json out = json::array();
-        for (const auto& [name, role] : sorted) {
-            out.push_back({ { "user", name }, { "role", roleName(role) } });
+        for (const auto& [name, user] : sorted) {
+            json entry = { { "user", name }, { "role", roleName(user.role) } };
+            if (!user.keyPrefix.empty()) {
+                entry["keyPrefix"] = user.keyPrefix;
+            }
+            out.push_back(std::move(entry));
         }
         return { ResultType::Code::Success, out.dump(-1, ' ', false, json::error_handler_t::replace), static_cast<long long>(sorted.size()) };
     }
@@ -492,6 +590,10 @@ namespace Zest {
                     kept.as_map().erase(fkyaml::node("password"));
                     kept["role"] = std::string(roleName(it->second.role));
                     kept["tokenHash"] = it->second.tokenHash;
+                    kept.as_map().erase(fkyaml::node("keyPrefix"));
+                    if (!it->second.keyPrefix.empty()) {
+                        kept["keyPrefix"] = it->second.keyPrefix;
+                    }
                     list.as_seq().push_back(std::move(kept));
                 }
             }
@@ -507,13 +609,18 @@ namespace Zest {
                 entry["user"] = name;
                 entry["role"] = std::string(roleName(updated.at(name).role));
                 entry["tokenHash"] = updated.at(name).tokenHash;
+                if (!updated.at(name).keyPrefix.empty()) {
+                    entry["keyPrefix"] = updated.at(name).keyPrefix;
+                }
                 list.as_seq().push_back(std::move(entry));
             }
             node["users"] = std::move(list);
 
             {
+                std::string yaml;
+                writeYaml(yaml, node);
                 std::ofstream out(tmpPath, std::ios::trunc);
-                out << node;
+                out << yaml;
                 if (!out.good()) {
                     throw std::runtime_error("cannot write " + tmpPath.string());
                 }
@@ -565,8 +672,10 @@ namespace Zest {
         node["AuthTimeout"] = this->settings.AuthTimeout;
         node["IdleTimeout"] = this->settings.IdleTimeout;
 
+        std::string yaml;
+        writeYaml(yaml, node);
         std::ofstream outFile(configPath);
-        outFile << node;
+        outFile << yaml;
         outFile.close();
 
         ZestLog(LogLevel::Info, "Configuration saved to config.yaml");
@@ -592,6 +701,8 @@ namespace Zest {
         j["useSSL"] = this->settings.useSSL;
         j["SSLCertPath"] = this->settings.SSLCertPath.string();
         j["SSLKeyPath"] = this->settings.SSLKeyPath.string();
+        j["AuditLogPath"] = this->settings.AuditLogPath.string();
+        j["SlowLogThreshold"] = this->settings.SlowLogThreshold;
         j["ArchiveCreationDelay"] = this->settings.ArchiveCreationDelay;
         j["AutoArchiveSaving"] = this->settings.AutoArchiveSaving;
         j["ArchiveRetention"] = this->settings.ArchiveRetention;

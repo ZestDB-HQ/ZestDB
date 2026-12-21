@@ -28,10 +28,11 @@ public:
 
     static constexpr int MAX_CONNECTIONS = 16;
 
-    void writeConfig(bool withAlice) {
+    void writeConfig(bool withAlice, const std::string& tenantPrefix = "app1:") {
         std::ofstream cfg(testDir / "config.yaml");
         cfg << "DbPath: " << (testDir / "db").string() << "\n";
         cfg << "MaxKeySize: 255\n";
+        cfg << "AuditLogPath: " << (testDir / "audit.log").string() << "\n";
         cfg << "DBPort: " << TEST_DB_PORT << "\n";
         cfg << "WebPort: 29522\n";
         cfg << "ArchiveStoragePath: " << (testDir / "archive").string() << "\n";
@@ -58,6 +59,9 @@ public:
         cfg << "  - user: narrow\n";
         cfg << "    password: n\n";
         cfg << "    bandwidthLimit: 1KB\n";
+        cfg << "  - user: tenant\n";
+        cfg << "    password: t\n";
+        cfg << "    keyPrefix: '" << tenantPrefix << "'\n";
         cfg << "  - user: repl\n";
         cfg << "    role: replica\n";
         cfg << "    password: p\n";
@@ -284,6 +288,41 @@ TEST_CASE_METHOD(SessionFixture, "Session locks a user out after repeated failed
 
     Client other;
     REQUIRE(login(other, "reader", "r").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+
+    // The lock holds for that address only
+    if (dualStackAvailable()) {
+        Client elsewhere("::1");
+        REQUIRE(login(elsewhere, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    }
+    Client stillLockedOut;
+    REQUIRE(login(stillLockedOut, "bob", "bob").find(codeOf(ResultType::Code::AuthFailed)) != std::string::npos);
+}
+
+TEST_CASE_METHOD(SessionFixture, "The lockout counts the failures by user and address", "[session][auth]") {
+    const auto fail = [&](const std::string& user, const std::string& ip, int times) {
+        for (int i = 0; i < times; i++) {
+            db->recordAuthResult(user, ip, false);
+        }
+    };
+    fail("bob", "10.0.0.1", 4);
+    REQUIRE(db->authAllowed("bob", "10.0.0.1"));
+    db->recordAuthResult("bob", "10.0.0.2", true); // a success elsewhere forgets nothing here
+    fail("bob", "10.0.0.1", 1);
+    REQUIRE_FALSE(db->authAllowed("bob", "10.0.0.1"));
+    REQUIRE(db->authAllowed("bob", "10.0.0.2"));
+    REQUIRE(db->authAllowed("reader", "10.0.0.1"));
+
+    // An IPv6 client may take any address of its /64: they count as one
+    for (int i = 1; i <= 5; i++) {
+        fail("bob", std::format("2001:db8:0:1::{}", i), 1);
+    }
+    REQUIRE_FALSE(db->authAllowed("bob", "2001:db8:0:1:ffff::9"));
+    REQUIRE(db->authAllowed("bob", "2001:db8:0:2::1"));
+
+    // A new password lifts the lock everywhere
+    REQUIRE(db->execCmd(R"(user passwd bob "new")").code == ResultType::Code::Success);
+    REQUIRE(db->authAllowed("bob", "10.0.0.1"));
+    REQUIRE(db->authAllowed("bob", "2001:db8:0:1::1"));
 }
 
 TEST_CASE("clientAddress unwraps IPv4-mapped addresses only", "[session][ipv6]") {
@@ -859,6 +898,141 @@ TEST_CASE_METHOD(SessionFixture, "An observer gets the writes of the matching ke
 
     // Not replicas: `info` must not count them as such
     REQUIRE(nlohmann::json::parse(db->execCmd("info").response)["replication"]["replicas"] == 0);
+}
+
+TEST_CASE_METHOD(SessionFixture, "A connection is limited to its user's prefix, observe included", "[session][prefix]") {
+    db->execCmd(R"(s app2:k "secret")");
+    Client c;
+    REQUIRE(login(c, "tenant", "t").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(c.send("g app2:k").find(codeOf(ResultType::Code::PermissionDenied)) != std::string::npos);
+    REQUIRE(c.send(R"(s app1:k "v")").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(c.send("keys").find(R"(["app1:k"])") != std::string::npos);
+
+    ReplicaClient observer;
+    REQUIRE(observer.request("Authorization: tenant." + sha256("tenantt")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(observer.request("observe re .*").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    db->execCmd("multi\nset app2:k \"secret2\"\nset app1:seen \"1\"\ndel app2:k");
+    db->execCmd("d app1:seen");
+    REQUIRE(observer.event()["key"] == "app1:seen");
+    const auto deleted = observer.event();
+    REQUIRE(deleted["event"] == "del");
+    REQUIRE(deleted["key"] == "app1:seen");
+
+    // New keys apply to every connection: those of the user are closed, the observer first of all
+    writeConfig(true, "app3:");
+    REQUIRE(db->execCmd("reload").code == ResultType::Code::Success);
+    REQUIRE(observer.closes());
+    Client again;
+    REQUIRE(login(again, "tenant", "t").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(again.send("g app1:k").find(codeOf(ResultType::Code::PermissionDenied)) != std::string::npos);
+    REQUIRE(again.send("g app3:k").find(codeOf(ResultType::Code::KeyNotFound)) != std::string::npos);
+}
+
+TEST_CASE_METHOD(SessionFixture, "The audit log names the user and the address", "[session][audit]") {
+    Client root;
+    login(root, "root", "r");
+    root.send("gcfg");
+    Client bob;
+    login(bob, "bob", "bob");
+    bob.send("clients");
+    std::ifstream in(testDir / "audit.log");
+    std::string first;
+    std::string second;
+    std::getline(in, first);
+    std::getline(in, second);
+    REQUIRE(first.ends_with(R"("user":"root","ip":"127.0.0.1","command":"gcfg","code":0})"));
+    REQUIRE(second.ends_with(R"("user":"bob","ip":"127.0.0.1","command":"clients","code":301})"));
+}
+
+TEST_CASE_METHOD(SessionFixture, "clients lists the connections and closes one", "[session][clients]") {
+    const auto list = [&] { return nlohmann::json::parse(db->execCmd("clients").response); };
+    const auto idOf = [&](const std::string& kind, const nlohmann::json& user) {
+        for (const auto& client : list()) {
+            if (client["kind"] == kind && client["user"] == user) {
+                return client["id"].get<uint64_t>();
+            }
+        }
+        return uint64_t{ 0 };
+    };
+    REQUIRE(list().empty());
+
+    Client root;
+    REQUIRE(login(root, "root", "r").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    ReplicaClient observer;
+    startObserving(observer, "sw k");
+    ReplicaClient replica;
+    REQUIRE(replica.request("Authorization: repl." + sha256("replp")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(replica.request("replicate - 0").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    Client anonymous;
+    for (int i = 0; i < 100 && list().size() < 4; i++) { // the server may not have accepted it yet
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+
+    REQUIRE(root.send("clients").find("\"user\":\"root\"") != std::string::npos);
+    const auto open = list();
+    REQUIRE(db->execCmd("clients").affectedRows == static_cast<long long>(open.size()));
+    REQUIRE(open.size() == 4);
+    REQUIRE(open[0]["ip"] == "127.0.0.1");
+    REQUIRE(open[0]["port"] > 0);
+    REQUIRE(open[0]["age"] >= 0);
+    REQUIRE(open[0]["id"] < open[1]["id"]);
+    REQUIRE(idOf("client", "root") > 0);
+    REQUIRE(idOf("client", nullptr) > 0);
+    REQUIRE(idOf("replica", "repl") > 0);
+
+    REQUIRE(root.send(std::format("clients kill {}", idOf("observer", "reader"))).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(observer.closes());
+    for (int i = 0; i < 100 && idOf("observer", "reader") != 0; i++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    REQUIRE(list().size() == 3);
+    REQUIRE(root.send("g k").find(codeOf(ResultType::Code::KeyNotFound)) != std::string::npos);
+    REQUIRE(db->execCmd(std::format("clients kill {}", idOf("client", "root"))).code == ResultType::Code::Success);
+    REQUIRE(root.send("g k").empty());
+
+    for (const auto& [cmd, code] : std::vector<std::pair<std::string, ResultType::Code>>{
+             { "clients kill 999999", ResultType::Code::ClientNotFound },
+             { "clients kill bob", ResultType::Code::ClientNotFound },
+             { "clients kill", ResultType::Code::MissingArguments },
+             { "clients close 1", ResultType::Code::UnknownCommand },
+         }) {
+        INFO(cmd);
+        REQUIRE(db->execCmd(cmd).code == code);
+    }
+    REQUIRE(db->execCmd("clients", Role::Write).code == ResultType::Code::PermissionDenied);
+}
+
+TEST_CASE_METHOD(SessionFixture, "Listing and closing connections while others come and go", "[session][clients]") {
+    std::atomic<bool> done{ false };
+    std::vector<std::thread> admins;
+    for (int t = 0; t < 2; t++) {
+        admins.emplace_back([&] {
+            Client admin;
+            login(admin, "root", "r");
+            while (!done) {
+                const auto reply = nlohmann::json::parse(admin.send("clients"), nullptr, false);
+                if (reply.is_discarded()) {
+                    return;
+                }
+                for (const auto& client : reply["response"]) {
+                    if (client["user"] == "bob") {
+                        admin.send(std::format("clients kill {}", client["id"].get<uint64_t>()));
+                    }
+                }
+            }
+        });
+    }
+    for (int i = 0; i < 60; i++) {
+        Client c;
+        login(c, "bob", "bob");
+        c.send("s k \"v\""); // may be cut at any point
+        c.send("g k");
+    }
+    done = true;
+    for (auto& admin : admins) {
+        admin.join();
+    }
+    REQUIRE(db->execCmd("g k").code == ResultType::Code::Success);
 }
 
 TEST_CASE_METHOD(SessionFixture, "An observer finds its key among thousands of other writes", "[session][observe]") {

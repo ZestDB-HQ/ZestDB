@@ -355,10 +355,10 @@ def admin_page(request: Request, user: SessionUser = Depends(require_admin)) -> 
                               .get_by(Match.PREFIX, "audit:").execute())
     all_orders = [{"key": k, **v, "status": statuses.get("status:" + suffix(k, "order:"), "?"),
                    "by": audit.get("audit:" + k, "?")} for k, v in sorted(found.items())]
-    config, saves, users, scripts, info = (db.pipeline().admin.get_config().admin.list_saves().admin.users()
-                                           .admin.scripts().info().execute())
+    config, saves, users, scripts, clients, slow, info = (db.pipeline().admin.get_config().admin.list_saves().admin.users()
+                                                          .admin.scripts().admin.clients().admin.slowlog().info().execute())
     return render(request, "admin.html", user, items=items, orders=all_orders, config=config, saves=list(reversed(saves)),
-                  users=users, scripts=dataclasses.asdict(scripts), info=info.raw, nodes=list(admins), now_ms=int(time.time() * 1000))
+                  users=users, clients=clients, slow=slow, scripts=dataclasses.asdict(scripts), info=info.raw, nodes=list(admins), now_ms=int(time.time() * 1000))
 
 
 @app.post("/admin/product")
@@ -446,12 +446,13 @@ def admin_db(action: str = Form(...), archive: str = Form(""), _: SessionUser = 
 
 @app.post("/admin/users")
 def admin_users(action: str = Form(...), name: str = Form(...), password: str = Form(""), role: str = Form("write"),
-                _: SessionUser = Depends(require_admin)) -> RedirectResponse:
+                prefix: str = Form(""), _: SessionUser = Depends(require_admin)) -> RedirectResponse:
     check(re.compile(r"[A-Za-z0-9_.-]{1,64}"), name, "user name")
     if role not in ("read", "write", "admin", "replica"):
         raise HTTPException(422, "invalid role")
     admin = admins["primary"].admin
-    commands = {"add": lambda: admin.user_add(name, password, role), "passwd": lambda: admin.user_passwd(name, password),
+    commands = {"add": lambda: admin.user_add(name, password, role, key_prefix=prefix or None),
+                "prefix": lambda: admin.user_prefix(name, prefix or None), "passwd": lambda: admin.user_passwd(name, password),
                 "role": lambda: admin.user_role(name, role), "del": lambda: admin.user_del(name)}
     if action not in commands:
         raise HTTPException(422, "unknown action")
@@ -460,6 +461,13 @@ def admin_users(action: str = Form(...), name: str = Form(...), password: str = 
     except ValueError as e:  # checked by the client before sending, an empty password for one
         return redirect("/admin", err=str(e))
     return redirect("/admin", msg=f"user {action} {name}: done")
+
+
+@app.post("/admin/clients")
+def admin_clients(id: int = Form(...), _: SessionUser = Depends(require_admin)) -> RedirectResponse:
+    if not admins["primary"].admin.clients_kill(id):
+        return redirect("/admin", err=f"Connection {id} is closed already")
+    return redirect("/admin", msg=f"Connection {id} closed")
 
 
 @app.post("/admin/script")

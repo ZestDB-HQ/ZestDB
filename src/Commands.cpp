@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -279,7 +280,7 @@ namespace Zest {
         return head == "observe" || head == "observe ";
     }
 
-    ResultType ZestDB::parseObserve(const std::string& command, Role role, Observer& out) const {
+    ResultType ZestDB::parseObserve(const std::string& command, Role role, Observer& out, const std::string& keyPrefix) const {
         if (role == Role::Replica) {
             return { ResultType::Code::PermissionDenied };
         }
@@ -292,6 +293,7 @@ namespace Zest {
             return { ResultType::Code::InvalidRegex };
         }
         out.rule = std::move(rule);
+        out.rule.restrictTo(keyPrefix);
         if (c.words.size() > 3) {
             const std::string event = c.words.size() == 5 && toLowerStr(c.words[3]) == "on" ? toLowerStr(c.words[4]) : "";
             if (event != "set" && event != "del") {
@@ -345,6 +347,9 @@ namespace Zest {
             { "cas", { &ZestDB::cmdCas, Access::Write, Locking::Shared } },
             { "delif", { &ZestDB::cmdDelif, Access::Write, Locking::Shared } },
             { "multi", { &ZestDB::cmdMulti, Access::Write, Locking::Shared } },
+            { "jget", { &ZestDB::cmdJson, Access::Read, Locking::Shared } },
+            { "jset", { &ZestDB::cmdJson, Access::Write, Locking::Shared } },
+            { "jdel", { &ZestDB::cmdJson, Access::Write, Locking::Shared } },
             { "check", { &ZestDB::cmdCheck, Access::Read, Locking::Shared } },
             { "getdel", { &ZestDB::cmdDel, Access::Write, Locking::Shared } },
             { "getset", { &ZestDB::cmdSet, Access::Write, Locking::Shared } },
@@ -360,6 +365,8 @@ namespace Zest {
             { "h", { &ZestDB::cmdHelp, Access::Read, Locking::Shared } },
             { "info", { &ZestDB::cmdInfo, Access::Read, Locking::Shared } },
             { "user", { &ZestDB::cmdUser, Access::Admin, Locking::Exclusive } },
+            { "slowlog", { &ZestDB::cmdSlowlog, Access::Admin, Locking::Shared } },
+            { "clients", { &ZestDB::cmdClients, Access::Admin, Locking::Shared } },
             { "f", { &ZestDB::cmdFlush, Access::Admin, Locking::None } },
             { "r", { &ZestDB::cmdReload, Access::Admin, Locking::Exclusive } },
             { "scfg", { &ZestDB::cmdSetConfig, Access::Admin, Locking::Exclusive } },
@@ -373,8 +380,50 @@ namespace Zest {
         return table;
     }
 
-    ResultType ZestDB::execCmd(const std::string& command, Role role, bool syncWal, const std::string& user) {
-        ScriptEngine::CallerScope caller(user, role);
+    std::string ZestDB::logEntry(const Command& c, const std::string& user, const std::string& ip, ResultType::Code code, std::optional<double> ms) {
+        const std::vector<std::string_view>& words = c.words;
+        const std::string sub = words.size() > 1 ? toLowerStr(words[1]) : "";
+        std::string text(c.line);
+        if (c.name == "script" && words.size() > 2) {
+            text = std::format("script {} {}", words[1], words[2]); // not the code
+        } else if (c.name == "user" && words.size() > 2 && sub != "role" && sub != "prefix" && sub != "del") {
+            // add, passwd or a mistyped one: no password may reach the log, however the command is written. What follows the
+            // password is only known to be a role and a prefix once the command succeeded.
+            text = std::format("user {} {}", words[1], words[2].starts_with('"') ? "***" : words[2]);
+            if (words.size() > 3) {
+                size_t pos = static_cast<size_t>(words[3].data() - c.line.data());
+                std::string password;
+                const bool known = code == ResultType::Code::Success && readQuoted(c.line, pos, password);
+                text += " \"***\"" + (known ? std::string(c.line.substr(pos)) : "");
+            }
+        }
+        if (text.size() > 500) {
+            text = text.substr(0, 500) + "...";
+        }
+        const auto now = std::chrono::floor<std::chrono::milliseconds>(std::chrono::system_clock::now());
+        nlohmann::ordered_json entry = {
+            { "time", std::format("{:%FT%TZ}", now) }, { "user", user.empty() ? json(nullptr) : json(user) }, { "ip", ip.empty() ? json(nullptr) : json(ip) }, { "command", text }, { "code", static_cast<int>(code) },
+        };
+        if (ms) {
+            entry["ms"] = std::round(*ms * 1000) / 1000;
+        }
+        return entry.dump(-1, ' ', false, json::error_handler_t::replace);
+    }
+
+    void ZestDB::audit(const Command& c, const std::string& user, const std::string& ip, ResultType::Code code) {
+        const std::string entry = logEntry(c, user, ip, code);
+        // Opened for each line, so the file can be moved or rotated while the server runs
+        std::lock_guard<std::mutex> lock(this->auditMtx);
+        std::ofstream out(this->auditPath, std::ios::app);
+        out << entry << '\n';
+        if (!out.flush()) {
+            ZestLog(LogLevel::Error, std::format("Cannot write the audit log {}: {}", this->auditPath.string(), entry));
+        }
+    }
+
+    ResultType ZestDB::execCmd(const std::string& command, Role role, bool syncWal, const std::string& user, const std::string& keyPrefix, const std::string& ip) {
+        const auto start = std::chrono::steady_clock::now();
+        ScriptEngine::CallerScope caller(user, role, keyPrefix);
         Command cmd;
         if (!parseCommand(command, cmd)) {
             return { ResultType::Code::NoCommand };
@@ -385,7 +434,15 @@ namespace Zest {
             return { ResultType::Code::UnknownCommand };
         }
         const CommandSpec& spec = it->second;
+        const bool audited = spec.access == Access::Admin && !this->auditPath.empty();
         if (role == Role::Replica || (spec.access == Access::Write && role == Role::Read) || (spec.access == Access::Admin && role != Role::Admin)) {
+            if (audited) {
+                this->audit(cmd, user, ip, ResultType::Code::PermissionDenied);
+            }
+            return { ResultType::Code::PermissionDenied };
+        }
+        // The size and activity of the whole instance are not the business of a user limited to some keys
+        if (!keyPrefix.empty() && cmd.name == "info") {
             return { ResultType::Code::PermissionDenied };
         }
         // A replica takes its data from its primary only; `replicator` is set before any client connects
@@ -417,7 +474,18 @@ namespace Zest {
         }
         cmd.rowsLogged = setOrDelBy && !loggedAsOne;
 
-        ResultType result = (this->*spec.handler)(cmd);
+        ResultType result = { ResultType::Code::InternalError };
+        try {
+            result = (this->*spec.handler)(cmd);
+        } catch (...) {
+            if (audited) {
+                this->audit(cmd, user, ip, ResultType::Code::InternalError);
+            }
+            throw;
+        }
+        if (audited) {
+            this->audit(cmd, user, ip, result.code);
+        }
 
         if (!this->replaying.load() && spec.access == Access::Write) {
             bool walOk = true;
@@ -433,6 +501,15 @@ namespace Zest {
             }
         }
 
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        if (const unsigned int threshold = this->slowLogThreshold; threshold > 0 && ms >= threshold && !this->unchecked()) {
+            std::string entry = logEntry(cmd, user, ip, result.code, ms);
+            std::lock_guard<std::mutex> lock(this->slowLogMtx);
+            this->slowLog.push_front(std::move(entry));
+            if (this->slowLog.size() > SLOW_LOG_SIZE) {
+                this->slowLog.pop_back();
+            }
+        }
         return result;
     }
 
@@ -562,6 +639,36 @@ namespace Zest {
             return { ResultType::Code::InvalidValueFormat };
         }
         return this->del(std::string(words[1]), &expected);
+    }
+
+    ResultType ZestDB::cmdJson(Command& c) {
+        const std::vector<std::string_view>& words = c.words;
+        const std::string_view sv = c.line;
+        if (words.size() < 2) {
+            return { ResultType::Code::MissingKey };
+        }
+        if (words.size() < 3) {
+            return { ResultType::Code::MissingArguments };
+        }
+        // A pointer may be quoted, for a field name with a space or for the whole document
+        std::string pointer(words[2]);
+        size_t pos = static_cast<size_t>(words[2].data() - sv.data()) + pointer.size();
+        if (pointer.starts_with('"')) {
+            pos -= pointer.size();
+            if (!readQuoted(sv, pos, pointer)) {
+                return { ResultType::Code::InvalidValueFormat };
+            }
+        }
+        const std::string key(words[1]);
+        const bool set = c.name == "jset";
+        if (set && onlySpacesFrom(sv, pos)) {
+            return { ResultType::Code::MissingValue };
+        }
+        std::string value;
+        if ((set && !readQuoted(sv, pos, value)) || !onlySpacesFrom(sv, pos)) {
+            return { ResultType::Code::InvalidValueFormat };
+        }
+        return c.name == "jget" ? this->jget(key, pointer) : this->jset(key, pointer, set ? &value : nullptr);
     }
 
     ResultType ZestDB::cmdCheck(Command& c) {
@@ -834,6 +941,38 @@ namespace Zest {
         return result;
     }
 
+    ResultType ZestDB::cmdSlowlog(Command& c) {
+        std::lock_guard<std::mutex> lock(this->slowLogMtx);
+        const auto count = static_cast<long long>(this->slowLog.size());
+        if (c.words.size() == 1) {
+            std::string all;
+            for (const std::string& entry : this->slowLog) {
+                all += (all.empty() ? "[" : ",") + entry;
+            }
+            return { ResultType::Code::Success, all.empty() ? "[]" : all + "]", count };
+        }
+        if (c.words.size() != 2 || toLowerStr(c.words[1]) != "clear") {
+            return { ResultType::Code::UnknownCommand };
+        }
+        this->slowLog.clear();
+        return { ResultType::Code::Success, "", count };
+    }
+
+    ResultType ZestDB::cmdClients(Command& c) {
+        const std::vector<std::string_view>& words = c.words;
+        if (words.size() == 1) {
+            return this->listClients();
+        }
+        if (toLowerStr(words[1]) != "kill") {
+            return { ResultType::Code::UnknownCommand };
+        }
+        if (words.size() != 3) {
+            return { ResultType::Code::MissingArguments };
+        }
+        uint64_t id = 0;
+        return parseNumber(words[2], id) ? this->closeClient(id) : ResultType{ ResultType::Code::ClientNotFound };
+    }
+
     ResultType ZestDB::cmdUser(Command& c) {
         const std::vector<std::string_view>& words = c.words;
         const std::string_view sv = c.line;
@@ -844,21 +983,24 @@ namespace Zest {
         if (sub == "ls" && words.size() == 2) {
             return this->listUsers();
         }
-        if (sub != "add" && sub != "passwd" && sub != "role" && sub != "del") {
+        if (sub != "add" && sub != "passwd" && sub != "role" && sub != "prefix" && sub != "del") {
             return { ResultType::Code::UnknownCommand };
         }
-        if (words.size() < 3 || (sub != "del" && words.size() < 4)) {
+        if (words.size() < 3 || (sub != "del" && sub != "prefix" && words.size() < 4)) {
             return { ResultType::Code::MissingArguments };
         }
         const std::string name(words[2]);
         if (sub == "del") {
             return words.size() == 3 ? this->deleteUser(name) : ResultType{ ResultType::Code::InvalidUserName };
         }
+        if (sub == "prefix") {
+            return words.size() <= 4 ? this->setUserPrefix(name, words.size() == 4 ? std::string(words[3]) : "") : ResultType{ ResultType::Code::InvalidUserName };
+        }
         if (sub == "role") {
             return words.size() == 4 ? this->setUserRole(name, std::string(words[3])) : ResultType{ ResultType::Code::InvalidRole };
         }
 
-        // add / passwd: a quoted password, then for add an optional role
+        // add / passwd: a quoted password, then for add an optional role and an optional key prefix
         auto pos = static_cast<size_t>(words[3].data() - sv.data());
         std::string password;
         if (!readQuoted(sv, pos, password)) {
@@ -873,7 +1015,13 @@ namespace Zest {
         if (sub == "passwd") {
             return rest.empty() ? this->setUserPassword(name, password) : ResultType{ ResultType::Code::InvalidValueFormat };
         }
-        return this->addUser(name, password, std::string(rest));
+        const size_t roleEnd = std::min(rest.find_first_of(" \t"), rest.size());
+        const size_t prefixStart = std::min(rest.find_first_not_of(" \t", roleEnd), rest.size());
+        const std::string keyPrefix(rest.substr(prefixStart));
+        if (keyPrefix.find_first_of(" \t") != std::string::npos) {
+            return { ResultType::Code::InvalidValueFormat };
+        }
+        return this->addUser(name, password, std::string(rest.substr(0, roleEnd)), keyPrefix);
     }
 
     ResultType ZestDB::cmdInfo(Command& c) {
@@ -1150,6 +1298,9 @@ namespace Zest {
         oss << "decr <key> [n]                         - Subtract n (default 1) from an integer value" << "\n";
         oss << "cas <key> \"<expected>\" \"<new>\"         - Replace the value only if it equals <expected>" << "\n";
         oss << "setnx <key> \"<value>\" [ex <seconds>]   - Set the value only if the key does not exist, with an optional TTL" << "\n";
+        oss << "jget <key> <pointer>                   - Part of a JSON value, by JSON Pointer (/address/city, /tags/0)" << "\n";
+        oss << "jset <key> <pointer> \"<json>\"          - Replace or add a part of a JSON value (/tags/- appends)" << "\n";
+        oss << "jdel <key> <pointer>                   - Delete a part of a JSON value" << "\n";
         oss << "check <key> \"<expected>\"               - Succeed only if the value equals <expected>" << "\n";
         oss << "check <key> absent                     - Succeed only if the key does not exist" << "\n";
         oss << "multi, then one command per line       - Apply every set, setex, getset, del and getdel together, or none if a check fails" << "\n";
@@ -1182,11 +1333,15 @@ namespace Zest {
         oss << "restore <archive.zip>                  - Replace the database with an archive of ArchiveStoragePath" << "\n";
         oss << "lsaves                                 - List the archives of ArchiveStoragePath, oldest first" << "\n";
         oss << "info (or stats)                        - Number of keys, size on disk, cache hit ratio, last archive" << "\n";
-        oss << "user add <name> \"<password>\" [role]    - Create a user (role: read, write (default) or admin)" << "\n";
+        oss << "user add <name> \"<password>\" [role [prefix]] - Create a user (role: read, write (default) or admin), limited to a key prefix" << "\n";
+        oss << "user prefix <name> [<prefix>]          - Limit a user to the keys that start with a prefix, or lift the limit" << "\n";
         oss << "user passwd <name> \"<password>\"        - Change a password and close the user's connections" << "\n";
         oss << "user role <name> <role>                - Change the role of a user" << "\n";
         oss << "user del <name>                        - Delete a user and close its connections" << "\n";
         oss << "user ls                                - List the users and their roles" << "\n";
+        oss << "slowlog [clear]                        - List (or forget) the latest slow commands" << "\n";
+        oss << "clients                                - List the open connections (id, user, address, age, kind)" << "\n";
+        oss << "clients kill <id>                      - Close a connection" << "\n";
         oss << "script load <name> \"<lua code>\"        - Save a Lua script and register its functions and triggers" << "\n";
         oss << "script del <name>                      - Remove a script with its functions and triggers" << "\n";
         oss << "script reload <name>                   - Reload DbPath/scripts/<name>.lua after editing it on disk" << "\n";

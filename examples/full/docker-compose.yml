@@ -4,6 +4,10 @@ x-zestdb: &zestdb
   image: benahmedadam/zestdb
   stdin_open: true # docker compose attach <node> opens the REPL
   tty: true
+  healthcheck: # a replica is ready once it is linked to its primary
+    test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/1237; printf 'GET /ready HTTP/1.0\\r\\n\\r\\n' >&3; head -1 <&3 | grep -q 200"]
+    interval: 5s
+    start_period: 60s
 
 services:
   primary:
@@ -37,7 +41,10 @@ services:
 
   shop:
     build: ./app
-    depends_on: [primary, replica1, replica2]
+    depends_on:
+      primary: { condition: service_healthy }
+      replica1: { condition: service_healthy }
+      replica2: { condition: service_healthy }
     ports: ["8000:8000"]
     environment:
       ZEST_PRIMARY: primary:7321

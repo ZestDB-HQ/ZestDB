@@ -4,6 +4,8 @@ NetworkValidation: '.*' # The Compose network: access is controlled by the publi
 AutoArchiveSaving: true
 ArchiveCreationDelay: 600 # An archive every 10 minutes, listed in the admin panel
 ArchiveRetention: 5
+AuditLogPath: /data/archive/audit.log # Who ran which admin command
+SlowLogThreshold: 20 # In ms: `slowlog`, shown in the admin panel
 
 users:
   - user: shop # shop/shop-secret: the web app's account for the shop's data
@@ -11,6 +13,7 @@ users:
     tokenHash: 91e7da7840fd17c6cd1d3e73507a6210886bad70beac70c81ef10bb647e67794
     rateLimit: 5000 # Shown in Grafana when it is reached
     burst: 10000
+    bandwidthLimit: 50MB
   - user: admin # admin/admin-secret: the admin panel (scripts, users, archives, settings)
     role: admin
     tokenHash: bffdf985a518fabf7922ee760375cb7dd848dbfedda895a03724882a50c8ebad

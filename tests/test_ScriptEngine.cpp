@@ -304,6 +304,9 @@ TEST_CASE_METHOD(ScriptFixture, "triggers apply to every write command of their 
     )lua")
                 .code == ResultType::Code::Success);
 
+    db->execCmd(R"(s up:doc "[\"a\"]")");
+    REQUIRE(db->execCmd(R"(jset up:doc /- "\"b\"")").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd("g up:doc").response == R"(["A","B"])");
     REQUIRE(db->execCmd(R"(getset up:kept "a")").response.empty());
     REQUIRE(db->execCmd(R"(getset up:kept "b")").response == "A");
     REQUIRE(db->execCmd("getdel up:kept").code == ResultType::Code::TriggerRejected);
@@ -482,6 +485,51 @@ TEST_CASE_METHOD(ScriptFixture, "a procedure runs several operations in one call
     REQUIRE(db->execCmd("g bob").response == "30");
 }
 
+TEST_CASE_METHOD(ScriptFixture, "a limited user keeps its prefix inside the scripts, not in the triggers", "[scripts][call][prefix]") {
+    REQUIRE(load("shared", R"lua(
+        zest.register_function("read", function(key) return zest.get(key) end)
+        zest.register_function("nested", function(key) return zest.call("read", key) end)
+        zest.register_function("list", function() return table.concat(zest.keys(), ",") .. " " .. zest.count() end)
+        zest.register_function("attempts", function(key)
+            local calls = {
+                function() zest.set(key, "x") end, function() zest.del(key) end, function() zest.exists(key) end,
+                function() zest.ttl(key) end, function() zest.expire(key, 5) end, function() zest.persist(key) end,
+                function() zest.incr(key) end, function() zest.setnx(key, "x") end, function() zest.cas(key, "a", "b") end,
+                function() zest.delif(key, "a") end, function() zest.getdel(key) end, function() zest.getset(key, "x") end,
+                function() zest.jget(key, "/a") end, function() zest.jset(key, "/a", "1") end, function() zest.jdel(key, "/a") end,
+                function() zest.multi({ { "check", key } }) end, function() zest.multi({ { "set", key, "x" } }) end,
+            }
+            for i, fn in ipairs(calls) do
+                local done, err = pcall(fn)
+                assert(not done and tostring(err):find("301", 1, true), i .. ": " .. tostring(err))
+            end
+            return #calls
+        end)
+        zest.register_trigger{ name = "audit", phase = "after", event = "set", mode = "sw", pattern = "app1:",
+            fn = function(key) zest.set("audit:" .. zest.caller().user, zest.call("read", "app2:k") .. key) end }
+    )lua")
+                .code == ResultType::Code::Success);
+    db->execCmd(R"(s app2:k "secret")");
+    const auto as = [&](const std::string& cmd) { return db->execCmd(cmd, Role::Write, true, "tenant", "app1:"); };
+
+    for (const char* cmd : { R"(call read "app2:k")", R"(call nested "app2:k")" }) {
+        const ResultType r = as(cmd);
+        REQUIRE(r.code == ResultType::Code::ScriptError);
+        REQUIRE(r.response.find("301") != std::string::npos);
+        REQUIRE(r.response.find("secret") == std::string::npos);
+    }
+    REQUIRE(as(R"(call attempts "app2:k")").response == "17");
+    REQUIRE(db->execCmd("g app2:k").response == "secret");
+
+    // The trigger is a rule of the database: it reaches the other keys, and the limit is back after it
+    REQUIRE(as(R"(set app1:a "1")").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd("g audit:tenant").response == "secretapp1:a");
+    REQUIRE(as("call list").response == "app1:a 1");
+    REQUIRE(as("multi\nset app1:b \"1\"\nset app2:k \"1\"").code == ResultType::Code::PermissionDenied);
+    REQUIRE(as("setby re .* \"2\"").affectedRows == 1);
+    REQUIRE(db->execCmd("g app2:k").response == "secret");
+}
+
 TEST_CASE_METHOD(ScriptFixture, "zest.multi applies every command or none", "[scripts][call][multi]") {
     REQUIRE(load("tx", R"lua(
         zest.register_trigger{ name = "upper", phase = "before", event = "set", mode = "sw", pattern = "up:",
@@ -557,6 +605,12 @@ TEST_CASE_METHOD(ScriptFixture, "the zest API maps to the database commands", "[
             assert(zest.getset("gs", "1") == nil and zest.getset("gs", "2", 60) == "1")
             assert(zest.ttl("gs") > 0)
             assert(zest.getdel("gs") == "2" and zest.getdel("gs") == nil)
+            zest.set("doc", '{"n": 1, "l": []}')
+            assert(zest.jget("doc", "/n") == "1" and zest.jget("doc", "/x") == nil and zest.jget("none", "/n") == nil)
+            assert(zest.jset("doc", "/l/-", '"a"') == true and zest.jset("doc", "/x/y", "1") == false)
+            assert(zest.jdel("doc", "/n") == true and zest.jdel("doc", "/n") == false)
+            assert(zest.get("doc") == '{"l": ["a"]}')
+            assert(not pcall(zest.jget, "doc", "n") and not pcall(zest.jset, "doc", "/a", "text"))
             assert(zest.cas("a", "1", "3") == true)
             assert(zest.get("a") == "3")
             zest.set("t", "x", 60)
@@ -1012,7 +1066,7 @@ public:
 };
 
 TEST_CASE_METHOD(ExamplesFixture, "every example script loads together with the others", "[scripts][examples]") {
-    REQUIRE(loadedCount == 10);
+    REQUIRE(loadedCount == 12);
 }
 
 TEST_CASE_METHOD(ExamplesFixture, "example getting_started", "[scripts][examples]") {
@@ -1138,6 +1192,38 @@ TEST_CASE_METHOD(ExamplesFixture, "example locks", "[scripts][examples]") {
     REQUIRE(call(R"(call lock_release "report" "worker-1")") == "released");
     REQUIRE(call(R"(call lock_release "report" "worker-1")") == "free");
     REQUIRE(call(R"(call lock_acquire "report" "worker-2" "300")") == "acquired");
+}
+
+TEST_CASE_METHOD(ExamplesFixture, "example tokens", "[scripts][examples]") {
+    REQUIRE(call(R"(call reset_request "f3a9" "alice" "900")") == "sent");
+    REQUIRE(db->execCmd(R"(call reset_request "f3a9" "bob" "900")").code == ResultType::Code::ScriptError);
+    REQUIRE(std::stoi(call("ttl reset:f3a9")) > 0);
+    REQUIRE(call(R"(call reset_password "f3a9" "hash")") == "alice");
+    REQUIRE(call("g password:alice") == "hash");
+    REQUIRE(db->execCmd(R"(call reset_password "f3a9" "other")").code == ResultType::Code::ScriptError);
+
+    REQUIRE(call(R"(call key_rotate "alice" "k1")").empty());
+    REQUIRE(call("ttl apikey:k1") == "-1");
+    REQUIRE(call(R"(call key_rotate "alice" "k2")") == "k1");
+    REQUIRE(call(R"(call key_owner "k2")") == "alice");
+    REQUIRE(call(R"(call key_owner "k1")") == "alice");
+    REQUIRE(std::stoi(call("ttl apikey:k1")) > 0);
+}
+
+TEST_CASE_METHOD(ExamplesFixture, "example profiles", "[scripts][examples]") {
+    REQUIRE(call(R"(call profile_create "ada" "Ada \"L\"")") == "created");
+    REQUIRE(call(R"(call profile_create "ada" "x")") == "exists already");
+    REQUIRE(call(R"(call profile_set "ada" "theme" "\"dark\"")") == "saved");
+    REQUIRE(call(R"(call profile_set "ada" "a/b~c" "[1]")") == "saved");
+    REQUIRE(call(R"(call profile_get "ada" "theme")") == "\"dark\"");
+    REQUIRE(call(R"(call profile_get "ada" "a/b~c")") == "[1]");
+    REQUIRE(call(R"(call profile_get "ada" "none")").empty());
+    REQUIRE(call(R"(call profile_tag "ada" "admin")") == "saved");
+    REQUIRE(call(R"(call profile_unset "ada" "theme")") == "removed");
+    REQUIRE(call(R"(call profile_unset "ada" "theme")") == "not set");
+    REQUIRE(call("g profile:ada") == R"({"name":"Ada \u0022L\u0022","settings":{"a/b~c":[1]},"tags":["admin"]})");
+    REQUIRE(db->execCmd(R"(call profile_set "bob" "theme" "1")").code == ResultType::Code::ScriptError);
+    REQUIRE(db->execCmd(R"(call profile_set "ada" "theme" "dark")").code == ResultType::Code::ScriptError);
 }
 
 TEST_CASE_METHOD(ExamplesFixture, "example api", "[scripts][examples]") {

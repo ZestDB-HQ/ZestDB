@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <map>
 #include <memory>
 #include <optional>
@@ -322,6 +323,8 @@ namespace Zest {
             Locking locking;
         };
 
+        /// The JSON object that the audit and slow logs keep for a command, without the passwords and the code of the scripts.
+        static std::string logEntry(const Command& c, const std::string& user, const std::string& ip, ResultType::Code code, std::optional<double> ms = std::nullopt);
         /// Appends an admin command, its result and who sent it to the audit log. A failure to write is only logged: it must
         /// not stop an admin from repairing the server.
         void audit(const Command& c, const std::string& user, const std::string& ip, ResultType::Code code);
@@ -357,6 +360,7 @@ namespace Zest {
         ResultType cmdInfo(Command& c);
         ResultType cmdUser(Command& c);
         ResultType cmdClients(Command& c);
+        ResultType cmdSlowlog(Command& c);
         ResultType cmdFlush(Command& c);
         ResultType cmdReload(Command& c);
         ResultType cmdSetConfig(Command& c);
@@ -462,6 +466,11 @@ namespace Zest {
 
         std::filesystem::path auditPath; // AuditLogPath, which a reload cannot change; empty for no audit log
         std::mutex auditMtx;
+
+        static constexpr size_t SLOW_LOG_SIZE = 128;
+        std::atomic<unsigned int> slowLogThreshold{ 0 }; // the setting, readable without writeMtx
+        std::mutex slowLogMtx;
+        std::deque<std::string> slowLog; // the latest slow commands (see logEntry()), the newest first
 
         std::mutex authFailuresMtx;
         std::map<std::pair<std::string, std::string>, std::pair<unsigned int, std::chrono::steady_clock::time_point>> authFailures; // (user, address) -> failures, locked until

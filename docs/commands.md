@@ -54,9 +54,11 @@ Every command returns one JSON object with `code`, `response` and `affectedRows`
 | `user ls` | List the users and their roles as a JSON array, sorted by name (e.g. `[{"role":"admin","user":"root"}]`), with its `keyPrefix` if it has one. |
 | `clients` | List the open connections as a JSON array, the oldest first (see [connections](operations.md#connections)). |
 | `clients kill <id>` | Close a connection at once. |
+| `slowlog` | List the latest slow commands as a JSON array, the newest first (see [slow commands](operations.md#slow-commands)). |
+| `slowlog clear` | Forget them; `affectedRows` is how many there were. |
 | `help` / `h` | Print command and usage help. |
 
-`script`, `user`, `clients`, `scfg`, `reload`, `gcfg`, `save`, `restore`, `lsaves` and `flush` require the `admin` role; `call` and the commands that write require the `write` role (see [roles](configuration.md#users-and-roles)). A user can also be [limited to a key prefix](configuration.md#limiting-a-user-to-a-key-prefix). A replica refuses `call`, `restore` and every write from its clients with code `312` (see [replication](configuration.md#replication)). `useSSL`, the ports, the connection limits and the `replication` block can only be changed in `config.yaml`, followed by a restart.
+`script`, `user`, `clients`, `slowlog`, `scfg`, `reload`, `gcfg`, `save`, `restore`, `lsaves` and `flush` require the `admin` role; `call` and the commands that write require the `write` role (see [roles](configuration.md#users-and-roles)). A user can also be [limited to a key prefix](configuration.md#limiting-a-user-to-a-key-prefix). A replica refuses `call`, `restore` and every write from its clients with code `312` (see [replication](configuration.md#replication)). `useSSL`, the ports, the connection limits and the `replication` block can only be changed in `config.yaml`, followed by a restart.
 
 ## Values
 

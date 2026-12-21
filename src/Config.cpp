@@ -283,6 +283,7 @@ namespace Zest {
             result.SSLCertPath = getOr<std::string>(node, "SSLCertPath", "");
             result.SSLKeyPath = getOr<std::string>(node, "SSLKeyPath", "");
             result.AuditLogPath = getOr<std::string>(node, "AuditLogPath", "");
+            result.SlowLogThreshold = getOr<unsigned int>(node, "SlowLogThreshold", defaults.SlowLogThreshold);
 
             result.ArchiveStoragePath = getOr<std::string>(node, "ArchiveStoragePath", (current_path / "archive/").string());
             result.ArchiveCreationDelay = getOr<unsigned int>(node, "ArchiveCreationDelay", defaults.ArchiveCreationDelay);
@@ -392,6 +393,7 @@ namespace Zest {
             }
 
             this->settings = std::move(s);
+            this->slowLogThreshold = this->settings.SlowLogThreshold;
             std::vector<std::string> revoked;
             {
                 std::unique_lock<std::shared_mutex> usersLock(this->usersMtx);
@@ -700,6 +702,7 @@ namespace Zest {
         j["SSLCertPath"] = this->settings.SSLCertPath.string();
         j["SSLKeyPath"] = this->settings.SSLKeyPath.string();
         j["AuditLogPath"] = this->settings.AuditLogPath.string();
+        j["SlowLogThreshold"] = this->settings.SlowLogThreshold;
         j["ArchiveCreationDelay"] = this->settings.ArchiveCreationDelay;
         j["AutoArchiveSaving"] = this->settings.AutoArchiveSaving;
         j["ArchiveRetention"] = this->settings.ArchiveRetention;

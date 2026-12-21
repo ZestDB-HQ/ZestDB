@@ -21,6 +21,7 @@ SSLCertPath: ./cert.pem # Path to the generated certification file, can be relat
 SSLKeyPath: ./key.pem # Path to the generated key file, can be relative or absolute
 
 # AuditLogPath: ./audit.log # Who ran which admin command, when and from where (no audit log when absent)
+SlowLogThreshold: 100 # `slowlog` keeps the commands that take at least this many ms (0: off)
 
 ArchiveStoragePath: /home/test/DBArchives
 ArchiveCreationDelay: 100 # In seconds

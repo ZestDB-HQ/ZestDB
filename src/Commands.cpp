@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -364,6 +365,7 @@ namespace Zest {
             { "h", { &ZestDB::cmdHelp, Access::Read, Locking::Shared } },
             { "info", { &ZestDB::cmdInfo, Access::Read, Locking::Shared } },
             { "user", { &ZestDB::cmdUser, Access::Admin, Locking::Exclusive } },
+            { "slowlog", { &ZestDB::cmdSlowlog, Access::Admin, Locking::Shared } },
             { "clients", { &ZestDB::cmdClients, Access::Admin, Locking::Shared } },
             { "f", { &ZestDB::cmdFlush, Access::Admin, Locking::None } },
             { "r", { &ZestDB::cmdReload, Access::Admin, Locking::Exclusive } },
@@ -378,7 +380,7 @@ namespace Zest {
         return table;
     }
 
-    void ZestDB::audit(const Command& c, const std::string& user, const std::string& ip, ResultType::Code code) {
+    std::string ZestDB::logEntry(const Command& c, const std::string& user, const std::string& ip, ResultType::Code code, std::optional<double> ms) {
         const std::vector<std::string_view>& words = c.words;
         const std::string sub = words.size() > 1 ? toLowerStr(words[1]) : "";
         std::string text(c.line);
@@ -399,19 +401,28 @@ namespace Zest {
             text = text.substr(0, 500) + "...";
         }
         const auto now = std::chrono::floor<std::chrono::milliseconds>(std::chrono::system_clock::now());
-        const nlohmann::ordered_json entry = {
+        nlohmann::ordered_json entry = {
             { "time", std::format("{:%FT%TZ}", now) }, { "user", user.empty() ? json(nullptr) : json(user) }, { "ip", ip.empty() ? json(nullptr) : json(ip) }, { "command", text }, { "code", static_cast<int>(code) },
         };
+        if (ms) {
+            entry["ms"] = std::round(*ms * 1000) / 1000;
+        }
+        return entry.dump(-1, ' ', false, json::error_handler_t::replace);
+    }
+
+    void ZestDB::audit(const Command& c, const std::string& user, const std::string& ip, ResultType::Code code) {
+        const std::string entry = logEntry(c, user, ip, code);
         // Opened for each line, so the file can be moved or rotated while the server runs
         std::lock_guard<std::mutex> lock(this->auditMtx);
         std::ofstream out(this->auditPath, std::ios::app);
-        out << entry.dump(-1, ' ', false, json::error_handler_t::replace) << '\n';
+        out << entry << '\n';
         if (!out.flush()) {
-            ZestLog(LogLevel::Error, std::format("Cannot write the audit log {}: {} ran `{}`", this->auditPath.string(), user, text));
+            ZestLog(LogLevel::Error, std::format("Cannot write the audit log {}: {}", this->auditPath.string(), entry));
         }
     }
 
     ResultType ZestDB::execCmd(const std::string& command, Role role, bool syncWal, const std::string& user, const std::string& keyPrefix, const std::string& ip) {
+        const auto start = std::chrono::steady_clock::now();
         ScriptEngine::CallerScope caller(user, role, keyPrefix);
         Command cmd;
         if (!parseCommand(command, cmd)) {
@@ -490,6 +501,15 @@ namespace Zest {
             }
         }
 
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        if (const unsigned int threshold = this->slowLogThreshold; threshold > 0 && ms >= threshold && !this->unchecked()) {
+            std::string entry = logEntry(cmd, user, ip, result.code, ms);
+            std::lock_guard<std::mutex> lock(this->slowLogMtx);
+            this->slowLog.push_front(std::move(entry));
+            if (this->slowLog.size() > SLOW_LOG_SIZE) {
+                this->slowLog.pop_back();
+            }
+        }
         return result;
     }
 
@@ -921,6 +941,23 @@ namespace Zest {
         return result;
     }
 
+    ResultType ZestDB::cmdSlowlog(Command& c) {
+        std::lock_guard<std::mutex> lock(this->slowLogMtx);
+        const auto count = static_cast<long long>(this->slowLog.size());
+        if (c.words.size() == 1) {
+            std::string all;
+            for (const std::string& entry : this->slowLog) {
+                all += (all.empty() ? "[" : ",") + entry;
+            }
+            return { ResultType::Code::Success, all.empty() ? "[]" : all + "]", count };
+        }
+        if (c.words.size() != 2 || toLowerStr(c.words[1]) != "clear") {
+            return { ResultType::Code::UnknownCommand };
+        }
+        this->slowLog.clear();
+        return { ResultType::Code::Success, "", count };
+    }
+
     ResultType ZestDB::cmdClients(Command& c) {
         const std::vector<std::string_view>& words = c.words;
         if (words.size() == 1) {
@@ -1302,6 +1339,7 @@ namespace Zest {
         oss << "user role <name> <role>                - Change the role of a user" << "\n";
         oss << "user del <name>                        - Delete a user and close its connections" << "\n";
         oss << "user ls                                - List the users and their roles" << "\n";
+        oss << "slowlog [clear]                        - List (or forget) the latest slow commands" << "\n";
         oss << "clients                                - List the open connections (id, user, address, age, kind)" << "\n";
         oss << "clients kill <id>                      - Close a connection" << "\n";
         oss << "script load <name> \"<lua code>\"        - Save a Lua script and register its functions and triggers" << "\n";

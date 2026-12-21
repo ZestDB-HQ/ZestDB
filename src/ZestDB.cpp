@@ -196,6 +196,21 @@ namespace Zest {
             }
         });
 
+        // Two probes, as Kubernetes tells them apart: restarting a replica that lost its primary would not help it, but its
+        // reads get old, so it should stop receiving some
+        const auto probe = [this](httplib::Response& res, bool ready) {
+            const bool linked = !this->replicator || this->replicator->connected();
+            const bool ok = this->isRunning() && (linked || !ready);
+            json body = { { "status", ok ? "ok" : "unavailable" }, { "role", this->replicator ? "replica" : "primary" } };
+            if (this->replicator) {
+                body["connected"] = linked;
+            }
+            res.status = ok ? 200 : 503;
+            res.set_content(body.dump(), "application/json");
+        };
+        this->srv->Get("/health", [probe](const httplib::Request&, httplib::Response& res) { probe(res, false); });
+        this->srv->Get("/ready", [probe](const httplib::Request&, httplib::Response& res) { probe(res, true); });
+
         this->srv->Get("/metrics", [this](const httplib::Request&, httplib::Response& res) {
             try {
                 res.set_content(this->prometheusMetrics(), "text/plain; version=0.0.4; charset=utf-8");
@@ -240,6 +255,7 @@ namespace Zest {
 
     void ZestDB::boot() {
         this->settings = this->loadConfig(this->users);
+        this->slowLogThreshold = this->settings.SlowLogThreshold;
         this->auditPath = this->settings.AuditLogPath;
         if (!this->auditPath.empty()) {
             if (this->auditPath.has_parent_path()) {

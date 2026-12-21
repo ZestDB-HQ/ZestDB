@@ -28,7 +28,7 @@ docker run -dit --name zestdb \
 | Port | Use |
 | --- | --- |
 | `7321` | Database (TCP, length-prefixed frames) |
-| `1237` | HTTP stats: JSON at `/`, Prometheus metrics at `/metrics` |
+| `1237` | HTTP stats: JSON at `/`, Prometheus metrics at `/metrics`, probes at `/health` and `/ready` |
 
 | Path | Content |
 | --- | --- |

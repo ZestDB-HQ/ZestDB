@@ -82,6 +82,60 @@ Then:
 
 `info` (or `stats`, read role) returns the number of keys, the size of the database on disk, the cache hit ratio and the most recent archive as JSON (see [commands](commands.md)).
 
+## Slow commands
+
+`slowlog` (admin role) lists the latest 128 commands that took at least `SlowLogThreshold` milliseconds (100 by default), the newest first:
+
+```json
+[{"time":"2026-12-21T09:20:11.904Z","user":"bob","ip":"10.0.0.9","command":"getby re .*[0-9]+","code":0,"ms":412.7}]
+```
+
+- `ms` is the time spent running the command, waits for other commands included. The network is not counted, nor the disk sync that ends a batch.
+- `time` is when it ended. The passwords, `user` and `ip` follow the rules of the [audit log](#audit-log). Values are shown, up to 500 characters per command.
+- The list is in memory only: a restart or `slowlog clear` empties it.
+- To change the threshold, edit `config.yaml`, then `reload`. `0` turns the slow log off.
+- What often shows up: patterns over many keys (`getby`, `keys`, and `re` above all), `save` and `restore`, and Lua functions that loop over keys.
+
+## Health checks
+
+The HTTP server (`WebPort`) has two probes, which answer a small JSON object:
+
+| Path | `200` | `503` |
+| --- | --- | --- |
+| `/health` | The server runs. | It is stopping. |
+| `/ready` | It also is a primary, or a replica linked to its primary. | A replica that lost its primary: it still answers, but its data gets old. |
+
+```json
+{"connected":false,"role":"replica","status":"unavailable"}
+```
+
+- Use `/health` to decide on a restart: restarting a replica does not bring its primary back. Use `/ready` to decide whether to send it reads.
+- Nothing answers while the server starts (WAL replay included).
+- The probes follow `NetworkValidation`, like the whole HTTP server: the address that sends them must be allowed, or they get `403`.
+
+Kubernetes:
+
+```yaml
+startupProbe:                 # gives the WAL replay up to 5 minutes
+  httpGet: { path: /health, port: 1237 }
+  periodSeconds: 5
+  failureThreshold: 60
+livenessProbe:
+  httpGet: { path: /health, port: 1237 }
+readinessProbe:
+  httpGet: { path: /ready, port: 1237 }
+```
+
+Docker Compose (the image has no `curl`):
+
+```yaml
+healthcheck:
+  test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/1237; printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3; head -1 <&3 | grep -q 200"]
+  start_period: 60s
+```
+
+With `useSSL`, set `scheme: HTTPS` in Kubernetes; the Compose line only works without TLS.
+
 ## HTTP monitoring
 
 - A separate HTTP server (`WebPort`, default `1237`) exposes live per-shard performance statistics under `/`, as JSON: `{"stats": {"shard0": {...}, "shard1": {...}, ...}}`. It uses TLS when `useSSL` is set and the `NetworkValidation` allow-list.

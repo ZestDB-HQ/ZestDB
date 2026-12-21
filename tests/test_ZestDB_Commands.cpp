@@ -1133,6 +1133,70 @@ TEST_CASE("The audit log holds every admin command, without any password", "[com
     REQUIRE(lines().size() == 2);
 }
 
+TEST_CASE("slowlog keeps the latest commands above the threshold", "[commands][slowlog]") {
+    TempDbDir tmp("zestdb_test_slowlog", "SlowLogThreshold: 5\n", 29569);
+    ZestDB db;
+    const auto list = [&] { return nlohmann::ordered_json::parse(db.execCmd("slowlog").response); };
+    REQUIRE(list().empty());
+    REQUIRE(db.execCmd("slowlog").response == "[]");
+    db.execCmd(R"lua(script load busy "zest.register_function(\"busy\", function(n) local x = 0 for i = 1, tonumber(n) do x = x + i end return x end)")lua");
+    db.execCmd("slowlog clear"); // loading a script may be slow too
+    REQUIRE(list().empty());
+
+    REQUIRE(db.execCmd(R"(call busy "4000000")", Role::Write, true, "ada", "", "10.0.0.7").code == ResultType::Code::Success);
+    db.execCmd("get k");
+    auto slow = list();
+    REQUIRE(slow.size() == 1);
+    REQUIRE(slow[0]["ms"].get<double>() >= 5);
+    REQUIRE(slow[0]["ms"].get<double>() < 60000);
+    slow[0].erase("ms");
+    slow[0].erase("time");
+    REQUIRE(slow[0].dump() == R"({"user":"ada","ip":"10.0.0.7","command":"call busy \"4000000\"","code":0})");
+
+    // The newest first, and only the latest ones
+    for (int i = 0; i < 130; i++) {
+        db.execCmd(std::format(R"(call busy "{}")", 2000000 + i));
+    }
+    slow = list();
+    REQUIRE(slow.size() == 128);
+    REQUIRE(slow[0]["command"] == R"(call busy "2000129")");
+    REQUIRE(slow[127]["command"] == R"(call busy "2000002")");
+    REQUIRE(db.execCmd("slowlog").affectedRows == 128);
+    REQUIRE(db.execCmd("SLOWLOG CLEAR").affectedRows == 128);
+    REQUIRE(list().empty());
+
+    REQUIRE(db.execCmd("slowlog nope").code == ResultType::Code::UnknownCommand);
+    REQUIRE(db.execCmd("slowlog", Role::Write).code == ResultType::Code::PermissionDenied);
+
+    // A reload changes the threshold; 0 turns it off
+    tmp.writeConfig(std::format("DbPath: {}\nMaxKeySize: 255\nDBPort: 29569\nWebPort: 29570\nArchiveStoragePath: {}\nAutoArchiveSaving: false\nSlowLogThreshold: 0\n", (tmp.dir / "db").string(), (tmp.dir / "archive").string()));
+    REQUIRE(db.execCmd("reload").code == ResultType::Code::Success);
+    db.execCmd("slowlog clear");
+    db.execCmd(R"(call busy "4000000")");
+    REQUIRE(list().empty());
+}
+
+TEST_CASE("/health and /ready tell a lost replica from a stopped server", "[commands][health]") {
+    const auto probe = [](const std::string& name, const std::string& config) {
+        TempDbDir tmp(name, config, 29569);
+        ZestDB db;
+        std::thread http([&db] { db.httpServer().listen("127.0.0.1", 29570); });
+        db.httpServer().wait_until_ready();
+        httplib::Client client("127.0.0.1", 29570);
+        const auto health = client.Get("/health");
+        const auto ready = client.Get("/ready");
+        db.httpServer().stop();
+        http.join();
+        REQUIRE(health);
+        REQUIRE(ready);
+        return std::format("{} {} | {} {}", health->status, health->body, ready->status, ready->body);
+    };
+    REQUIRE(probe("zestdb_test_health", "") == R"(200 {"role":"primary","status":"ok"} | 200 {"role":"primary","status":"ok"})");
+    // Its primary does not answer
+    REQUIRE(probe("zestdb_test_health_replica", "replication:\n  role: replica\n  primary: 127.0.0.1:29590\n  user: repl\n  password: p\n") ==
+            R"(200 {"connected":false,"role":"replica","status":"ok"} | 503 {"connected":false,"role":"replica","status":"unavailable"})");
+}
+
 TEST_CASE("The server refuses to start without the audit log it was asked for", "[commands][audit]") {
     TempDbDir tmp("zestdb_test_audit_bad", "AuditLogPath: logs\n", 29569);
     fs::create_directories(tmp.dir / "logs");

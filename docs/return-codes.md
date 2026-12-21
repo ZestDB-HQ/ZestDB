@@ -29,7 +29,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | Code | Name | Meaning |
 | ---: | --- | --- |
 | 100 | `NoCommand` | The command is empty or only whitespace. |
-| 101 | `UnknownCommand` | The command name, or the `script`, `user` or `clients` sub-command, does not exist, or the command cannot be in a `multi`. |
+| 101 | `UnknownCommand` | The command name, or the `script`, `user`, `clients` or `slowlog` sub-command, does not exist, or the command cannot be in a `multi`. |
 | 102 | `MissingKey` | The command needs a key. |
 | 103 | `MissingValue` | The command needs a value (or `script load` needs the code). |
 | 104 | `MissingPattern` | `delby` needs a mode and a pattern; `count` / `keys` got a mode without a pattern. |

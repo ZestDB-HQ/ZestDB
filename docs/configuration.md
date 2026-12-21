@@ -28,6 +28,7 @@ Configuration is provided through `config.yaml` in the working directory. The fi
 | `SSLCertPath` | "" | Path to the TLS certificate (PEM). |
 | `SSLKeyPath` | "" | Path to the TLS private key (PEM). |
 | `AuditLogPath` | "" | File that records the admin commands (see [audit log](operations.md#audit-log)); no audit log when empty. |
+| `SlowLogThreshold` | 100 | Commands that take at least this many milliseconds are kept in the [slow log](operations.md#slow-commands); `0` turns it off. |
 | `ArchiveStoragePath` | ./archive/ | Folder where zip archives are written. |
 | `ArchiveCreationDelay` | 3600 | Seconds between automatic archives. |
 | `AutoArchiveSaving` | true | Enable automatic archiving. |
@@ -53,7 +54,7 @@ Each entry of `users` has a `user`, a `role` and a `tokenHash`:
 | --- | --- |
 | `read` | `get`, `getby`, `ttl`, `exists`, `check`, `jget`, `count`, `keys`, `observe`, `info`, `help` |
 | `write` (the default) | `read` + `set`, `del`, `setby`, `delby`, `setex`, `setexat`, `expire`, `expireat`, `persist`, `incr`, `decr`, `setnx`, `cas`, `delif`, `getdel`, `getset`, `jset`, `jdel`, `multi`, `call` |
-| `admin` | `write` + `flush`, `reload`, `scfg`, `gcfg`, `save`, `restore`, `lsaves`, `script`, `user`, `clients` |
+| `admin` | `write` + `flush`, `reload`, `scfg`, `gcfg`, `save`, `restore`, `lsaves`, `script`, `user`, `clients`, `slowlog` |
 | `replica` | None: only the `replicate` handshake of a replica (see [replication](#replication)) |
 
 Roles are checked on every command, so a `reload` that removes a user or changes its role applies to open sessions.

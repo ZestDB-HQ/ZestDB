@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "ZestDB.hpp"
+#include "lib/httplib.hpp"
 #include "lib/json.hpp"
 
 using namespace Zest;
@@ -91,6 +92,15 @@ TEST_CASE("A replica follows its primary across restarts of both", "[replication
         CHECK(replica.eventuallyHas("a", "one"));
         REQUIRE(replica.db->getReplicator() != nullptr);
         CHECK(replica.db->getReplicator()->connected());
+
+        std::thread http([&replica] { replica.db->httpServer().listen("127.0.0.1", 29634); });
+        replica.db->httpServer().wait_until_ready();
+        const auto ready = httplib::Client("127.0.0.1", 29634).Get("/ready");
+        replica.db->httpServer().stop();
+        http.join();
+        REQUIRE(ready);
+        CHECK(ready->status == 200);
+        CHECK(ready->body == R"({"connected":true,"role":"replica","status":"ok"})");
 
         // A transaction arrives whole
         REQUIRE(primary.db->execCmd("multi\ncheck a \"one\"\nset m1 \"1\"\nsetex m2 100 \"x\ny\"\ndel a\nset a \"one\"").code == ResultType::Code::Success);

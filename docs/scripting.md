@@ -17,6 +17,8 @@ Complete scripts for real cases are in [`examples/lua-scripts/`](https://github.
 | [`rate_limit.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/rate_limit.lua) | A counter with a TTL as a time window |
 | [`sessions.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/sessions.lua) | `zest.setnx`, `zest.expire` |
 | [`locks.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/locks.lua) | `zest.setnx` with a TTL, `zest.delif` |
+| [`tokens.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/tokens.lua) | `zest.getdel` for values used once, `zest.getset` |
+| [`profiles.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/profiles.lua) | `zest.jget`, `zest.jset` and `zest.jdel` on the fields of a JSON value |
 | [`maintenance.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/maintenance.lua) | `zest.keys`, `zest.count`, `zest.ttl`, `zest.persist`, `zest.multi`, varargs |
 | [`api.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/api.lua) | `zest.call` to reuse the functions of other scripts, `pcall` to release a lock when a call fails |
 
@@ -64,6 +66,9 @@ While a file is being loaded, it may only call `register_function` and `register
 | `zest.setnx(key, value [, ttl])` | `true` if the key was created; `ttl` is a positive number of seconds |
 | `zest.cas(key, expected, value)` | `true` if the value was replaced |
 | `zest.delif(key, expected)` | `true` if the key held `expected` and was deleted |
+| `zest.jget(key, pointer)` | The JSON text at a [JSON Pointer](commands.md#json-fields), or `nil` if the key or the field does not exist |
+| `zest.jset(key, pointer, json)` | `true` if the field was replaced or added, `false` if the key or its parent does not exist |
+| `zest.jdel(key, pointer)` | `true` if the field was deleted |
 | `zest.getdel(key)` | The value of the deleted key, or `nil` if it did not exist |
 | `zest.getset(key, value [, ttl])` | The value it replaced, or `nil` if there was none; without `ttl`, the key has no TTL |
 | `zest.multi(commands)` | Apply several writes together, or none: the list of their results, or `nil` if a check failed (see [transactions](#transactions)) |
@@ -98,6 +103,7 @@ Triggers run for these commands:
 | --- | --- | --- |
 | `s`, `setex`, `setexat` | ✓ | ✓ |
 | `setnx`, `cas`, `getset` | ✓ | ✓ |
+| `jset`, `jdel` | ✓ (whole new document; may run again if another client changes the key meanwhile) | ✓ |
 | `del`, `delif`, `getdel` | ✓ | ✓ |
 | `setby` / `delby` | ✓ (once per row) | ✓ (once per row) |
 | `multi` | ✓ (once per write) | ✓ (once per write) |
@@ -109,7 +115,7 @@ Some behaviours to know:
 
 - **When several triggers match a write**, they run in the order they were registered. Each `before` trigger receives the value returned by the previous one.
 - **The value a `before` trigger returns is checked again** like any value: it must not be empty, must fit in `MaxValueSize`, and must be valid JSON when `jsonOnly` is enabled.
-- **`setby` / `delby` run per row only while at least one trigger is loaded.** They then write and log each key on its own, which is slower than without triggers.
+- **`setby` / `delby` write and log each key on its own while a trigger is loaded**, which is slower than one operation for all of them. They also do so once a replica or an observer has connected, and for a user limited to a key prefix.
 - **A trigger without `mode` and `pattern`** runs Lua on every write of its event.
 - **Each write made by a trigger is logged in the WAL** as its own effect. When the WAL is replayed after a crash, the triggers are not run again.
 - **An `after` trigger cannot undo the write.** If it fails, the command returns its error, but the write stays.
@@ -124,6 +130,7 @@ Some behaviours to know:
 - **Memory:** each server thread's Lua state may use 64 MB.
 - **What happens past a limit:** the script stops with code `604`.
 - **Global variables** are neither shared between server threads nor kept after a reload. Keep any state in the database.
+- **A user limited to a [key prefix](configuration.md#limiting-a-user-to-a-key-prefix) keeps this limit** in the functions it calls: another key raises an error with code `301`. Triggers are not limited.
 - **A procedure is not a transaction.** Each `zest.*` call is atomic on its own key, but another client can see the state between two calls, and an error or a crash leaves the writes already done. Group the writes that go together in one [`zest.multi`](#transactions).
 
 ## Transactions

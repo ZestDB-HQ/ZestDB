@@ -5,10 +5,35 @@
 | [`lua-scripts/`](lua-scripts/) | Lua functions and triggers for real cases: validation, audit, secondary index, bank transfers, rate limits, sessions, locks, and an API built from them with `zest.call` |
 | [`app/`](app/) | A FastAPI web app on ZestDB (a link shortener), with its Docker Compose file |
 | [`observe/`](observe/) | Two short Python scripts on `observe`: print the changes of some keys, and keep a local copy of them up to date |
+| [`recipes/`](recipes/) | Short Python scripts, one per need: a lock, a job queue, JSON fields, an export page by page, several applications on one server |
 | [`transactions/`](transactions/) | A short Python script: several customers book seats side by side at the same time, each booking entirely or not at all |
 | [`monitoring/`](monitoring/) | ZestDB scraped by Prometheus, with a ready-made Grafana dashboard |
 | [`replication/`](replication/) | One primary and two replicas |
+| [`tls/`](tls/) | ZestDB over TLS with a self-signed certificate, and a client that checks it |
 | [`full/`](full/) | All of it together: a shop that uses almost every command, an admin panel that watches and queries the replicas, Prometheus and Grafana |
+
+## Where to find each feature
+
+| Feature | Lua | Python and Compose |
+| --- | --- | --- |
+| Values, TTL, counters (`set`, `setex`, `expire`, `incr`...) | [`getting_started.lua`](lua-scripts/getting_started.lua), [`sessions.lua`](lua-scripts/sessions.lua) | [`app/`](app/), [`full/`](full/) |
+| Locks (`setnx` with a TTL, `delif`) | [`locks.lua`](lua-scripts/locks.lua) | [`recipes/locks.py`](recipes/locks.py) |
+| Values used once, queues (`getdel`, `getset`) | [`tokens.lua`](lua-scripts/tokens.lua) | [`recipes/jobs.py`](recipes/jobs.py) |
+| Compare and swap (`cas`) | [`bank.lua`](lua-scripts/bank.lua) | the prices of [`full/`](full/) |
+| Transactions (`multi`, `check`) | [`bank.lua`](lua-scripts/bank.lua), [`maintenance.lua`](lua-scripts/maintenance.lua), [`shop.lua`](full/app/shop.lua) | [`transactions/`](transactions/), [`app/`](app/), [`full/`](full/) |
+| JSON fields (`jget`, `jset`, `jdel`) | [`profiles.lua`](lua-scripts/profiles.lua) | [`recipes/json_fields.py`](recipes/json_fields.py) |
+| Patterns (`getby`, `setby`, `delby`, `count`, `keys`) | [`maintenance.lua`](lua-scripts/maintenance.lua) | [`full/`](full/) |
+| Reading page by page (`lim`, `after`) | | [`recipes/export.py`](recipes/export.py) |
+| Following changes (`observe`) | | [`observe/`](observe/), the live feed of [`full/`](full/) |
+| Functions and triggers | [`lua-scripts/`](lua-scripts/) | [`shop.lua`](full/app/shop.lua), called by [`full/`](full/) |
+| Users, roles, key prefixes | [`validation.lua`](lua-scripts/validation.lua) reads the caller | [`recipes/tenants.py`](recipes/tenants.py), the admin panel of [`full/`](full/) |
+| Rate limits | [`rate_limit.lua`](lua-scripts/rate_limit.lua), for your own clients | [`full/config/primary.yaml`](full/config/primary.yaml) |
+| Connections, slow commands, audit log (`clients`, `slowlog`) | | [`recipes/tenants.py`](recipes/tenants.py), the admin panel of [`full/`](full/) |
+| Archives and settings (`save`, `restore`, `scfg`...) | | the admin panel of [`full/`](full/) |
+| Replication | | [`replication/`](replication/), [`full/`](full/) |
+| Health checks (`/health`, `/ready`) | | [`replication/docker-compose.yml`](replication/docker-compose.yml) |
+| Prometheus and Grafana | | [`monitoring/`](monitoring/) |
+| TLS | | [`tls/`](tls/) |
 
 Each Compose example runs the image published on Docker Hub, `benahmedadam/zestdb`. With `--build`, it builds the server from this repository instead (`build: ../..`), to run the code you have checked out, and tags it with the same name. Run it from its folder:
 
@@ -53,6 +78,22 @@ Then change some keys from the server's REPL, such as `s config:theme "dark"`.
 - [`mirror.py`](observe/mirror.py): a thread keeps a `dict` up to date, so reads cost no round trip. It observes before it reads the keys, and does both again after a lost connection, because the changes made meanwhile are not sent again.
 
 The admin panel of [`full/`](#full) shows the same thing in a web app.
+
+## recipes
+
+Short Python scripts (3.11+), with the same server and variables as [observe](#observe):
+
+```bash
+cd recipes
+pip install -r requirements.txt
+python locks.py
+```
+
+- [`locks.py`](recipes/locks.py): four workers share a lock that expires by itself if its holder crashes.
+- [`jobs.py`](recipes/jobs.py): three workers empty a queue, and each job is done once.
+- [`json_fields.py`](recipes/json_fields.py): reads and changes the fields of a JSON value, from two clients at once.
+- [`export.py`](recipes/export.py): writes the keys, their values and their TTL as JSON lines, page by page.
+- [`tenants.py`](recipes/tenants.py): two users limited to their own keys, then the list of connections, a `clients kill` and the slow commands. It needs an admin user and rewrites the server's `config.yaml`: run it on a test server.
 
 ## transactions
 
@@ -101,6 +142,23 @@ docker compose stop replica2     # write on the primary, then start it again: it
 
 `info` shows the replication state on each side, and `/metrics` shows `zestdb_replication_next_seq` (http://localhost:1237/metrics against http://localhost:1238/metrics). The replicas connect without TLS here. See [replication](../docs/configuration.md#replication) for `useSSL` and `primaryCA`.
 
+Each container has a health check on `/ready`: `docker compose ps` shows a replica as healthy once it is linked to its primary.
+
+## tls
+
+The first start makes a self-signed certificate in `tls/certs/`. The client then checks the server against it:
+
+```bash
+cd tls
+docker compose up --build
+```
+```bash
+pip install -r requirements.txt
+python client.py                 # from the same folder, in another terminal
+```
+
+The HTTP port uses TLS too: `curl --cacert certs/cert.pem https://localhost:1237/health`. For a replica, `primaryCA` plays the part of `cert` (see [replication](../docs/configuration.md#replication)).
+
 ## full
 
 A coffee gear shop on one primary and two replicas, with Prometheus and Grafana.
@@ -121,6 +179,7 @@ The shop writes to the primary as `shop` (role `write`) and reads its catalog fr
   - A live feed of every change of the products, prices, stocks, sales and orders: one `observe` on the primary, sent on to each open page as server-sent events.
   - A console that sends any command to any node, as admin. A write on a replica gives code `312`.
   - A key browser by node and prefix (`keys`, `count`), with values and TTLs.
-  - Products (a transaction to add one with its price and stock, `cas` on the price, `setexat`, `expireat`), orders (`setby`, `delby`), the database (`save`, `lsaves`, `restore`, `flush`, `reload`, `readOnly` through `scfg`), users (`user add`, `passwd`, `role`, `del`) and the script (`script load`, `unload`).
+  - The connections (`clients`, `clients kill`) and the slow commands (`slowlog`) of the primary, which also writes an audit log.
+  - Products (a transaction to add one with its price and stock, `cas` on the price, `setexat`, `expireat`), orders (`setby`, `delby`), the database (`save`, `lsaves`, `restore`, `flush`, `reload`, `readOnly` through `scfg`), users (`user add`, `passwd`, `role`, `prefix`, `del`) and the script (`script load`, `unload`).
 
 The accounts of the servers are in [`full/config/`](full/config/): `shop`, `reader`, `admin` and `repl`, with the passwords `<name>-secret`.

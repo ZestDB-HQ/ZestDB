@@ -31,9 +31,13 @@ A session must first send:
 ```
 Authorization: <username>.<sha256(username+password)>
 ```
-The server replies with `{"code":0,...}` on success; on failure it replies with code `300` and closes the connection. Any other command sent before authentication gets the same answer: code `300`, then the connection is closed. With no user in `config.yaml`, no client can authenticate. Each user has a role, checked on every command (see [users and roles](configuration.md#users-and-roles)). Deleting a user or changing its password (`user del`, `user passwd`, or a `reload`) closes its open connections: an idle one at once, a busy one after its current command, the rest of the batch being answered with code `302`.
+The server replies with `{"code":0,...}` on success; on failure it replies with code `300` and closes the connection. Any other command sent before authentication gets the same answer: code `300`, then the connection is closed. With no user in `config.yaml`, no client can authenticate. Each user has a role, checked on every command (see [users and roles](configuration.md#users-and-roles)). Deleting a user, or changing its password or its key prefix (`user del`, `user passwd`, `user prefix`, or a `reload`), closes its open connections: an idle one at once, a busy one after its current command. If the user is gone or its password changed, the rest of the batch is answered with code `302`.
 
-A user is locked out for 60 seconds after 5 failed authentications. The lock is per user rather than per address, so it still works behind a proxy such as ngrok (where every client comes from `127.0.0.1`); the flip side is that anyone can lock a known user out for a minute.
+A user is locked out for 60 seconds after 5 failed authentications in a row from the same address. The lock only holds for that user from that address: someone who knows a user name cannot lock its owner out, unless they share an address.
+
+- IPv6 addresses are counted by `/64` network, since a client can usually take any address of its own.
+- Behind a proxy or a NAT (ngrok, some Docker setups), every client comes from the same address, so they share the lock.
+- An attacker with many addresses gets 5 attempts a minute from each: use long random passwords, and restrict the addresses with `NetworkValidation` where you can.
 
 Without `useSSL` the token travels in clear and a captured token can be replayed, so enable SSL outside a trusted network.
 
@@ -93,7 +97,7 @@ After a successful `observe` (see [observing keys](commands.md#observing-keys)),
 - `value` is always a string, even when it holds JSON (unlike the response of `get`). Bytes that are not valid UTF-8 are replaced, as in every response.
 - An empty line is a heartbeat, sent every second when there is nothing else: a client that gets nothing for a few seconds can take the link as dead.
 - The idle timeout no longer applies. The client sends nothing more: any request, even a second `observe`, closes the link. In the same batch, a second `observe` gets code `301`.
-- The server closes the link when events would be missing: the client has more than 16 MiB of events to read, the server itself fell more than `historySize` writes behind, or a `restore` (on a replica, a full sync) replaced the data. Deleting the user or changing its password closes it too.
+- The server closes the link when events would be missing: the client has more than 16 MiB of events to read, the server itself fell more than `historySize` writes behind, or a `restore` (on a replica, a full sync) replaced the data. It closes it too when the user is deleted, or its password or key prefix changes, and on a `clients kill`.
 - Under load, events are sent in groups, every 5 ms. As for replication, an event may be sent just before its write is synced to disk.
 
 ## Response format
@@ -104,7 +108,7 @@ Each command yields one JSON object:
 ```
 
 - `code`: `0` on success, otherwise the error code. Every code is listed in [return codes](return-codes.md).
-- `response`: the data returned by the command (a string, or a JSON array/object for bulk operations); empty when the command returns no data, and on errors, except script errors, where it holds the error message.
+- `response`: the data returned by the command (a string, or a JSON array/object for bulk operations); empty when the command returns no data, and on errors, with [two exceptions](return-codes.md): script errors, and a `multi` that a command stopped.
 - `affectedRows`: number of affected entries.
 
 Multiple commands in one request are answered with responses separated by `\r\n\r\n` and terminated by a trailing newline.

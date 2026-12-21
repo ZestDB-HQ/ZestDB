@@ -16,7 +16,7 @@
 {% block content %}
 <h1>Admin</h1>
 <div class="tabs">
-  {% for id, label in [('replication', 'Replication'), ('live', 'Live'), ('console', 'Console'), ('keys', 'Keys'), ('products', 'Products'), ('orders', 'Orders'), ('database', 'Database'), ('users', 'Users'), ('scripts', 'Scripts')] %}
+  {% for id, label in [('replication', 'Replication'), ('live', 'Live'), ('console', 'Console'), ('keys', 'Keys'), ('products', 'Products'), ('orders', 'Orders'), ('database', 'Database'), ('users', 'Users'), ('activity', 'Activity'), ('scripts', 'Scripts')] %}
   <a href="#{{ id }}" data-tab="{{ id }}">{{ label }}</a>{% endfor %}
 </div>
 
@@ -94,7 +94,7 @@
     {% endfor %}
   </table>
   <p class="muted">A price is changed with <code>cas</code>: if someone changed it since this page was loaded, the change is refused. The <code>price_is_cents</code> and <code>sale_in_range</code> triggers reject a negative price or a discount above 90 %, and deleting a product runs the <code>product_cascade</code> trigger, which deletes its price, stock and sale.</p>
-  <h2>New product · <code>setnx</code></h2>
+  <h2>New product · <code>multi</code></h2>
   <form class="card inline" method="post" action="/admin/product">
     <input name="pid" placeholder="id" pattern="[a-z0-9-]{1,24}" required size="10"><input name="name" placeholder="name" required>
     <input name="description" placeholder="description"><input name="price" placeholder="price (cents)" required size="10"><input name="stock" placeholder="stock" required size="6">
@@ -141,21 +141,38 @@
 
 <section id="users">
   <div class="row">
-    <table><tr><th>User (<code>user ls</code>)</th><th>Role</th><th></th></tr>
-      {% for u in users %}<tr><td>{{ u.name }}</td><td>{{ u.role }}</td><td>
+    <table><tr><th>User (<code>user ls</code>)</th><th>Role</th><th>Keys</th><th></th></tr>
+      {% for u in users %}<tr><td>{{ u.name }}</td><td>{{ u.role }}</td><td>{{ u.key_prefix or 'all' }}</td><td>
         <form class="inline" method="post" action="/admin/users"><input type="hidden" name="name" value="{{ u.name }}">
           <select name="role">{% for r in ['read', 'write', 'admin', 'replica'] %}<option {{ 'selected' if r == u.role }}>{{ r }}</option>{% endfor %}</select>
           <button class="secondary" name="action" value="role">Set role</button>
           <input name="password" type="password" placeholder="new password" size="10"><button class="secondary" name="action" value="passwd">passwd</button>
+          <input name="prefix" placeholder="key prefix" value="{{ u.key_prefix or '' }}" size="8"><button class="secondary" name="action" value="prefix">Set prefix</button>
           <button class="danger" name="action" value="del" onclick="return confirm('Delete {{ u.name }}?')">Delete</button></form></td></tr>{% endfor %}
     </table>
     <form class="card" method="post" action="/admin/users">
       <h2 style="margin-top:0"><code>user add</code></h2>
       <p><input name="name" placeholder="name" required> <input name="password" type="password" placeholder="password" required></p>
-      <p><select name="role">{% for r in ['read', 'write', 'admin', 'replica'] %}<option>{{ r }}</option>{% endfor %}</select> <button name="action" value="add">Add</button></p>
+      <p><select name="role">{% for r in ['read', 'write', 'admin', 'replica'] %}<option>{{ r }}</option>{% endfor %}</select> <input name="prefix" placeholder="key prefix (optional)"> <button name="action" value="add">Add</button></p>
+      <p class="muted">With a key prefix such as <code>stock:</code>, a <code>read</code> or <code>write</code> user reaches no other key.</p>
       <p class="muted">These are the database's users, on the primary (<code>config.yaml</code> is rewritten), not the shop's accounts. Deleting <code>shop</code> or <code>admin</code> breaks this app; deleting <code>repl</code> stops the replication at the replicas' next login.</p>
     </form>
   </div>
+</section>
+
+<section id="activity">
+  <h2>Connections to the primary · <code>clients</code></h2>
+  <table><tr><th>Id</th><th>User</th><th>Address</th><th>Kind</th><th>Age</th><th></th></tr>
+    {% for c in clients %}<tr><td>{{ c.id }}</td><td>{{ c.user or '–' }}</td><td>{{ c.ip }}</td><td>{{ c.kind }}</td><td>{{ c.age }} s</td><td>
+      <form class="inline" method="post" action="/admin/clients"><button class="danger" name="id" value="{{ c.id }}">clients kill</button></form></td></tr>{% endfor %}
+  </table>
+  <p class="muted">Close a replica's link: it connects again and resumes where it was. Close the observer's: the live feed is back a second later.</p>
+  <h2>Slow commands · <code>slowlog</code></h2>
+  <table><tr><th>When</th><th>Took</th><th>User</th><th>Command</th></tr>
+    {% for s in slow %}<tr><td>{{ s.time.strftime('%H:%M:%S') }}</td><td>{{ '%.0f'|format(s.ms) }} ms</td><td>{{ s.user }}</td><td><code>{{ s.command[:160] }}</code></td></tr>
+    {% else %}<tr><td colspan="4" class="muted">Nothing took 20 ms. Try the replication test with 10000 writes, then <code>getby re .*</code> in the console.</td></tr>{% endfor %}
+  </table>
+  <p class="muted">Every admin command, with its author and address, is in the audit log: <code>docker compose exec primary cat archive/audit.log</code>.</p>
 </section>
 
 <section id="scripts">

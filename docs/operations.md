@@ -20,6 +20,20 @@ The process also starts the HTTP monitoring server and an interactive REPL. Type
 
 A client that loses its connection without a reply cannot know whether its last request was applied. The writes of a request that ran are in the WAL either way, so retry it only if it is safe to apply twice.
 
+## Connections
+
+`clients` (admin role) lists the open connections, and `clients kill <id>` closes one:
+
+```json
+[{"age":3600,"id":1,"ip":"10.0.0.5","kind":"replica","port":51234,"user":"repl"},
+ {"age":12,"id":42,"ip":"10.0.0.8","kind":"client","port":40022,"user":"bob"}]
+```
+
+- `age` is in seconds. `user` is `null` until the client logs in.
+- `kind` is `client`, `observer` (the link of an `observe`) or `replica`.
+- `clients kill` closes at once: a command already running finishes, but its reply may not be sent. Code `313` means that no open connection has this id.
+- The client may connect again, and most libraries do so by themselves. To keep someone out, change the password or delete the user (`user passwd`, `user del`), which also closes their connections, or restrict the addresses with `NetworkValidation`.
+
 ## Docker
 
 An image is published on Docker Hub as `benahmedadam/zestdb`: `latest` and `sha-<commit>` for each merge into `main`, `dev` and `dev-sha-<commit>` for each merge into `dev`. To build it locally: `docker build -t zestdb .` The Docker Hub page is [`docker/README.md`](https://github.com/ZestDB-HQ/ZestDB/blob/main/docker/README.md): update it with the image. Docker Compose examples (an app, monitoring, replication, and a full stack with all three) are in [`examples/`](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples).
@@ -67,6 +81,60 @@ Then:
 ## Database summary
 
 `info` (or `stats`, read role) returns the number of keys, the size of the database on disk, the cache hit ratio and the most recent archive as JSON (see [commands](commands.md)).
+
+## Slow commands
+
+`slowlog` (admin role) lists the latest 128 commands that took at least `SlowLogThreshold` milliseconds (100 by default), the newest first:
+
+```json
+[{"time":"2026-12-21T09:20:11.904Z","user":"bob","ip":"10.0.0.9","command":"getby re .*[0-9]+","code":0,"ms":412.7}]
+```
+
+- `ms` is the time spent running the command, waits for other commands included. The network is not counted, nor the disk sync that ends a batch.
+- `time` is when it ended. The passwords, `user` and `ip` follow the rules of the [audit log](#audit-log). Values are shown, up to 500 characters per command.
+- The list is in memory only: a restart or `slowlog clear` empties it.
+- To change the threshold, edit `config.yaml`, then `reload`. `0` turns the slow log off.
+- What often shows up: patterns over many keys (`getby`, `keys`, and `re` above all), `save` and `restore`, and Lua functions that loop over keys.
+
+## Health checks
+
+The HTTP server (`WebPort`) has two probes, which answer a small JSON object:
+
+| Path | `200` | `503` |
+| --- | --- | --- |
+| `/health` | The server runs. | It is stopping. |
+| `/ready` | It also is a primary, or a replica linked to its primary. | A replica that lost its primary: it still answers, but its data gets old. |
+
+```json
+{"connected":false,"role":"replica","status":"unavailable"}
+```
+
+- Use `/health` to decide on a restart: restarting a replica does not bring its primary back. Use `/ready` to decide whether to send it reads.
+- Nothing answers while the server starts (WAL replay included).
+- The probes follow `NetworkValidation`, like the whole HTTP server: the address that sends them must be allowed, or they get `403`.
+
+Kubernetes:
+
+```yaml
+startupProbe:                 # gives the WAL replay up to 5 minutes
+  httpGet: { path: /health, port: 1237 }
+  periodSeconds: 5
+  failureThreshold: 60
+livenessProbe:
+  httpGet: { path: /health, port: 1237 }
+readinessProbe:
+  httpGet: { path: /ready, port: 1237 }
+```
+
+Docker Compose (the image has no `curl`):
+
+```yaml
+healthcheck:
+  test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/1237; printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3; head -1 <&3 | grep -q 200"]
+  start_period: 60s
+```
+
+With `useSSL`, set `scheme: HTTPS` in Kubernetes; the Compose line only works without TLS.
 
 ## HTTP monitoring
 
@@ -117,6 +185,23 @@ histogram_quantile(0.99, sum by (le, op) (rate(zestdb_request_duration_seconds_b
 sum(rate(zestdb_cache_misses_total[5m])) / sum(rate(zestdb_requests_total[5m]))          # cache miss ratio
 1 - sum(zestdb_live_bytes) / sum(zestdb_stored_bytes)                                    # share of dead data
 ```
+
+## Audit log
+
+Set `AuditLogPath` in `config.yaml` to record every admin command, one JSON object per line:
+
+```json
+{"time":"2026-12-21T09:14:03.512Z","user":"root","ip":"10.0.0.8","command":"user passwd bob \"***\"","code":0}
+{"time":"2026-12-21T09:15:40.087Z","user":"bob","ip":"10.0.0.9","command":"flush","code":301}
+```
+
+- The admin commands are those of the [`admin` role](configuration.md#users-and-roles). The refused (`301`) and the failed ones are there too, with their [code](return-codes.md).
+- `time` is in UTC. `ip` is `null` for the server's console, whose user is `ZestLocalAdmin`. Behind a proxy, it is the proxy's address.
+- Passwords are replaced by `***`, and the code of a `script load` is left out. A command longer than 500 characters is cut.
+- The server never deletes nor empties the file. It opens it for each line, so you can move it or use `logrotate` without a restart.
+- The server refuses to start if it cannot write the file. If a write fails later, the command still runs and the error goes to the server's log.
+- Changing the path needs a restart. Keep the file outside `DbPath`: a `restore` replaces that folder, and archives and replicas get a copy of it.
+- Failed logins are not commands, so they are not there.
 
 ## Logging
 

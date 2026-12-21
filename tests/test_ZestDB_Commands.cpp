@@ -954,6 +954,330 @@ TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd multi applies nothing when a command
     REQUIRE(multiCodes(db->execCmd("multi\ncheck k \"v\"\nd k")) == "303 1:303");
 }
 
+TEST_CASE_METHOD(ZestDBCmdFixture, "A user limited to a prefix reaches no other key", "[commands][prefix]") {
+    const auto as = [&](const std::string& cmd) { return db->execCmd(cmd, Role::Write, true, "tenant", "app1:"); };
+    const std::vector<std::string> outside = { "app2:k", "app1", "app10:k", "APP1:k", "k", "xapp1:k" };
+    for (const auto& key : outside) {
+        db->execCmd("s " + key + " \"[1,\\\"secret\\\"]\"");
+    }
+    db->execCmd(R"(setex app2:ttl 600 "secret")");
+    db->execCmd(R"(s app2:n "7")");
+    db->execCmd(R"(s app1:mine "v")");
+    const std::string before = db->execCmd("getby re ^(?!app1:).* lim 100").response;
+
+    for (const auto& key : outside) {
+        for (const std::string cmd : { "get {}",
+                                       "exists {}",
+                                       "ttl {}",
+                                       "check {} absent",
+                                       "check {} \"x\"",
+                                       "jget {} /0",
+                                       "set {} \"x\"",
+                                       "setex {} 10 \"x\"",
+                                       "setexat {} 99999999999999 \"x\"",
+                                       "expire {} 10",
+                                       "expireat {} 99999999999999",
+                                       "persist {}",
+                                       "setnx {} \"x\"",
+                                       "setnx {} \"x\" ex 5",
+                                       "cas {} \"x\" \"y\"",
+                                       "delif {} \"x\"",
+                                       "getdel {}",
+                                       "getset {} \"x\"",
+                                       "jset {} /0 \"1\"",
+                                       "jdel {} /0",
+                                       "incr {}",
+                                       "decr {}",
+                                       "del {}" }) {
+            const std::string line = std::vformat(cmd, std::make_format_args(key));
+            INFO(line);
+            const ResultType r = as(line);
+            REQUIRE(r.code == ResultType::Code::PermissionDenied);
+            REQUIRE(r.response.empty());
+        }
+        REQUIRE(multiCodes(as("multi\nset app1:a \"1\"\nset " + key + " \"1\"")) == "301 1:301");
+        REQUIRE(multiCodes(as("multi\ncheck " + key + " absent")) == "301 0:301");
+        REQUIRE(multiCodes(as("multi\ngetdel " + key)) == "301 0:301");
+    }
+    REQUIRE(as("get app1:a").code == ResultType::Code::KeyNotFound); // the refused multi wrote nothing
+
+    // The patterns only see the user's keys, whatever they ask for
+    for (const char* pattern : { "sw app", "ct :", "ct secret", "re .*", "re app2:.*", "eq app2:k", "ew k" }) {
+        INFO(pattern);
+        for (const char* option : { "", " lim 100", " lim 100 after a" }) {
+            for (const char* cmd : { "keys ", "getby " }) {
+                const ResultType r = as(std::string(cmd) + pattern + option);
+                REQUIRE(r.code == ResultType::Code::Success);
+                REQUIRE(r.response.find("app2") == std::string::npos);
+                REQUIRE(r.response.find("secret") == std::string::npos);
+            }
+        }
+        as(std::string("setby ") + pattern + " \"owned\"");
+        as(std::string("setby ") + pattern + " \"owned\" lim 50");
+        as(std::string("delby ") + pattern + " lim 50");
+        as(std::string("delby ") + pattern);
+    }
+    REQUIRE(db->execCmd("getby re ^(?!app1:).* lim 100").response == before);
+    REQUIRE(as("count").response == "0");
+    REQUIRE(as("keys").response == "[]");
+    REQUIRE(as("info").code == ResultType::Code::PermissionDenied);
+    REQUIRE(as("stats").code == ResultType::Code::PermissionDenied);
+
+    // Everything works inside the prefix
+    REQUIRE(as(R"(set app1:a "1")").code == ResultType::Code::Success);
+    REQUIRE(as("incr app1:a").response == "2");
+    REQUIRE(multiCodes(as("multi\ncheck app1:a \"2\"\nset app1:b \"x\"")) == "0 0 0");
+    REQUIRE(as("keys").response == R"(["app1:a","app1:b"])");
+    REQUIRE(as("setby re .* \"z\"").affectedRows == 2);
+    REQUIRE(as("count").response == "2");
+    REQUIRE(as("delby re .*").affectedRows == 2);
+    // The limit ends with the command
+    REQUIRE(db->execCmd("get app2:n").response == "7");
+}
+
+TEST_CASE("The setby and delby of a limited user are replayed within its prefix", "[commands][prefix]") {
+    TempDbDir tmp("zestdb_test_prefix_wal", "", 29569);
+    const fs::path crashed = tmp.dir / "crashed";
+    {
+        ZestDB db;
+        for (const char* key : { "app1:a", "app1:b", "app2:a", "app2:b" }) {
+            db.execCmd(std::format(R"(s {} "old")", key));
+        }
+        REQUIRE(db.execCmd(R"(setby ew a "new")", Role::Write, true, "tenant", "app1:").affectedRows == 1);
+        REQUIRE(db.execCmd("delby ew b", Role::Write, true, "tenant", "app1:").affectedRows == 1);
+        fs::copy(tmp.dir / "db", crashed, fs::copy_options::recursive);
+    }
+    fs::remove_all(tmp.dir / "db");
+    fs::rename(crashed, tmp.dir / "db");
+    ZestDB db;
+    REQUIRE(db.execCmd("getby re .* lim 10").response == R"([{"app1:a":"new"},{"app2:a":"old"},{"app2:b":"old"}])");
+}
+
+TEST_CASE("The audit log holds every admin command, without any password", "[commands][audit]") {
+    TempDbDir tmp("zestdb_test_audit", "AuditLogPath: logs/audit.log\nusers:\n  - user: root\n    role: admin\n    password: r\n", 29569);
+    const fs::path file = tmp.dir / "logs" / "audit.log";
+    const auto lines = [&] {
+        std::ifstream in(file);
+        std::vector<nlohmann::ordered_json> all;
+        for (std::string line; std::getline(in, line);) {
+            all.push_back(nlohmann::ordered_json::parse(line));
+        }
+        return all;
+    };
+    ZestDB db;
+    REQUIRE(lines().empty());
+
+    const auto run = [&](const std::string& cmd, Role role = Role::Admin) { return db.execCmd(cmd, role, true, "ada", "", "10.0.0.7").code; };
+    run(R"(s k "v")"); // not an admin command
+    run("get k");
+    run("nope");
+    REQUIRE(lines().empty());
+
+    REQUIRE(run("SCFG  CacheSize 50") == ResultType::Code::Success);
+    REQUIRE(run("flush", Role::Write) == ResultType::Code::PermissionDenied);
+    REQUIRE(run("restore missing.zip") != ResultType::Code::Success);
+    db.execCmd("save", Role::Admin, true, "ZestLocalAdmin");
+    auto log = lines();
+    REQUIRE(log.size() == 4);
+    REQUIRE(std::regex_match(log[0]["time"].get<std::string>(), std::regex(R"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)")));
+    log[0].erase("time");
+    REQUIRE(log[0].dump() == R"({"user":"ada","ip":"10.0.0.7","command":"SCFG  CacheSize 50","code":0})");
+    REQUIRE(log[1]["command"] == "flush");
+    REQUIRE(log[1]["code"] == 301);
+    REQUIRE(log[2]["code"] != 0);
+    REQUIRE(log[3]["user"] == "ZestLocalAdmin");
+    REQUIRE(log[3]["ip"].is_null());
+
+    // However it is typed, a password never reaches the file
+    for (const auto& [cmd, logged] : std::vector<std::pair<std::string, std::string>>{
+             { R"(user add bob "S3cr\"et x" write  app1:)", R"(user add bob "***" write  app1:)" },
+             { R"(user passwd bob "S3cret")", R"(user passwd bob "***")" },
+             { R"(user passwd bob S3cret)", R"(user passwd bob "***")" },
+             { R"(user passwd bob "S3cret)", R"(user passwd bob "***")" },
+             { R"(user passwd bob "a" S3cret)", R"(user passwd bob "***")" },
+             { R"(user add eve "a"S3cret" admin)", R"(user add eve "***")" },
+             { R"(user add eve "a" S3cret)", R"(user add eve "***")" },
+             { R"(user add "S3cret" eve)", R"(user add *** "***")" },
+             { R"(user pasword bob "S3cret")", R"(user pasword bob "***")" },
+             { "USER PASSWD bob \"S3cret\"", R"(user PASSWD bob "***")" },
+             { "user role bob read", "user role bob read" },
+             { "user prefix bob", "user prefix bob" },
+             { "user del bob", "user del bob" },
+             { "user ls", "user ls" },
+             { R"(script load lib "local token = 'S3cret'")", "script load lib" },
+             { "script del lib", "script del lib" },
+             { "script ls", "script ls" },
+         }) {
+        INFO(cmd);
+        run(cmd);
+        REQUIRE(lines().back()["command"] == logged);
+    }
+    std::ifstream in(file);
+    const std::string all(std::istreambuf_iterator<char>(in), {});
+    REQUIRE(all.find("S3cret") == std::string::npos);
+    REQUIRE(all.find("S3cr") == std::string::npos);
+
+    // One line per command, whatever it holds
+    const size_t before = lines().size();
+    run("restore a\nforged \xff " + std::string(100000, 'x'));
+    REQUIRE(lines().size() == before + 1);
+    REQUIRE(lines().back()["command"].get<std::string>().size() < 600);
+
+    // The file can be rotated under the server, and its path only changes with a restart
+    in.close();
+    fs::rename(file, tmp.dir / "logs" / "audit.log.1");
+    run("gcfg");
+    REQUIRE(lines().size() == 1);
+    tmp.writeConfig(std::format("DbPath: {}\nMaxKeySize: 255\nDBPort: 29569\nWebPort: 29570\nAutoArchiveSaving: false\n", (tmp.dir / "db").string()));
+    REQUIRE(run("reload") == ResultType::Code::ConfigNotReloadable);
+    REQUIRE(lines().size() == 2);
+}
+
+TEST_CASE("slowlog keeps the latest commands above the threshold", "[commands][slowlog]") {
+    TempDbDir tmp("zestdb_test_slowlog", "SlowLogThreshold: 5\n", 29569);
+    ZestDB db;
+    const auto list = [&] { return nlohmann::ordered_json::parse(db.execCmd("slowlog").response); };
+    REQUIRE(list().empty());
+    REQUIRE(db.execCmd("slowlog").response == "[]");
+    db.execCmd(R"lua(script load busy "zest.register_function(\"busy\", function(n) local x = 0 for i = 1, tonumber(n) do x = x + i end return x end)")lua");
+    db.execCmd("slowlog clear"); // loading a script may be slow too
+    REQUIRE(list().empty());
+
+    REQUIRE(db.execCmd(R"(call busy "4000000")", Role::Write, true, "ada", "", "10.0.0.7").code == ResultType::Code::Success);
+    db.execCmd("get k");
+    auto slow = list();
+    REQUIRE(slow.size() == 1);
+    REQUIRE(slow[0]["ms"].get<double>() >= 5);
+    REQUIRE(slow[0]["ms"].get<double>() < 60000);
+    slow[0].erase("ms");
+    slow[0].erase("time");
+    REQUIRE(slow[0].dump() == R"({"user":"ada","ip":"10.0.0.7","command":"call busy \"4000000\"","code":0})");
+
+    // The newest first, and only the latest ones
+    for (int i = 0; i < 130; i++) {
+        db.execCmd(std::format(R"(call busy "{}")", 2000000 + i));
+    }
+    slow = list();
+    REQUIRE(slow.size() == 128);
+    REQUIRE(slow[0]["command"] == R"(call busy "2000129")");
+    REQUIRE(slow[127]["command"] == R"(call busy "2000002")");
+    REQUIRE(db.execCmd("slowlog").affectedRows == 128);
+    REQUIRE(db.execCmd("SLOWLOG CLEAR").affectedRows == 128);
+    REQUIRE(list().empty());
+
+    REQUIRE(db.execCmd("slowlog nope").code == ResultType::Code::UnknownCommand);
+    REQUIRE(db.execCmd("slowlog", Role::Write).code == ResultType::Code::PermissionDenied);
+
+    // A reload changes the threshold; 0 turns it off
+    tmp.writeConfig(std::format("DbPath: {}\nMaxKeySize: 255\nDBPort: 29569\nWebPort: 29570\nArchiveStoragePath: {}\nAutoArchiveSaving: false\nSlowLogThreshold: 0\n", (tmp.dir / "db").string(), (tmp.dir / "archive").string()));
+    REQUIRE(db.execCmd("reload").code == ResultType::Code::Success);
+    db.execCmd("slowlog clear");
+    db.execCmd(R"(call busy "4000000")");
+    REQUIRE(list().empty());
+}
+
+TEST_CASE("The probes /health and /ready tell a lost replica from a stopped server", "[commands][health]") {
+    const auto probe = [](const std::string& name, const std::string& config) {
+        TempDbDir tmp(name, config, 29569);
+        ZestDB db;
+        std::thread http([&db] { db.httpServer().listen("127.0.0.1", 29570); });
+        db.httpServer().wait_until_ready();
+        httplib::Client client("127.0.0.1", 29570);
+        const auto health = client.Get("/health");
+        const auto ready = client.Get("/ready");
+        db.httpServer().stop();
+        http.join();
+        REQUIRE(health);
+        REQUIRE(ready);
+        return std::format("{} {} | {} {}", health->status, health->body, ready->status, ready->body);
+    };
+    REQUIRE(probe("zestdb_test_health", "") == R"(200 {"role":"primary","status":"ok"} | 200 {"role":"primary","status":"ok"})");
+    // Its primary does not answer
+    REQUIRE(probe("zestdb_test_health_replica", "replication:\n  role: replica\n  primary: 127.0.0.1:29590\n  user: repl\n  password: p\n") ==
+            R"(200 {"connected":false,"role":"replica","status":"ok"} | 503 {"connected":false,"role":"replica","status":"unavailable"})");
+}
+
+TEST_CASE("The server refuses to start without the audit log it was asked for", "[commands][audit]") {
+    TempDbDir tmp("zestdb_test_audit_bad", "AuditLogPath: logs\n", 29569);
+    fs::create_directories(tmp.dir / "logs");
+    REQUIRE_THROWS(ZestDB());
+}
+
+TEST_CASE("Rewriting config.yaml keeps the strings that need quotes", "[commands][config]") {
+    for (const std::string value : { "[0-9:]+", "10.0.0.1 #x", "a: b", "app:", "-x", "- x", "*", "&a", "!t", "%d", "@h", "{a}", "x\\\\.y \\\"q\\\"", "null", "12", "'q'" }) {
+        INFO(value);
+        TempDbDir tmp("zestdb_test_config_quotes", "users:\n  - user: root\n    role: admin\n    password: r\n    note: \"" + value + "\"\nreplication:\n  allowedReplicas: '[0-9:]+'\nother: \"" + value + "\"\n", 29569);
+        const auto read = [&] {
+            std::ifstream in(tmp.dir / "config.yaml");
+            return std::string(std::istreambuf_iterator<char>(in), {});
+        };
+        ZestDB db;
+        REQUIRE(db.execCmd("scfg CacheSize 77").code == ResultType::Code::Success);
+        const std::string saved = read();
+        REQUIRE(db.execCmd("reload").code == ResultType::Code::Success);
+        REQUIRE(db.execCmd(R"(user add bob "b")").code == ResultType::Code::Success);
+        REQUIRE(db.execCmd("reload").code == ResultType::Code::Success);
+        // Written once or twice, the value reads the same
+        REQUIRE(db.execCmd("scfg CacheSize 77").code == ResultType::Code::Success);
+        const auto lineOf = [](const std::string& text) { return text.substr(text.find("\nother:"), text.find('\n', text.find("\nother:") + 1) - text.find("\nother:")); };
+        REQUIRE(lineOf(read()) == lineOf(saved));
+        REQUIRE(lineOf(saved) == "\nother: \"" + value + "\"");
+    }
+}
+
+TEST_CASE("keyPrefix is read from config.yaml and kept by the user commands", "[commands][prefix]") {
+    const std::string users = "users:\n  - user: root\n    role: admin\n    password: r\n  - user: tenant\n    password: t\n    keyPrefix: 'app1:'\n";
+    {
+        TempDbDir tmp("zestdb_test_prefix_config", users, 29569);
+        const auto rights = [](ZestDB& db) { return db.rightsOf("tenant", sha256(sha256("tenantt"))); };
+        ZestDB db;
+        REQUIRE(rights(db)->keyPrefix == "app1:");
+        REQUIRE(db.rightsOf("root", sha256(sha256("rootr")))->keyPrefix.empty());
+        REQUIRE(db.execCmd("user ls").response == R"([{"role":"admin","user":"root"},{"keyPrefix":"app1:","role":"write","user":"tenant"}])");
+        // An admin or a replica cannot be limited: the prefix would silently stop protecting anything
+        REQUIRE(db.execCmd("user role tenant admin").code == ResultType::Code::InvalidRole);
+        REQUIRE(db.execCmd("user role tenant replica").code == ResultType::Code::InvalidRole);
+        REQUIRE(db.execCmd("user role tenant read").code == ResultType::Code::Success);
+        REQUIRE(rights(db)->keyPrefix == "app1:");
+        REQUIRE(db.execCmd("reload").code == ResultType::Code::Success); // from the file `user role` rewrote
+        REQUIRE(rights(db)->keyPrefix == "app1:");
+        REQUIRE(rights(db)->role == Role::Read);
+
+        // `user prefix` and `user add` write it to the file too
+        const auto listed = [&](const std::string& entry) {
+            REQUIRE(db.execCmd("reload").code == ResultType::Code::Success);
+            return db.execCmd("user ls").response.find(entry) != std::string::npos;
+        };
+        REQUIRE(db.execCmd("user prefix tenant b\"c#:").code == ResultType::Code::Success);
+        REQUIRE(listed(R"({"keyPrefix":"b\"c#:","role":"read","user":"tenant"})"));
+        REQUIRE(db.execCmd("user prefix tenant").code == ResultType::Code::Success);
+        REQUIRE(listed(R"({"role":"read","user":"tenant"})"));
+        REQUIRE(db.execCmd(R"(user add carol "c c" write  app2: )").code == ResultType::Code::Success);
+        REQUIRE(listed(R"({"keyPrefix":"app2:","role":"write","user":"carol"})"));
+        REQUIRE(db.rightsOf("carol", sha256(sha256("carolc c")))->keyPrefix == "app2:");
+        REQUIRE(db.execCmd(R"(user add dave "d")").code == ResultType::Code::Success);
+        REQUIRE(listed(R"({"role":"write","user":"dave"})"));
+        for (const auto& [cmd, code] : std::vector<std::pair<std::string, ResultType::Code>>{
+                 { "user prefix root app1:", ResultType::Code::InvalidRole },
+                 { "user prefix nobody app1:", ResultType::Code::UserNotFound },
+                 { "user prefix", ResultType::Code::MissingArguments },
+                 { "user prefix tenant a b", ResultType::Code::InvalidUserName },
+                 { R"(user add eve "e" admin app1:)", ResultType::Code::InvalidRole },
+                 { R"(user add eve "e" app1:)", ResultType::Code::InvalidRole },
+                 { R"(user add eve "e" write app1: x)", ResultType::Code::InvalidValueFormat },
+             }) {
+            INFO(cmd);
+            REQUIRE(db.execCmd(cmd).code == code);
+        }
+        REQUIRE_FALSE(listed("eve"));
+    }
+    for (const char* bad : { "keyPrefix: ''", "keyPrefix: 'a b'", "keyPrefix: 12", "keyPrefix:", "role: admin\n    keyPrefix: 'a:'", "role: replica\n    keyPrefix: 'a:'" }) {
+        INFO(bad);
+        TempDbDir tmp("zestdb_test_prefix_bad", std::format("users:\n  - user: t\n    password: t\n    {}\n", bad), 29569);
+        REQUIRE_THROWS(ZestDB());
+    }
+}
+
 TEST_CASE_METHOD(ZestDBCmdFixture, "Concurrent multi transfers keep the total", "[commands][multi]") {
     constexpr int ACCOUNTS = 8;
     for (int i = 0; i < ACCOUNTS; i++) {
@@ -1043,6 +1367,76 @@ TEST_CASE("A crash keeps the whole of a multi, or nothing of it", "[commands][mu
         fs::resize_file(wal, fs::file_size(wal) - 1);
         REQUIRE(keysAfterRestart() == 0);
     }
+}
+
+TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd jget, jset and jdel work on a part of a JSON value", "[commands][json]") {
+    db->execCmd(R"(setex u 600 "{\"name\": \"Bob\", \"address\": {\"city\": \"Paris\"}, \"first name\": 1, \"tags\": [1.50]}")");
+    const auto get = [&](const std::string& pointer) { return db->execCmd("jget u " + pointer).response; };
+    REQUIRE(get("/address/city") == "\"Paris\"");
+    REQUIRE(get("/address") == R"({"city": "Paris"})");
+    REQUIRE(get(R"("/first name")") == "1");
+    REQUIRE(get(R"("")") == db->get("u").response);
+    REQUIRE(db->execCmd("JGET u /tags/0").affectedRows == 1);
+
+    auto set = db->execCmd(R"(jset u /address/city "\"Lyon\"")");
+    REQUIRE(set.code == ResultType::Code::Success);
+    REQUIRE(set.affectedRows == 1);
+    REQUIRE(db->execCmd(R"(jset u "/first name" "{\"a\": null}")").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd(R"(jset u /tags/- "true")").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd("jdel u /name").code == ResultType::Code::Success);
+    REQUIRE(db->get("u").response == R"({"address": {"city": "Lyon"}, "first name": {"a": null}, "tags": [1.50,true]})");
+    REQUIRE(std::stoi(db->execCmd("ttl u").response) > 0);
+
+    const std::string before = db->get("u").response;
+    db->execCmd(R"(s text "not json")");
+    for (const auto& [cmd, code] : std::vector<std::pair<std::string, ResultType::Code>>{
+             { "jget", ResultType::Code::MissingKey },
+             { "jget u", ResultType::Code::MissingArguments },
+             { "jset u /a", ResultType::Code::MissingValue },
+             { "jset u /a 1", ResultType::Code::InvalidValueFormat },
+             { R"(jset u /a "1" x)", ResultType::Code::InvalidValueFormat },
+             { "jget u /a x", ResultType::Code::InvalidValueFormat },
+             { R"(jdel u "/a)", ResultType::Code::InvalidValueFormat },
+             { "jget u address", ResultType::Code::InvalidPointer },
+             { R"(jset u /a~ "1")", ResultType::Code::InvalidPointer },
+             { R"(jdel u "")", ResultType::Code::InvalidPointer },
+             { R"(jset u /a "Lyon")", ResultType::Code::JsonOnly },
+             { R"(jset u /a "")", ResultType::Code::JsonOnly },
+             { "jget missing /a", ResultType::Code::KeyNotFound },
+             { R"(jset missing /a "1")", ResultType::Code::KeyNotFound },
+             { "jget text /a", ResultType::Code::NotJson },
+             { "jdel text /a", ResultType::Code::NotJson },
+             { "jget u /nope", ResultType::Code::PathNotFound },
+             { R"(jset u /nope/a "1")", ResultType::Code::PathNotFound },
+             { "jdel u /nope", ResultType::Code::PathNotFound },
+             { "jset u /a \"\\\"" + std::string(10000, 'x') + "\\\"\"", ResultType::Code::InvalidValue },
+         }) {
+        INFO(cmd.substr(0, 60));
+        REQUIRE(db->execCmd(cmd).code == code);
+    }
+    REQUIRE(db->execCmd("jget u /tags", Role::Read).code == ResultType::Code::Success);
+    REQUIRE(db->execCmd("jdel u /tags", Role::Read).code == ResultType::Code::PermissionDenied);
+    db->execCmd("scfg readonly true");
+    REQUIRE(db->execCmd("jdel u /tags").code == ResultType::Code::ReadOnly);
+    REQUIRE(db->get("u").response == before);
+}
+
+TEST_CASE_METHOD(ZestDBCmdFixture, "Concurrent jset on one key lose no field", "[commands][json]") {
+    db->execCmd(R"(s doc "{}")");
+    std::atomic<int> failed{ 0 };
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 8; t++) {
+        workers.emplace_back([&, t] {
+            for (int i = 0; i < 50; i++) {
+                failed += db->execCmd(std::format(R"(jset doc /f{}-{} "{}")", t, i, i)).code != ResultType::Code::Success;
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+    REQUIRE(failed == 0);
+    REQUIRE(nlohmann::json::parse(db->get("doc").response).size() == 400);
 }
 
 TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd getdel returns the value it deletes", "[commands][getdel]") {

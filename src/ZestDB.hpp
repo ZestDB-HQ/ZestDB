@@ -3,6 +3,8 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
+#include <map>
 #include <memory>
 #include <optional>
 #include <shared_mutex>
@@ -60,7 +62,14 @@ namespace Zest {
     struct UserEntry {
         std::string tokenHash; // sha256 of the token the client sends
         Role role;
-        UserLimits limits; // already resolved against the top-level limits
+        UserLimits limits;          // already resolved against the top-level limits
+        std::string keyPrefix = ""; // the only keys the user reaches start with it; empty for no limit
+    };
+
+    /// What a user may do.
+    struct UserRights {
+        Role role;
+        std::string keyPrefix;
     };
 
     /// The database: parses commands, checks permissions and values, runs the triggers, writes the WAL and coordinates the shards.
@@ -88,6 +97,12 @@ namespace Zest {
         /// Success if the value of `key` equals `expected`, KeyNotFound or ValueMismatch otherwise. With a null `expected`,
         /// Success if the key does not exist, KeyExists otherwise.
         ResultType check(const std::string& key, const std::string* expected);
+        /// The text of the JSON value at `pointer` (RFC 6901) in the value of `key`. PathNotFound if there is none, NotJson
+        /// if the value of `key` is not JSON.
+        ResultType jget(const std::string& key, std::string_view pointer);
+        /// Replaces or adds the JSON `value` at `pointer`, without a value deletes what is there. The rest of the document
+        /// and the TTL are kept. Written with cas, so another write is never lost: it starts over on a conflict.
+        ResultType jset(const std::string& key, std::string_view pointer, const std::string* value);
         /// Stores `value` (expiry date in ms, 0 for none), with validation, triggers and WAL.
         /// With `returnOld`, `response` holds the value it replaced, empty if there was none.
         ResultType set(const std::string& key, const std::string& value, uint64_t expiresAt = 0, bool returnOld = false);
@@ -125,15 +140,24 @@ namespace Zest {
         /// The archives of ArchiveStoragePath as a sorted JSON array.
         ResultType listSaves() const;
         /// `user add`: creates `name` with `password` and `roleName` (`write` when empty), in memory and in config.yaml.
-        ResultType addUser(const std::string& name, const std::string& password, const std::string& roleName);
+        /// With `keyPrefix`, the user only reaches the keys that start with it.
+        ResultType addUser(const std::string& name, const std::string& password, const std::string& roleName, const std::string& keyPrefix = "");
         /// `user passwd`: sets a new password and closes the user's open sessions.
         ResultType setUserPassword(const std::string& name, const std::string& password);
         /// `user role`: changes the role; open sessions get it from their next command.
         ResultType setUserRole(const std::string& name, const std::string& roleName);
+        /// `user prefix`: limits a user to the keys that start with `keyPrefix`, or lifts the limit when it is empty, and
+        /// closes the user's open sessions (an observer only checks its keys when it starts).
+        ResultType setUserPrefix(const std::string& name, const std::string& keyPrefix);
         /// `user del`: removes the user and closes its open sessions.
         ResultType deleteUser(const std::string& name);
         /// `user ls`: the users and their roles as a JSON array, sorted by name.
         ResultType listUsers() const;
+
+        /// `clients`: the open connections as a JSON array, the oldest first.
+        ResultType listClients();
+        /// `clients kill`: closes a connection at once. ClientNotFound if it is not open.
+        ResultType closeClient(uint64_t id);
 
         /// `info` / `stats`: the number of keys, the size of DbPath on disk, the cache hit ratio of the reads and the most
         /// recent archive, as a JSON object. The caller holds `writeMtx`.
@@ -166,7 +190,7 @@ namespace Zest {
         /// Parses `observe <mode> <pattern> [on set|del]` into `out`. Only a Session runs this command: it needs a
         /// connection to push the events on.
         static bool isObserve(std::string_view command);
-        ResultType parseObserve(const std::string& command, Role role, Observer& out) const;
+        ResultType parseObserve(const std::string& command, Role role, Observer& out, const std::string& keyPrefix = "") const;
         /// What a write of the replication log changed: nothing for a TTL change, several keys for a transaction. The
         /// events point into `event`.
         static std::vector<KeyEvent> keyEvents(const ReplicationEvent& event);
@@ -176,7 +200,9 @@ namespace Zest {
         /// Parses and runs one command line, after checking that `role` allows it.
         /// @param syncWal  sync the WAL before returning; the server passes false and syncs once per batch (group commit).
         /// @param user     the authenticated user, visible to scripts through `zest.caller()`.
-        ResultType execCmd(const std::string& command, Role role = Role::Admin, bool syncWal = true, const std::string& user = "");
+        /// @param keyPrefix  the keys the user is limited to (see checkKey()), empty for no limit.
+        /// @param ip       the client's address for the audit log, empty for the console.
+        ResultType execCmd(const std::string& command, Role role = Role::Admin, bool syncWal = true, const std::string& user = "", const std::string& keyPrefix = "", const std::string& ip = "");
         /// Syncs the WAL of every shard. @return false if one failed, in which case the batch must not be acknowledged.
         bool syncWAL();
         /// True if `token` is valid for `username`.
@@ -185,14 +211,16 @@ namespace Zest {
         std::optional<Role> authenticate(const std::string& username, const std::string& token) const;
         /// The current role of `username`, nullopt if the user was removed (checked on every command, so a reload applies at once).
         std::optional<Role> roleOf(const std::string& username) const;
-        /// Like roleOf(), but nullopt as well once the user's password changed: `tokenHash` is the one the session logged in with.
-        std::optional<Role> roleOf(const std::string& username, const std::string& tokenHash) const;
+        /// The current rights of `username`, nullopt if it was removed or its password changed: `tokenHash` is the one the
+        /// session logged in with.
+        std::optional<UserRights> rightsOf(const std::string& username, const std::string& tokenHash) const;
         /// The rate limiter of `username`, shared by all of its sessions; null when the user has no limit.
         std::shared_ptr<UserLimiter> limiterOf(const std::string& username) const;
-        /// False while `username` is locked out after too many failed authentications.
-        bool authAllowed(const std::string& username);
-        /// Counts a failed authentication (5 in a row lock the user out for 60 s), or forgets the failures after a success.
-        void recordAuthResult(const std::string& username, bool success);
+        /// False while `username` is locked out from `ip` after too many failed authentications.
+        bool authAllowed(const std::string& username, const std::string& ip);
+        /// Counts a failed authentication, or forgets the failures after a success. 5 failures in a row lock the user out
+        /// for 60 s from that address only, so nobody can lock a known user out for everyone.
+        void recordAuthResult(const std::string& username, const std::string& ip, bool success);
         /// True if `ip` matches the `NetworkValidation` regex.
         bool isAddressAllowed(const std::string& ip);
         bool isRunning() const;
@@ -295,6 +323,12 @@ namespace Zest {
             Locking locking;
         };
 
+        /// The JSON object that the audit and slow logs keep for a command, without the passwords and the code of the scripts.
+        static std::string logEntry(const Command& c, const std::string& user, const std::string& ip, ResultType::Code code, std::optional<double> ms = std::nullopt);
+        /// Appends an admin command, its result and who sent it to the audit log. A failure to write is only logged: it must
+        /// not stop an admin from repairing the server.
+        void audit(const Command& c, const std::string& user, const std::string& ip, ResultType::Code code);
+
         /// Every command name (short forms, after alias resolution) and how execCmd runs it.
         static const std::unordered_map<std::string_view, CommandSpec>& commandTable();
         /// Trims `raw`, splits it into words and resolves the command name. False for a blank line.
@@ -312,6 +346,7 @@ namespace Zest {
         ResultType cmdCas(Command& c);
         ResultType cmdDelif(Command& c);
         ResultType cmdCheck(Command& c);
+        ResultType cmdJson(Command& c);
         ResultType cmdMulti(Command& c);
         ResultType cmdIncr(Command& c);
         ResultType cmdDel(Command& c);
@@ -324,6 +359,8 @@ namespace Zest {
         ResultType cmdHelp(Command& c);
         ResultType cmdInfo(Command& c);
         ResultType cmdUser(Command& c);
+        ResultType cmdClients(Command& c);
+        ResultType cmdSlowlog(Command& c);
         ResultType cmdFlush(Command& c);
         ResultType cmdReload(Command& c);
         ResultType cmdSetConfig(Command& c);
@@ -343,7 +380,8 @@ namespace Zest {
         bool scripted() const;
         /// True while the WAL is replayed or a replicated write runs: the values were checked when first written.
         bool unchecked() const;
-        /// True when setby / delby must log each key they touch, not the command: for the triggers, or for the replicas.
+        /// True when setby / delby must log each key they touch, not the command: for the triggers, for the replicas, or for
+        /// a user limited to a prefix (replayed as is, the command would touch every key).
         bool logsRows() const;
         /// Runs the `before set` triggers on `value` (which they may change), then checks the new value again.
         ResultType beforeWrite(const std::string& key, std::string& value);
@@ -372,6 +410,9 @@ namespace Zest {
         ResultType checkWrite(const std::string& key, const std::string& value) const;
         /// Loads config.yaml and creates DbPath.
         void boot();
+        /// Every method that takes a key calls it, so the limit of a user holds for the commands and for the scripts it
+        /// calls: PermissionDenied for a key outside the caller's prefix, InvalidKey for a key longer than MaxKeySize.
+        ResultType::Code checkKey(std::string_view key) const;
         bool validateKey(std::string_view key) const;
         bool validateValue(std::string_view value) const;
         bool isJsonValid(std::string_view value) const;
@@ -423,8 +464,16 @@ namespace Zest {
         /// through a temporary file and a rename. @return false if the file could not be written.
         bool writeUsers(const std::unordered_map<std::string, UserEntry>& updated);
 
+        std::filesystem::path auditPath; // AuditLogPath, which a reload cannot change; empty for no audit log
+        std::mutex auditMtx;
+
+        static constexpr size_t SLOW_LOG_SIZE = 128;
+        std::atomic<unsigned int> slowLogThreshold{ 0 }; // the setting, readable without writeMtx
+        std::mutex slowLogMtx;
+        std::deque<std::string> slowLog; // the latest slow commands (see logEntry()), the newest first
+
         std::mutex authFailuresMtx;
-        std::unordered_map<std::string, std::pair<unsigned int, std::chrono::steady_clock::time_point>> authFailures; // user -> failures, locked until
+        std::map<std::pair<std::string, std::string>, std::pair<unsigned int, std::chrono::steady_clock::time_point>> authFailures; // (user, address) -> failures, locked until
 
         std::atomic<bool> running{ true };
         std::atomic<bool> archiving{ false }; // an archive or a restore is in progress: only one at a time

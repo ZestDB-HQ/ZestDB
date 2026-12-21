@@ -18,6 +18,13 @@ namespace Zest {
         // Set by ShardManager during a parallel command with a limit: the rows already taken by every shard
         std::atomic<unsigned int>* globalMatchCount = nullptr;
 
+        /// Also requires the key to start with `prefix`. An empty prefix changes nothing.
+        void restrictTo(const std::string& prefix) {
+            if (!prefix.empty()) {
+                this->func = [prefix, matches = std::move(this->func)](std::string_view k) { return k.starts_with(prefix) && (!matches || matches(k)); };
+            }
+        }
+
         /// Also requires the key to sort after `key` (`after <key>`), in byte order.
         void startAfter(std::string key) {
             this->func = [last = std::move(key), matches = std::move(this->func)](std::string_view k) { return k > last && (!matches || matches(k)); };
@@ -52,6 +59,7 @@ namespace Zest {
             PayloadTooLarge = 111,
             InvalidIncrement = 112,
             InvalidValueFormat = 113,
+            InvalidPointer = 114,
 
             KeyNotFound = 200,
             InvalidKey = 201,
@@ -65,6 +73,8 @@ namespace Zest {
             ArchiveNotFound = 209,
             InvalidArchive = 210,
             TransactionConflict = 211,
+            NotJson = 212,
+            PathNotFound = 213,
 
             AuthFailed = 300,
             PermissionDenied = 301,
@@ -79,6 +89,7 @@ namespace Zest {
             ReplicaNotAllowed = 310,
             NotPrimary = 311,
             ReplicaReadOnly = 312,
+            ClientNotFound = 313,
 
             UnknownConfigParam = 400,
             InvalidConfigValue = 401,
@@ -139,6 +150,8 @@ namespace Zest {
         std::filesystem::path WalPath;
         std::filesystem::path SSLCertPath;
         std::filesystem::path SSLKeyPath;
+        std::filesystem::path AuditLogPath;  // empty: no audit log
+        unsigned int SlowLogThreshold = 100; // in ms; 0: no slow log
         std::filesystem::path ArchiveStoragePath;
 
         unsigned long SegSize = 128000;

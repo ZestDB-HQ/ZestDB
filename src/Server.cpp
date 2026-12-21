@@ -31,6 +31,9 @@ namespace Zest {
           activeSessions_(std::move(activeSessions)),
           hub_(std::move(hub)) {
         this->activeSessions_->fetch_add(1);
+        static std::atomic<uint64_t> nextId{ 1 };
+        this->info_.id = nextId.fetch_add(1);
+        this->info_.since = std::chrono::steady_clock::now();
     }
 
     Session::~Session() {
@@ -54,6 +57,11 @@ namespace Zest {
             return;
         }
         this->remote_ip_ = clientAddress(remote.address().to_string());
+        {
+            std::lock_guard<std::mutex> lock(this->infoMtx_);
+            this->info_.ip = this->remote_ip_;
+            this->info_.port = remote.port();
+        }
 
         if (!this->db_.isAddressAllowed(this->remote_ip_)) {
             ZestLog(LogLevel::Warning, std::format("Session: Unauthorized IP: {}", this->remote_ip_));
@@ -339,41 +347,45 @@ namespace Zest {
             }
 
             std::string username = cmd.substr(authPrefix.size(), dotPos - authPrefix.size());
-            if (!this->db_.authAllowed(username)) {
-                ZestLog(LogLevel::Warning, std::format("Session: user {} is locked out after too many failed authentications ({})", username, this->remote_ip_));
+            if (!this->db_.authAllowed(username, this->remote_ip_)) {
+                ZestLog(LogLevel::Warning, std::format("Session: user {} is locked out from {} after too many failed authentications", username, this->remote_ip_));
                 return ZestDB::responseToJson({ ResultType::Code::AuthFailed });
             }
             const std::string token = cmd.substr(dotPos + 1);
             if (!this->db_.authenticate(username, token)) {
-                this->db_.recordAuthResult(username, false);
+                this->db_.recordAuthResult(username, this->remote_ip_, false);
                 return ZestDB::responseToJson({ ResultType::Code::AuthFailed });
             }
             this->tokenHash_ = sha256(token);
 
-            this->db_.recordAuthResult(username, true);
+            this->db_.recordAuthResult(username, this->remote_ip_, true);
             this->authenticated_ = true;
             this->username_ = std::move(username);
+            {
+                std::lock_guard<std::mutex> lock(this->infoMtx_);
+                this->info_.user = this->username_;
+            }
             should_close = false;
             return ZestDB::responseToJson({ ResultType::Code::Success });
         }
 
         // The role is looked up on every command rather than kept from the login, so a `reload` that removes the user or
-        // changes its role applies to the open session at once
-        std::optional<Role> role = this->db_.roleOf(this->username_, this->tokenHash_);
-        if (!role) {
+        // changes its rights applies to the open session at once
+        const std::optional<UserRights> rights = this->db_.rightsOf(this->username_, this->tokenHash_);
+        if (!rights) {
             should_close = true;
             return ZestDB::responseToJson({ ResultType::Code::SessionRevoked });
         }
 
         if (cmd == "replicate" || cmd.starts_with("replicate ")) {
-            return ZestDB::responseToJson(this->handle_replicate(cmd, *role));
+            return ZestDB::responseToJson(this->handle_replicate(cmd, rights->role));
         }
         if (ZestDB::isObserve(cmd)) {
-            return ZestDB::responseToJson(this->handle_observe(cmd, *role));
+            return ZestDB::responseToJson(this->handle_observe(cmd, rights->role, rights->keyPrefix));
         }
 
         try {
-            return ZestDB::responseToJson(this->db_.execCmd(cmd, *role, false, this->username_));
+            return ZestDB::responseToJson(this->db_.execCmd(cmd, rights->role, false, this->username_, rights->keyPrefix, this->remote_ip_));
         } catch (const std::exception& e) {
             ZestLog(LogLevel::Error, std::format("Session: command failed with an exception: {}", e.what()));
             return ZestDB::responseToJson({ ResultType::Code::InternalError });
@@ -394,6 +406,10 @@ namespace Zest {
         ResultType result = this->db_.replicationHandshake(this->remote_ip_, historyId, fromSeq, &stream);
         if (result.code == ResultType::Code::Success) {
             this->pushOnly_ = true;
+            {
+                std::lock_guard<std::mutex> lock(this->infoMtx_);
+                this->info_.kind = "replica";
+            }
             this->touch();
             // Posted, so what follows goes after the handshake reply, which is queued once the batch is done
             if (stream) {
@@ -405,16 +421,20 @@ namespace Zest {
         return result;
     }
 
-    ResultType Session::handle_observe(const std::string& cmd, Role role) {
+    ResultType Session::handle_observe(const std::string& cmd, Role role, const std::string& keyPrefix) {
         if (this->pushOnly_) {
             return { ResultType::Code::PermissionDenied };
         }
         auto observer = std::make_unique<Observer>();
-        ResultType result = this->db_.parseObserve(cmd, role, *observer);
+        ResultType result = this->db_.parseObserve(cmd, role, *observer, keyPrefix);
         if (result.code == ResultType::Code::Success) {
             this->db_.startReplicationLog();
             this->observer_ = std::move(observer);
             this->pushOnly_ = true;
+            {
+                std::lock_guard<std::mutex> lock(this->infoMtx_);
+                this->info_.kind = "observer";
+            }
             this->touch();
             // The hub runs later on this thread, so the events go after the reply
             this->hub_->add(this->shared_from_this());
@@ -691,6 +711,29 @@ namespace Zest {
                 asio::post(session->executor(), [session] { session->closeIfStream(); });
             }
         }
+    }
+
+    std::vector<ClientInfo> Server::clients() {
+        std::vector<ClientInfo> open;
+        std::lock_guard<std::mutex> lock(this->sessionsMtx_);
+        open.reserve(this->sessions_.size());
+        for (auto& weak : this->sessions_) {
+            if (auto session = weak.lock()) {
+                open.push_back(session->info());
+            }
+        }
+        return open;
+    }
+
+    bool Server::closeClient(uint64_t id) {
+        std::lock_guard<std::mutex> lock(this->sessionsMtx_);
+        for (auto& weak : this->sessions_) {
+            if (auto session = weak.lock(); session && session->info().id == id) {
+                asio::post(session->executor(), [session] { session->kill(); });
+                return true;
+            }
+        }
+        return false;
     }
 
     void Server::revokeUser(const std::string& username) {

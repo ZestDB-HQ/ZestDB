@@ -3,14 +3,14 @@
 ZestDB is a sharded key-value store written in C++20. Each of its 32 shards has its own write-ahead log, append-only data segments, in-memory index and LRU cache, and the server answers over a length-prefixed TCP protocol (optionally TLS).
 
 - `get` / `set` / `del`, plus `setex`, `expire`, `ttl` and `persist` for keys that expire
-- Atomic `incr` / `decr`, `setnx`, `cas`, `delif`, `getdel` and `getset`, and transactions on several keys with `multi`
+- Atomic `incr` / `decr`, `setnx`, `cas`, `delif`, `getdel` and `getset`, transactions on several keys with `multi`, and `jget` / `jset` / `jdel` on the fields of a JSON value
 - Pattern commands: `getby`, `setby`, `delby`, `count` and `keys` by exact key, prefix, suffix, substring or regex, with `lim`, and `after` to read `keys` and `getby` page by page
 - Change notifications: `observe` pushes every write or deletion of the matching keys to a client
 - Lua scripting: functions called in one round trip, and triggers that validate, transform or react to writes, in a sandbox
 - Replication: a primary streams its writes to replicas, which catch up after a disconnection or get a full sync
-- Users with `read`, `write`, `admin` or `replica` roles, auth lockout, idle and auth timeouts
+- Users with `read`, `write`, `admin` or `replica` roles, that can be limited to a key prefix, audit log of the admin commands, auth lockout, idle and auth timeouts
 - Zip archives with retention, and `restore`
-- HTTP stats server, with Prometheus metrics
+- HTTP stats server, with Prometheus metrics and health probes, and the lists of open connections and slow commands
 
 Source and full documentation: https://github.com/ZestDB-HQ/ZestDB
 
@@ -28,7 +28,7 @@ docker run -dit --name zestdb \
 | Port | Use |
 | --- | --- |
 | `7321` | Database (TCP, length-prefixed frames) |
-| `1237` | HTTP stats: JSON at `/`, Prometheus metrics at `/metrics` |
+| `1237` | HTTP stats: JSON at `/`, Prometheus metrics at `/metrics`, probes at `/health` and `/ready` |
 
 | Path | Content |
 | --- | --- |
@@ -122,4 +122,4 @@ The replica gets a full sync on its first link, then streams the primary's write
 
 Each tag is published when a pull request is merged, once its tests passed on Linux and Windows.
 
-Docker Compose examples (an app, Prometheus and Grafana, replication, and all of them together) are in [`examples/`](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples).
+Docker Compose examples (an app, TLS, Prometheus and Grafana, replication, and most of them together) are in [`examples/`](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples).

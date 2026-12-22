@@ -40,6 +40,11 @@ namespace Zest {
         const bool looksLikeJson = !resp.response.empty() && (resp.response.front() == '[' || resp.response.front() == '{');
         if (looksLikeJson && json::accept(resp.response)) {
             out += resp.response;
+        } else if (std::ranges::all_of(resp.response, [](char c) { return c >= ' ' && c <= '~' && c != '"' && c != '\\'; })) {
+            // Nothing to escape or to check: far cheaper than the library
+            out += '"';
+            out += resp.response;
+            out += '"';
         } else {
             out += json(resp.response).dump(-1, ' ', false, json::error_handler_t::replace);
         }

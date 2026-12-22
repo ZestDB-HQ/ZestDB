@@ -129,8 +129,11 @@ TEST_CASE_METHOD(StorageManagerFixture, "StorageManager compresses values that s
 
 TEST_CASE_METHOD(StorageManagerFixture, "StorageManager stores short and incompressible values as is", "[storagemanager][compression]") {
     StorageManager sm(settings);
-    const std::string shortValue = "abc";
-    const std::string noisy = "q8#Lz!0vK@m2Xw$9";
+    const std::string shortValue(63, 'z');
+    std::string noisy;
+    for (int i = 0; i < 80; i++) {
+        noisy += static_cast<char>(' ' + i * 37 % 95); // 80 different characters
+    }
     auto e1 = sm.append(shortValue);
     auto e2 = sm.append(noisy);
     REQUIRE(e1.size == shortValue.size());

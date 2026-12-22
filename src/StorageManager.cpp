@@ -16,7 +16,7 @@ namespace Zest {
 
     namespace {
         constexpr int COMPRESSION_LEVEL = 3;
-        constexpr size_t MIN_COMPRESSED_SIZE = 16;                       // a zstd frame alone takes about that: shorter values never shrink
+        constexpr size_t MIN_COMPRESSED_SIZE = 64;                       // shorter texts and JSON almost never shrink, and trying costs more than the write
         constexpr unsigned long long MAX_DECOMPRESSED_SIZE = 1ULL << 30; // a corrupted frame header must not trigger a huge allocation
         constexpr std::string_view ZSTD_MAGIC("\x28\xB5\x2F\xFD", 4);
 

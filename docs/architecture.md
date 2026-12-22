@@ -52,6 +52,7 @@ ZestDB follows a layered design where each layer is independently testable:
 
 - Values are appended to fixed-size, append-only data segments (`*.seg`).
 - A value is stored zstd-compressed (level 3, with a checksum) when that makes it smaller; short or incompressible values are stored as is. The LRU cache keeps decompressed values.
+- Small writes are grouped in memory, up to 8 KB per segment, before they go to the file; the WAL covers them until the next flush. A read takes its value from there if it is not in the file yet. Otherwise it reads the file at the value's offset, without a lock, so several threads can read the same segment at once.
 - When a segment reaches the configured capacity (`SegSize`), a new segment is automatically created (segment rotation).
 - Deletes are implemented as tombstones rather than physical removal, keeping the append-only model.
 - Unused (fully obsolete) segments are physically removed during compaction.

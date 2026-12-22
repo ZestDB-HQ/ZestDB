@@ -172,6 +172,10 @@ namespace Zest {
                     }
                 }
             }
+            for (auto& entry : archive.getEntries(libzippp::ZipArchive::Current)) {
+                entry.setCompressionMethod(libzippp::DEFLATE);
+                entry.setCompressionLevel(6);
+            }
             int close_result = archive.close();
             fs::remove_all(snapshot, ec);
             if (close_result != LIBZIPPP_OK) {

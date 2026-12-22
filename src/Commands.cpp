@@ -123,9 +123,9 @@ namespace Zest {
                 validMode = false;
             }
         } else if (mode == "eq") {
-            valid.func = [pat = std::string(pattern)](std::string_view key) { return key == pat; };
+            valid.restrictToKey(std::string(pattern));
         } else if (mode == "sw") {
-            valid.func = [pat = std::string(pattern)](std::string_view key) { return key.starts_with(pat); };
+            valid.restrictTo(std::string(pattern));
         } else if (mode == "ct") {
             valid.func = [pat = std::string(pattern)](std::string_view key) { return key.find(pat) != std::string_view::npos; };
         } else if (mode == "ew") {

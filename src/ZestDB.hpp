@@ -48,7 +48,7 @@ namespace Zest {
         bool onDel = true;
 
         bool wants(const KeyEvent& event) const {
-            return (event.del ? this->onDel : this->onSet) && this->rule.func(event.key);
+            return (event.del ? this->onDel : this->onSet) && this->rule.matches(event.key);
         }
     };
 

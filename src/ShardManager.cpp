@@ -92,7 +92,7 @@ namespace Zest {
                         rows.push_back(nlohmann::json::object({ { key, std::move(r.response) } }));
                     }
                 }
-                page.startAfter(std::move(keys.back()));
+                page.startAfter(keys.back());
             }
             return { ResultType::Code::Success, rows.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), static_cast<long long>(rows.size()) };
         }

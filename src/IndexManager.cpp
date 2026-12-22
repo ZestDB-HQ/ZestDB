@@ -90,11 +90,11 @@ namespace Zest {
         }
     }
 
-    IndexEntry IndexManager::toEntry(const std::string& key, const Location& loc) {
-        return { key, loc.offset, loc.segmentId, loc.size, false, loc.expiresAt, loc.valueCrc };
+    IndexEntry IndexManager::toEntry(std::string_view key, const Location& loc) {
+        return { std::string(key), loc.offset, loc.segmentId, loc.size, false, loc.expiresAt, loc.valueCrc };
     }
 
-    IndexManager::Location IndexManager::toLocation(const IndexEntry& entry) {
+    Location IndexManager::toLocation(const IndexEntry& entry) {
         return { entry.offset, entry.segmentId, entry.size, entry.expiresAt, entry.valueCrc };
     }
 
@@ -130,7 +130,7 @@ namespace Zest {
                 if (entry.isTombstone) {
                     this->memoryTree.erase(entry.key);
                 } else {
-                    this->memoryTree[entry.key] = toLocation(entry);
+                    this->memoryTree.put(entry.key, toLocation(entry));
                 }
                 pos = next;
                 goodEnd = next;
@@ -153,9 +153,10 @@ namespace Zest {
 
     void IndexManager::recomputeLiveSize() {
         uint64_t total = 0;
-        for (const auto& [key, loc] : this->memoryTree) {
+        this->memoryTree.scan("", [&total](std::string_view, const Location& loc) {
             total += loc.size;
-        }
+            return true;
+        });
         this->liveSize = total;
     }
 
@@ -166,12 +167,26 @@ namespace Zest {
         this->canFlush = true;
     }
 
+    template <typename Visitor>
+    void IndexManager::forEachMatching(const ValidationRule& rule, Visitor&& visit) const {
+        const uint64_t now = nowMs();
+        this->memoryTree.scan(rule.from, [&](std::string_view key, const Location& loc) {
+            if (rule.isPast(key)) {
+                return false;
+            }
+            const bool expired = loc.expiresAt != 0 && loc.expiresAt <= now;
+            return expired || (rule.func && !rule.func(key)) || visit(key, loc);
+        });
+    }
+
     IndexEntry IndexManager::search(const std::string& key) {
         std::unique_lock<std::mutex> lock(this->mtx);
 
-        auto it = this->memoryTree.find(key);
-        if (it != this->memoryTree.end() && !toEntry(it->first, it->second).isExpired()) {
-            return toEntry(it->first, it->second);
+        if (const std::optional<Location> loc = this->memoryTree.find(key)) {
+            IndexEntry entry = toEntry(key, *loc);
+            if (!entry.isExpired()) {
+                return entry;
+            }
         }
 
         return { "", INVALID_OFFSET, INVALID_SEGMENT_ID, 0, false };
@@ -180,19 +195,19 @@ namespace Zest {
     void IndexManager::update(const std::string& key, const IndexEntry& entry) {
         std::unique_lock<std::mutex> lock(this->mtx);
 
-        auto it = this->memoryTree.find(key);
-        if (it == this->memoryTree.end()) {
+        const std::optional<Location> old = this->memoryTree.find(key);
+        if (!old) {
             return;
         }
 
         IndexEntry record = entry;
         record.key = key;
         this->append(record);
-        this->liveSize -= it->second.size;
+        this->liveSize -= old->size;
         if (entry.isTombstone) {
-            this->memoryTree.erase(it);
+            this->memoryTree.erase(key);
         } else {
-            it->second = toLocation(entry);
+            this->memoryTree.put(key, toLocation(entry));
             this->liveSize += entry.size;
         }
     }
@@ -200,48 +215,28 @@ namespace Zest {
     void IndexManager::insert(const IndexEntry& entry) {
         std::unique_lock<std::mutex> lock(this->mtx);
         this->append(entry);
-        const Location loc = toLocation(entry);
-        auto [it, inserted] = this->memoryTree.try_emplace(entry.key, loc);
-        if (!inserted) {
-            this->liveSize -= it->second.size;
-            it->second = loc;
+        if (const std::optional<Location> old = this->memoryTree.put(entry.key, toLocation(entry))) {
+            this->liveSize -= old->size;
         }
         this->liveSize += entry.size;
     }
 
-    std::vector<IndexEntry> IndexManager::getAll(unsigned int limit, const std::function<bool()>& stopEarly) {
-        std::vector<IndexEntry> res;
-        std::unique_lock<std::mutex> lock(this->mtx);
-
-        res.reserve(std::min<size_t>(limit, this->memoryTree.size()));
-        const uint64_t now = nowMs();
-        for (const auto& [key, loc] : this->memoryTree) {
-            if (res.size() >= limit)
-                break;
-            if (stopEarly && stopEarly())
-                break;
-            IndexEntry entry = toEntry(key, loc);
-            if (!entry.isExpired(now)) {
-                res.push_back(std::move(entry));
-            }
-        }
-
-        return res;
+    std::vector<IndexEntry> IndexManager::getAll(unsigned int limit) {
+        ValidationRule everyKey;
+        everyKey.limit = limit;
+        return this->findMatching(everyKey);
     }
 
-    std::vector<IndexEntry> IndexManager::findMatching(const std::function<bool(std::string_view)>& matches, const std::function<bool()>& stopEarly) {
+    std::vector<IndexEntry> IndexManager::findMatching(const ValidationRule& rule) {
         std::vector<IndexEntry> res;
-        std::unique_lock<std::mutex> lock(this->mtx);
-
-        const uint64_t now = nowMs();
-        for (const auto& [key, loc] : this->memoryTree) {
-            if (stopEarly && stopEarly())
-                break;
-            if (matches(key) && !toEntry(key, loc).isExpired(now)) {
-                res.push_back(toEntry(key, loc));
-            }
+        if (rule.limit == 0) {
+            return res;
         }
-
+        std::unique_lock<std::mutex> lock(this->mtx);
+        this->forEachMatching(rule, [&](std::string_view key, const Location& loc) {
+            res.push_back(toEntry(key, loc));
+            return res.size() < rule.limit;
+        });
         return res;
     }
 
@@ -250,48 +245,26 @@ namespace Zest {
         return this->memoryTree.size();
     }
 
-    size_t IndexManager::count(const std::function<bool(std::string_view)>& matches) {
+    size_t IndexManager::count(const ValidationRule& rule) {
         std::unique_lock<std::mutex> lock(this->mtx);
-
-        const uint64_t now = nowMs();
         size_t n = 0;
-        for (const auto& [key, loc] : this->memoryTree) {
-            const bool expired = loc.expiresAt != 0 && loc.expiresAt <= now;
-            if (!expired && (!matches || matches(key))) {
-                n++;
-            }
-        }
+        this->forEachMatching(rule, [&n](std::string_view, const Location&) {
+            n++;
+            return true;
+        });
         return n;
     }
 
-    std::vector<std::string> IndexManager::keys(const std::function<bool(std::string_view)>& matches, size_t limit) {
-        std::unique_lock<std::mutex> lock(this->mtx);
+    std::vector<std::string> IndexManager::keys(const ValidationRule& rule) {
         std::vector<std::string> res;
-        if (limit == 0) {
+        if (rule.limit == 0) {
             return res;
         }
-        const uint64_t now = nowMs();
-        for (const auto& [key, loc] : this->memoryTree) {
-            // Once full, `res` is a heap with its largest key in front: only a smaller key can enter
-            const bool full = res.size() == limit;
-            if (full && key >= res.front()) {
-                continue;
-            }
-            const bool expired = loc.expiresAt != 0 && loc.expiresAt <= now;
-            if (expired || (matches && !matches(key))) {
-                continue;
-            }
-            if (full) {
-                std::ranges::pop_heap(res);
-                res.back() = key;
-                std::ranges::push_heap(res);
-            } else {
-                res.push_back(key);
-                if (res.size() == limit) {
-                    std::ranges::make_heap(res);
-                }
-            }
-        }
+        std::unique_lock<std::mutex> lock(this->mtx);
+        this->forEachMatching(rule, [&](std::string_view key, const Location&) {
+            res.emplace_back(key);
+            return res.size() < rule.limit;
+        });
         return res;
     }
 
@@ -329,7 +302,17 @@ namespace Zest {
         }
 
         this->canFlush = false;
-        std::erase_if(this->memoryTree, [now = nowMs()](const auto& item) { return toEntry(item.first, item.second).isExpired(now); });
+        std::vector<std::string> expired;
+        this->memoryTree.scan("", [&expired, now = nowMs()](std::string_view key, const Location& loc) {
+            if (loc.expiresAt != 0 && loc.expiresAt <= now) {
+                expired.emplace_back(key);
+            }
+            return true;
+        });
+        for (const auto& key : expired) {
+            this->memoryTree.erase(key);
+        }
+        this->memoryTree.shrink();
         this->recomputeLiveSize();
         ZestLog(LogLevel::Debug, "Index compaction completed successfully.");
         return entries;

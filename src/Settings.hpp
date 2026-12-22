@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <climits>
 #include <cstdint>
@@ -8,26 +9,58 @@
 #include <optional>
 #include <regex>
 #include <string>
+#include <string_view>
+#include <utility>
 
 namespace Zest {
 
     /// Which keys a pattern command (getby, setby, delby, count, keys) or a trigger applies to.
+    ///
+    /// The range is what the index can go straight to; `func` is called on each key of the range.
     struct ValidationRule {
-        std::function<bool(std::string_view)> func; // the key matches when it returns true; empty means every key
+        std::function<bool(std::string_view)> func; // the key matches when it returns true; empty means every key of the range
+        std::string from;                           // the first key of the range
+        std::string to;                             // the first key after the range, empty for no end
         unsigned int limit = UINT_MAX;              // `lim <n>`, UINT_MAX without one
         // Set by ShardManager during a parallel command with a limit: the rows already taken by every shard
         std::atomic<unsigned int>* globalMatchCount = nullptr;
 
         /// Also requires the key to start with `prefix`. An empty prefix changes nothing.
         void restrictTo(const std::string& prefix) {
-            if (!prefix.empty()) {
-                this->func = [prefix, matches = std::move(this->func)](std::string_view k) { return k.starts_with(prefix) && (!matches || matches(k)); };
+            this->from = std::max(this->from, prefix);
+            // The first key after all those with the prefix: its last byte plus one, without the 0xFF bytes that have no next one
+            std::string end = prefix.substr(0, prefix.find_last_not_of('\xFF') + 1);
+            if (!end.empty()) {
+                end.back() = static_cast<char>(end.back() + 1);
+                this->endBefore(std::move(end));
             }
         }
 
+        /// Also requires the key to be `key`.
+        void restrictToKey(const std::string& key) {
+            this->from = std::max(this->from, key);
+            this->endBefore(key + '\0');
+        }
+
         /// Also requires the key to sort after `key` (`after <key>`), in byte order.
-        void startAfter(std::string key) {
-            this->func = [last = std::move(key), matches = std::move(this->func)](std::string_view k) { return k > last && (!matches || matches(k)); };
+        void startAfter(const std::string& key) {
+            this->from = std::max(this->from, key + '\0');
+        }
+
+        bool matches(std::string_view key) const {
+            return key >= this->from && !this->isPast(key) && (!this->func || this->func(key));
+        }
+
+        /// True if `key` and all those after it are out of the range.
+        bool isPast(std::string_view key) const {
+            return !this->to.empty() && key >= this->to;
+        }
+
+    private:
+        void endBefore(std::string key) {
+            if (this->to.empty() || key < this->to) {
+                this->to = std::move(key);
+            }
         }
     };
 

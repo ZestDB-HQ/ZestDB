@@ -448,9 +448,7 @@ namespace Zest {
     ResultType Shard::getBy(ValidationRule& valid) {
         auto start = std::chrono::high_resolution_clock::now();
         std::shared_lock<std::shared_mutex> lock(this->readMtx);
-        std::vector<IndexEntry> entries;
-        // The shards run in parallel and share globalMatchCount: stop scanning once the others already took the whole limit
-        entries = this->indexManager->findMatching(valid.func, [&valid]() { return valid.limit != UINT_MAX && valid.globalMatchCount && valid.globalMatchCount->load() >= valid.limit; });
+        std::vector<IndexEntry> entries = this->indexManager->findMatching(valid);
 
         nlohmann::json resultArray = nlohmann::json::array();
         int matchCount = 0;
@@ -485,8 +483,7 @@ namespace Zest {
     ResultType Shard::setBy(ValidationRule& valid, const std::string& value) {
         auto start = std::chrono::high_resolution_clock::now();
         std::unique_lock<std::shared_mutex> lock(this->readMtx);
-        std::vector<IndexEntry> entries;
-        entries = this->indexManager->findMatching(valid.func, [&valid]() { return valid.limit != UINT_MAX && valid.globalMatchCount && valid.globalMatchCount->load() >= valid.limit; });
+        std::vector<IndexEntry> entries = this->indexManager->findMatching(valid);
 
         int matchCount = 0;
 
@@ -533,8 +530,7 @@ namespace Zest {
     ResultType Shard::delBy(ValidationRule& valid) {
         auto start = std::chrono::high_resolution_clock::now();
         std::unique_lock<std::shared_mutex> lock(this->readMtx);
-        std::vector<IndexEntry> entries;
-        entries = this->indexManager->findMatching(valid.func, [&valid]() { return valid.limit != UINT_MAX && valid.globalMatchCount && valid.globalMatchCount->load() >= valid.limit; });
+        std::vector<IndexEntry> entries = this->indexManager->findMatching(valid);
 
         int matchCount = 0;
 
@@ -641,7 +637,7 @@ namespace Zest {
     size_t Shard::count(const ValidationRule& valid) {
         auto start = std::chrono::high_resolution_clock::now();
         std::shared_lock<std::shared_mutex> lock(this->readMtx);
-        const size_t n = this->indexManager->count(valid.func);
+        const size_t n = this->indexManager->count(valid);
         auto end = std::chrono::high_resolution_clock::now();
         this->perfMonitor.addCountStats(false, std::chrono::duration<double, std::milli>(end - start).count());
         return n;
@@ -650,7 +646,7 @@ namespace Zest {
     std::vector<std::string> Shard::matchingKeys(const ValidationRule& valid, AddStats addStats) {
         auto start = std::chrono::high_resolution_clock::now();
         std::shared_lock<std::shared_mutex> lock(this->readMtx);
-        std::vector<std::string> keys = this->indexManager->keys(valid.func, valid.limit);
+        std::vector<std::string> keys = this->indexManager->keys(valid);
         if (addStats) {
             auto end = std::chrono::high_resolution_clock::now();
             (this->perfMonitor.*addStats)(false, std::chrono::duration<double, std::milli>(end - start).count());

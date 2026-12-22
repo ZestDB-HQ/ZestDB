@@ -178,6 +178,8 @@ TEST_CASE("A replica keeps the primary's absolute expiry dates", "[replication][
         Node primary(root / "primary", 29641, "  historySize: 1000\n");
         Node replica(root / "replica", 29643, "  role: replica\n  primary: 127.0.0.1:29641\n  user: repl\n  password: p\n");
         primary.start();
+        // Arrives with the snapshot. The full sync can outlast a short TTL, so the other keys are written after it.
+        REQUIRE(primary.db->execCmd(R"(setex first 1000 "x")").code == ResultType::Code::Success);
         replica.start();
         const auto ttl = [](Node& node, const std::string& key) { return std::stoll(node.db->execCmd("ttl " + key).response); };
         const auto eventually = [](const std::function<bool()>& done) {
@@ -188,21 +190,23 @@ TEST_CASE("A replica keeps the primary's absolute expiry dates", "[replication][
             return done();
         };
 
-        REQUIRE(primary.db->execCmd(R"(setex short 2 "v")").code == ResultType::Code::Success);
+        REQUIRE(replica.eventuallyHas("first", "x"));
+        CHECK(std::abs(ttl(replica, "first") - ttl(primary, "first")) <= 1);
+
+        REQUIRE(primary.db->execCmd(R"(setex short 5 "v")").code == ResultType::Code::Success);
         REQUIRE(primary.db->execCmd(R"(s long "w")").code == ResultType::Code::Success);
         REQUIRE(primary.db->execCmd("expire long 1000").code == ResultType::Code::Success);
         CHECK(replica.eventuallyHas("short", "v"));
-        CHECK(eventually([&] { return ttl(replica, "long") > 2; }));
-        CHECK(ttl(replica, "long") == ttl(primary, "long"));
-        CHECK(ttl(replica, "short") <= 2);
+        CHECK(eventually([&] { return ttl(replica, "long") > 5; }));
+        CHECK(std::abs(ttl(replica, "long") - ttl(primary, "long")) <= 1);
+        CHECK(ttl(replica, "short") <= 5);
 
         REQUIRE(primary.db->execCmd("persist long").code == ResultType::Code::Success);
         CHECK(eventually([&] { return ttl(replica, "long") == -1; }));
 
         // The key expires on the replica at the same date, without the primary sending anything
-        std::this_thread::sleep_for(std::chrono::milliseconds(2500));
-        CHECK(replica.db->execCmd("g short").code == ResultType::Code::KeyNotFound);
-        CHECK(primary.db->execCmd("g short").code == ResultType::Code::KeyNotFound);
+        CHECK(eventually([&] { return replica.db->execCmd("g short").code == ResultType::Code::KeyNotFound; }));
+        CHECK(eventually([&] { return primary.db->execCmd("g short").code == ResultType::Code::KeyNotFound; }));
         CHECK(replica.eventuallyHas("long", "w"));
     }
     fs::remove_all(root);

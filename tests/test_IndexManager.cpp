@@ -65,11 +65,15 @@ TEST_CASE_METHOD(IndexManagerFixture, "IndexManager count skips expired keys and
     expired.expiresAt = nowMs() - 1;
     im.insert(expired);
 
+    ValidationRule startsWithA;
+    startsWithA.func = [](std::string_view key) { return key.starts_with("a"); };
+    ValidationRule nothing;
+    nothing.func = [](std::string_view) { return false; };
     REQUIRE(im.count() == 3);
-    REQUIRE(im.count([](std::string_view key) { return key.starts_with("a"); }) == 2);
-    REQUIRE(im.count([](std::string_view) { return false; }) == 0);
+    REQUIRE(im.count(startsWithA) == 2);
+    REQUIRE(im.count(nothing) == 0);
 
-    std::vector<std::string> aKeys = im.keys([](std::string_view key) { return key.starts_with("a"); });
+    std::vector<std::string> aKeys = im.keys(startsWithA);
     std::sort(aKeys.begin(), aKeys.end());
     REQUIRE(aKeys == std::vector<std::string>{ "a1", "a2" });
     REQUIRE(im.keys().size() == 3);

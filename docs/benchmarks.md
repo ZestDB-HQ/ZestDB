@@ -93,7 +93,7 @@ cmake -S . -B build/Release -DCMAKE_BUILD_TYPE=Release && cmake --build build/Re
 ./bin/zestdb
 ```
 
-Then run the scripts from the repository root. `bench_server.py` goes last: once it has opened an `observe`, the server logs each write of a `setby` or `delby` separately until it restarts, which slows the other scripts down.
+Then run the scripts from the repository root. Data left by an earlier script, even deleted, slows down `save`: for comparable figures, start each script on an empty database. `bench_server.py` goes last: once it has opened an `observe`, the server logs each write of a `setby` or `delby` separately until it restarts, which slows the other scripts down.
 
 ```bash
 pip install -r benchmark/requirements.txt
@@ -133,7 +133,7 @@ The per-command statistics are visible on `http://localhost:1237` while the scri
 
 **Outcome**: 0 errors across every run, and 0 lost increments.
 
-Each benchmark ran once, except the concurrent clients: the median of three runs. Two runs of `bench_kv.py` typically differ by 10%, and by more than 25% for one figure in ten. Numbers depend on the hardware, so use them to compare runs, not as absolute figures.
+Every script started on an empty database. The figures are the median of six runs, three for the single-key commands on 100,000 keys, and a single run for those on 1 million keys. A gap under 15% between two figures can be noise. Numbers depend on the hardware, so use them to compare runs, not as absolute figures.
 
 ### Single-key commands (`bench_kv.py`)
 
@@ -143,88 +143,88 @@ Throughput in ops/s, by batch size (commands per request).
 
 | Mode | 100 | 1,000 | 10,000 | 100,000 |
 | --- | ---: | ---: | ---: | ---: |
-| SET | 162k | 230k | 243k | 96k |
-| GET | 79k | 109k | 110k | 44k |
-| GET-HOT | 141k | 137k | 124k | 73k |
-| GET-MISS | 211k | 238k | 205k | 134k |
-| EXISTS | 241k | 253k | 305k | 155k |
-| EXISTS-MISS | 250k | 276k | 327k | 99k |
-| SETNX-NEW | 130k | 191k | 209k | 149k |
-| SETNX-EXISTING | 190k | 280k | 297k | 192k |
-| CHECK-MATCH | 186k | 217k | 241k | 155k |
-| CHECK-MISMATCH | 173k | 232k | 175k | 177k |
-| CHECK-ABSENT | 178k | 251k | 281k | 170k |
-| CAS-MATCH | 99k | 168k | 172k | 133k |
-| CAS-MISMATCH | 143k | 224k | 202k | 159k |
-| GETSET | 79k | 121k | 101k | 63k |
-| INCR-NEW | 147k | 212k | 141k | 102k |
-| INCR-EXISTING | 101k | 140k | 145k | 89k |
-| DECR | 107k | 130k | 147k | 85k |
-| SET-JSON | 88k | 106k | 119k | 97k |
-| JGET | 81k | 107k | 87k | 53k |
-| JSET | 89k | 87k | 112k | 94k |
-| JDEL | 90k | 65k | 104k | 93k |
-| SETEX | 100k | 162k | 165k | 87k |
-| SETEXAT | 56k | 148k | 208k | 122k |
-| TTL | 231k | 280k | 235k | 200k |
-| EXPIRE | 76k | 157k | 218k | 160k |
-| EXPIREAT | 82k | 196k | 172k | 161k |
-| PERSIST | 128k | 186k | 227k | 160k |
-| DELIF-MISMATCH | 140k | 187k | 123k | 156k |
-| DELIF-MATCH | 110k | 99k | 131k | 133k |
-| GETDEL | 81k | 82k | 88k | 57k |
-| DEL | 150k | 224k | 138k | 180k |
-| DEL-MISS | 192k | 233k | 202k | 202k |
+| SET | 208k | 278k | 272k | 174k |
+| GET | 137k | 163k | 157k | 87k |
+| GET-HOT | 162k | 189k | 144k | 91k |
+| GET-MISS | 250k | 253k | 278k | 192k |
+| EXISTS | 283k | 344k | 338k | 221k |
+| EXISTS-MISS | 285k | 344k | 334k | 116k |
+| SETNX-NEW | 182k | 244k | 249k | 186k |
+| SETNX-EXISTING | 244k | 327k | 340k | 215k |
+| CHECK-MATCH | 216k | 300k | 316k | 195k |
+| CHECK-MISMATCH | 231k | 302k | 326k | 218k |
+| CHECK-ABSENT | 239k | 319k | 308k | 203k |
+| CAS-MATCH | 158k | 214k | 224k | 156k |
+| CAS-MISMATCH | 206k | 273k | 291k | 195k |
+| GETSET | 119k | 147k | 153k | 82k |
+| INCR-NEW | 181k | 229k | 217k | 109k |
+| INCR-EXISTING | 196k | 243k | 236k | 118k |
+| DECR | 185k | 235k | 236k | 120k |
+| SET-JSON | 112k | 145k | 148k | 121k |
+| JGET | 104k | 145k | 147k | 79k |
+| JSET | 114k | 146k | 154k | 108k |
+| JDEL | 109k | 174k | 175k | 129k |
+| SETEX | 136k | 154k | 165k | 179k |
+| SETEXAT | 150k | 217k | 218k | 181k |
+| TTL | 269k | 267k | 359k | 225k |
+| EXPIRE | 158k | 245k | 251k | 184k |
+| EXPIREAT | 189k | 210k | 225k | 187k |
+| PERSIST | 177k | 269k | 269k | 196k |
+| DELIF-MISMATCH | 222k | 222k | 268k | 183k |
+| DELIF-MATCH | 166k | 214k | 186k | 169k |
+| GETDEL | 116k | 138k | 140k | 82k |
+| DEL | 214k | 252k | 281k | 215k |
+| DEL-MISS | 227k | 301k | 291k | 247k |
 
 **1,000,000 keys**
 
 | Mode | 100 | 1,000 | 10,000 | 100,000 | 250,000 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| SET | 174k | 178k | 192k | 161k | 84k |
-| GET | 81k | 100k | 107k | 92k | 56k |
-| GET-HOT | 114k | 117k | 134k | 148k | 58k |
-| GET-MISS | 168k | 187k | 199k | 159k | 84k |
-| EXISTS | 214k | 245k | 279k | 192k | 102k |
-| EXISTS-MISS | 207k | 254k | 271k | 113k | 67k |
-| SETNX-NEW | 114k | 163k | 202k | 143k | 98k |
-| SETNX-EXISTING | 180k | 248k | 254k | 176k | 113k |
-| CHECK-MATCH | 127k | 142k | 176k | 130k | 94k |
-| CHECK-MISMATCH | 130k | 155k | 185k | 135k | 97k |
-| CHECK-ABSENT | 195k | 234k | 246k | 173k | 105k |
-| CAS-MATCH | 102k | 120k | 152k | 107k | 80k |
-| CAS-MISMATCH | 134k | 127k | 187k | 129k | 82k |
-| GETSET | 67k | 69k | 75k | 71k | 50k |
-| INCR-NEW | 104k | 169k | 192k | 103k | 59k |
-| INCR-EXISTING | 90k | 114k | 137k | 75k | 49k |
-| DECR | 90k | 104k | 112k | 80k | 50k |
-| SET-JSON | 75k | 81k | 119k | 98k | 65k |
-| JGET | 71k | 87k | 112k | 42k | 46k |
-| JSET | 50k | 69k | 74k | 57k | 60k |
-| JDEL | 47k | 59k | 52k | 54k | 48k |
-| SETEX | 138k | 108k | 168k | 133k | 94k |
-| SETEXAT | 146k | 148k | 179k | 128k | 92k |
-| TTL | 235k | 241k | 275k | 186k | 98k |
-| EXPIRE | 146k | 164k | 190k | 144k | 77k |
-| EXPIREAT | 147k | 171k | 192k | 146k | 88k |
-| PERSIST | 148k | 160k | 202k | 146k | 93k |
-| DELIF-MISMATCH | 138k | 154k | 166k | 121k | 87k |
-| DELIF-MATCH | 108k | 127k | 135k | 116k | 74k |
-| GETDEL | 81k | 86k | 101k | 65k | 46k |
-| DEL | 159k | 192k | 202k | 168k | 108k |
-| DEL-MISS | 192k | 220k | 220k | 167k | 116k |
+| SET | 199k | 290k | 265k | 187k | 110k |
+| GET | 124k | 168k | 154k | 114k | 80k |
+| GET-HOT | 145k | 190k | 165k | 155k | 78k |
+| GET-MISS | 225k | 298k | 259k | 182k | 119k |
+| EXISTS | 188k | 359k | 302k | 211k | 124k |
+| EXISTS-MISS | 232k | 358k | 340k | 123k | 80k |
+| SETNX-NEW | 178k | 258k | 225k | 175k | 113k |
+| SETNX-EXISTING | 236k | 324k | 311k | 215k | 119k |
+| CHECK-MATCH | 215k | 297k | 281k | 189k | 118k |
+| CHECK-MISMATCH | 225k | 303k | 276k | 204k | 124k |
+| CHECK-ABSENT | 273k | 342k | 316k | 221k | 122k |
+| CAS-MATCH | 170k | 209k | 203k | 159k | 105k |
+| CAS-MISMATCH | 220k | 261k | 238k | 186k | 114k |
+| GETSET | 109k | 130k | 113k | 104k | 76k |
+| INCR-NEW | 170k | 233k | 205k | 108k | 68k |
+| INCR-EXISTING | 162k | 205k | 206k | 113k | 66k |
+| DECR | 168k | 171k | 219k | 106k | 67k |
+| SET-JSON | 109k | 137k | 141k | 125k | 83k |
+| JGET | 121k | 133k | 137k | 79k | 58k |
+| JSET | 111k | 121k | 142k | 120k | 72k |
+| JDEL | 101k | 124k | 122k | 110k | 84k |
+| SETEX | 169k | 199k | 185k | 185k | 107k |
+| SETEXAT | 178k | 203k | 214k | 186k | 110k |
+| TTL | 259k | 335k | 308k | 246k | 127k |
+| EXPIRE | 198k | 215k | 208k | 195k | 113k |
+| EXPIREAT | 212k | 240k | 234k | 196k | 114k |
+| PERSIST | 226k | 265k | 230k | 215k | 116k |
+| DELIF-MISMATCH | 235k | 255k | 261k | 211k | 120k |
+| DELIF-MATCH | 195k | 215k | 212k | 176k | 109k |
+| GETDEL | 129k | 137k | 140k | 89k | 59k |
+| DEL | 240k | 219k | 259k | 206k | 121k |
+| DEL-MISS | 289k | 300k | 308k | 251k | 129k |
 
 **p99 latency per batch (ms), 1,000,000 keys**
 
 | Mode | 100 | 1,000 | 10,000 | 100,000 | 250,000 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| SET | 1.2 | 26.1 | 128.0 | 866.9 | 3,019.5 |
-| GET | 3.2 | 14.2 | 163.3 | 1,238.5 | 4,414.6 |
-| GET-HOT | 2.2 | 13.2 | 125.8 | 620.9 | 4,393.6 |
-| EXISTS | 1.1 | 5.7 | 78.6 | 492.3 | 2,287.2 |
-| CAS-MATCH | 2.1 | 29.1 | 101.7 | 926.1 | 3,056.9 |
-| INCR-EXISTING | 2.7 | 55.6 | 142.2 | 1,577.3 | 5,187.0 |
-| JSET | 6.1 | 29.1 | 546.3 | 2,036.1 | 4,076.2 |
-| DEL | 1.7 | 7.8 | 114.9 | 595.0 | 2,203.9 |
+| SET | 1.1 | 4.2 | 72.5 | 590.5 | 2,078.9 |
+| GET | 1.6 | 5.9 | 90.6 | 990.3 | 2,968.8 |
+| GET-HOT | 1.4 | 5.6 | 102.1 | 589.3 | 2,871.4 |
+| EXISTS | 1.4 | 2.7 | 68.8 | 441.2 | 1,837.9 |
+| CAS-MATCH | 1.2 | 5.9 | 82.1 | 603.0 | 2,188.1 |
+| INCR-EXISTING | 0.8 | 5.9 | 111.4 | 889.4 | 3,726.3 |
+| JSET | 1.4 | 11.7 | 60.6 | 709.4 | 4,698.1 |
+| DEL | 0.5 | 8.7 | 83.1 | 523.2 | 1,951.3 |
 
 ### Concurrent clients (`bench_concurrency.py`)
 
@@ -232,11 +232,11 @@ Throughput in ops/s, by batch size (commands per request).
 
 | Clients | 80% GET / 20% SET | 20% GET / 80% SET | `incr` on 16 shared counters |
 | ---: | ---: | ---: | ---: |
-| 1 | 92k (3.1 ms) | 126k (1.6 ms) | 123k (6.0 ms) |
-| 2 | 168k (2.5 ms) | 225k (2.0 ms) | 184k (3.0 ms) |
-| 4 | 178k (5.4 ms) | 244k (11.4 ms) | 239k (3.3 ms) |
-| 8 | 306k (4.8 ms) | 348k (10.2 ms) | 253k (7.5 ms) |
-| 16 | 310k (10.3 ms) | 341k (9.5 ms) | 281k (11.8 ms) |
+| 1 | 135k (1.4 ms) | 167k (1.2 ms) | 205k (1.0 ms) |
+| 2 | 252k (1.5 ms) | 283k (1.3 ms) | 333k (1.2 ms) |
+| 4 | 323k (2.2 ms) | 406k (1.7 ms) | 417k (1.6 ms) |
+| 8 | 470k (2.9 ms) | 517k (2.5 ms) | 472k (5.1 ms) |
+| 16 | 473k (7.0 ms) | 435k (15.8 ms) | 526k (6.7 ms) |
 
 All three workloads finished with 0 errors and 0 lost increments.
 
@@ -246,30 +246,30 @@ Run on 100,000 keys. Each scenario runs 5 times, except `delby`, `save` and `res
 
 | Scenario | Command | Rows | Median (ms) | p95 (ms) |
 | --- | --- | ---: | ---: | ---: |
-| count all | `count` | 100,000 | 0.67 | 1.37 |
-| count prefix | `count sw bench_user:` | 50,000 | 0.60 | 0.87 |
-| count regex | `count re bench_user:\d*8` | 10,000 | 11.39 | 19.46 |
-| count rare prefix | `count sw bench_user:1234` | 6 | 0.55 | 0.73 |
-| count no match | `count sw nothing:` | 0 | 0.45 | 0.58 |
-| keys prefix, lim 100 | `keys sw bench_user: lim 100` | 100 | 0.62 | 2.25 |
-| keys next page, lim 100 | `keys sw bench_user: lim 100 after bench_user:5` | 100 | 0.65 | 0.86 |
-| keys all, lim 1000 | `keys lim 1000` | 1,000 | 2.24 | 2.97 |
-| keys prefix, all | `keys sw bench_user:` | 50,000 | 26.45 | 29.14 |
-| keys regex | `keys re bench_user:\d*8` | 10,000 | 15.26 | 15.34 |
-| getby prefix, lim 100 | `gb sw bench_user: lim 100` | 100 | 1.19 | 1.62 |
-| getby prefix, all | `gb sw bench_user:` | 50,000 | 191.82 | 240.38 |
-| getby exact key | `gb eq bench_user:42` | 1 | 0.51 | 1.12 |
-| getby contains | `gb ct :12` | 1,111 | 6.09 | 6.21 |
-| getby suffix | `gb ew 99` | 1,000 | 4.36 | 5.18 |
-| getby regex | `gb re bench_user:\d*8` | 10,000 | 45.08 | 49.40 |
-| getby regex, no match | `gb re (a+)+$` | 0 | 2.77 | 3.27 |
-| setby prefix, lim 1000 | `sb sw bench_order: "updated" lim 1000` | 1,000 | 4.12 | 6.74 |
-| setby prefix, all | `sb sw bench_order: "updated"` | 50,000 | 13.21 | 16.10 |
-| delby prefix, lim 1000 | `db sw bench_order: lim 1000` | 1,000 | 6.76 | — |
-| delby prefix, all | `db sw bench_` | 99,000 | 89.92 | — |
-| save | `save` | — | 4,275.39 | — |
-| lsaves | `lsaves` | 1 | 0.27 | 0.31 |
-| restore | `restore <archive>` | — | 388.47 | — |
+| count all | `count` | 100,000 | 0.77 | 1.25 |
+| count prefix | `count sw bench_user:` | 50,000 | 0.48 | 0.64 |
+| count regex | `count re bench_user:\d*8` | 10,000 | 9.92 | 14.96 |
+| count rare prefix | `count sw bench_user:1234` | 6 | 0.45 | 0.61 |
+| count no match | `count sw nothing:` | 0 | 0.44 | 0.48 |
+| keys prefix, lim 100 | `keys sw bench_user: lim 100` | 100 | 0.61 | 0.65 |
+| keys next page, lim 100 | `keys sw bench_user: lim 100 after bench_user:5` | 100 | 0.63 | 0.75 |
+| keys all, lim 1000 | `keys lim 1000` | 1,000 | 1.90 | 2.39 |
+| keys prefix, all | `keys sw bench_user:` | 50,000 | 22.28 | 23.37 |
+| keys regex | `keys re bench_user:\d*8` | 10,000 | 13.22 | 16.22 |
+| getby prefix, lim 100 | `gb sw bench_user: lim 100` | 100 | 0.99 | 1.11 |
+| getby prefix, all | `gb sw bench_user:` | 50,000 | 145.76 | 156.67 |
+| getby exact key | `gb eq bench_user:42` | 1 | 0.42 | 0.82 |
+| getby contains | `gb ct :12` | 1,111 | 4.11 | 4.47 |
+| getby suffix | `gb ew 99` | 1,000 | 3.53 | 4.10 |
+| getby regex | `gb re bench_user:\d*8` | 10,000 | 36.02 | 38.17 |
+| getby regex, no match | `gb re (a+)+$` | 0 | 2.07 | 2.45 |
+| setby prefix, lim 1000 | `sb sw bench_order: "updated" lim 1000` | 1,000 | 2.94 | 4.02 |
+| setby prefix, all | `sb sw bench_order: "updated"` | 50,000 | 6.31 | 11.83 |
+| delby prefix, lim 1000 | `db sw bench_order: lim 1000` | 1,000 | 3.14 | — |
+| delby prefix, all | `db sw bench_` | 99,000 | 66.41 | — |
+| save | `save` | — | 224.47 | — |
+| lsaves | `lsaves` | 1 | 0.09 | 0.22 |
+| restore | `restore <archive>` | — | 230.57 | — |
 
 ### Other commands (`bench_server.py`)
 
@@ -277,28 +277,28 @@ Each scenario runs 20 times, except `script del`, which runs once. Most of the t
 
 | Scenario | Median (ms) | p95 (ms) |
 | --- | ---: | ---: |
-| multi, 1,000 set | 4.12 | 5.77 |
-| observe, 1,000 changes | 9.54 | 11.98 |
-| info | 0.45 | 4.13 |
-| help | 0.12 | 0.63 |
-| gcfg | 0.18 | 0.50 |
-| scfg | 0.31 | 3.90 |
-| reload | 0.18 | 0.43 |
-| flush | 0.55 | 46.31 |
-| clients | 0.20 | 0.46 |
-| clients kill | 0.16 | 0.37 |
-| slowlog | 0.37 | 0.52 |
-| slowlog clear | 0.05 | 0.15 |
-| user add | 0.34 | 2.02 |
-| user passwd | 0.38 | 0.53 |
-| user role | 0.31 | 0.75 |
-| user prefix | 0.42 | 0.90 |
-| user ls | 0.16 | 0.24 |
-| user del | 0.40 | 0.84 |
-| script load | 0.51 | 8.92 |
-| script reload | 0.19 | 1.14 |
-| script ls | 0.12 | 0.41 |
-| call, 1,000 in a batch | 5.83 | 9.63 |
+| multi, 1,000 set | 3.69 | 5.73 |
+| observe, 1,000 changes | 7.95 | 9.49 |
+| info | 0.34 | 0.71 |
+| help | 0.08 | 0.18 |
+| gcfg | 0.06 | 0.09 |
+| scfg | 0.20 | 0.61 |
+| reload | 0.16 | 0.25 |
+| flush | 0.40 | 34.44 |
+| clients | 0.11 | 0.27 |
+| clients kill | 0.10 | 0.13 |
+| slowlog | 0.04 | 0.09 |
+| slowlog clear | 0.04 | 0.10 |
+| user add | 0.23 | 0.40 |
+| user passwd | 0.32 | 0.49 |
+| user role | 0.24 | 0.35 |
+| user prefix | 0.32 | 0.59 |
+| user ls | 0.09 | 0.16 |
+| user del | 0.27 | 0.48 |
+| script load | 0.18 | 0.32 |
+| script reload | 0.11 | 0.25 |
+| script ls | 0.05 | 0.14 |
+| call, 1,000 in a batch | 5.30 | 7.11 |
 | script del | 0.26 | — |
 
 ## Takeaways
@@ -306,25 +306,25 @@ Each scenario runs 20 times, except `script del`, which runs once. Most of the t
 **Single-key commands**
 
 - **Use batches of 1,000 to 10,000 commands.**
-  - Going from 100 to 1,000 commands adds 15 to 35% of throughput for most commands. 10,000 gives a little more, at best.
-  - Beyond that, throughput falls while latency climbs fast: on 1 million keys, the p99 of a SET batch goes from 26 ms at 1,000 to 128 ms at 10,000 and 3 s at 250,000.
-- **Commands that only read the index are the fastest**: `exists`, `ttl`, `setnx` on an existing key and `check … absent` run at 235-330k ops/s in batches of 10,000.
-- **A cold read pays for the disk.** GET-MISS, which only looks up the in-memory index, is about twice as fast as GET. GET-HOT, mostly served by the cache, is up to 1.8 times as fast.
-- **Commands that read a value, then write, are the slowest**: `getset`, `getdel`, `jset`, `jdel` and `incr` on an existing key run at 50-145k ops/s in batches of 1,000 or 10,000. `incr` on a new key, which needs no read, is faster.
-- **Volume**: from 100,000 to 1 million keys, most commands lose 5-15%.
+  - Going from 100 to 1,000 commands adds 10 to 35% of throughput for most commands. 10,000 gives about the same.
+  - Beyond that, throughput falls while latency climbs fast: on 1 million keys, the p99 of a SET batch goes from 4 ms at 1,000 to 73 ms at 10,000 and 2 s at 250,000.
+- **Commands that only read the index are the fastest**: `exists`, `ttl`, `setnx` on an existing key and `check … absent` run at 300-360k ops/s in batches of 10,000.
+- **Reading a value costs more than looking up its key.** GET-MISS, which only reads the in-memory index, is 1.6 to 1.8 times as fast as GET in batches of 1,000 or 10,000. GET-HOT, mostly served by the cache, is at most 1.2 times as fast: a read that misses the cache is cheap as long as the system keeps the file in memory.
+- **Commands that return the old value or work on JSON are the slowest**: `getset`, `getdel`, `jget`, `jset` and `jdel` run at 110-175k ops/s in batches of 1,000 or 10,000. `incr` runs at 205-245k ops/s, whether the key exists or not.
+- **Volume**: going from 100,000 to 1 million keys changes little, 2% for the median command in batches of 1,000 or 10,000.
 
 **Concurrent clients**
 
-- **Throughput grows up to 8 clients**, to about three times that of one client, then levels off while latency keeps growing.
-- **Write-heavy mixes are faster than read-heavy ones**, because writes are grouped in the WAL while cold reads hit the disk.
-- **`incr` on shared counters levels off from 4 clients**, around 240-280k ops/s. Every atomic update of a key takes its shard's exclusive lock, so the 16 counters are updated at most 16 at a time. That is the cost of losing no increment.
+- **Throughput grows up to 8 clients**, to about three times that of one client (2.3 times for `incr`), then levels off while latency keeps growing.
+- **Write-heavy mixes are faster than read-heavy ones up to 8 clients**, by 10 to 25%, because writes are grouped in the WAL. With 16 clients, the two are close.
+- **`incr` on shared counters grows more slowly from 4 clients**: 417k ops/s, then 526k with 16. Every atomic update of a key takes its shard's exclusive lock, so the 16 counters are updated at most 16 at a time. That is the cost of losing no increment.
 - The Python clients run on the same cores as the server, so these figures measure the whole setup, not the server alone.
 
 **Pattern commands**
 
 - **Matching is done in memory.** Counting 100,000 keys takes less than 1 ms.
-- **For `keys` and `getby`, the cost grows with the number of rows returned.** For 50,000 rows, `count` takes 0.6 ms, `keys` 26 ms, and `getby`, which also reads the values, 192 ms.
-- **A regex costs about 20× a prefix** (`std::regex`): 11 ms against 0.6 ms for a `count`. The catastrophic-backtracking pattern `(a+)+$` takes 3 ms: it does not blow up.
+- **For `keys` and `getby`, the cost grows with the number of rows returned.** For 50,000 rows, `count` takes 0.5 ms, `keys` 22 ms, and `getby`, which also reads the values, 146 ms.
+- **A regex costs about 20× a prefix** (`std::regex`): 10 ms against 0.5 ms for a `count`. The catastrophic-backtracking pattern `(a+)+$` takes 2 ms: it does not blow up.
 - **A prefix or a page does not read the other keys**, because the index is [sorted by key](architecture.md#in-memory-index). On 1 million keys, against the hash table it replaced (median, ms):
 
     | Command | Hash table | Sorted index |
@@ -336,12 +336,12 @@ Each scenario runs 20 times, except `script del`, which runs once. Most of the t
     | `delby sw bench_` (999,000 rows) | 1,423 | 130 |
 
     A regex, or a `getby` that returns 500,000 rows, takes the same time with both.
-- **Changing many keys**: `setby` takes 13 ms for 50,000 keys, and `delby` 90 ms for 99,000 keys, about 1 µs per key. Both take longer once a replica or an `observe` has connected.
-- **Archives**: a `save` of 100,000 keys takes ~4.3 s and a `restore` ~0.4 s.
+- **Changing many keys**: `setby` takes 6 ms for 50,000 keys, and `delby` 66 ms for 99,000 keys, under 1 µs per key. Both take longer once a replica or an `observe` has connected.
+- **Archives**: a `save` or a `restore` of 100,000 keys takes ~0.2 s. A `save` takes longer just after many writes, because it also archives the old data that the compaction has not removed yet.
 
 **Other commands**
 
 - **`multi` costs no more than a batch**: 1,000 `set` applied together take 4 ms.
-- **An observer keeps up**: 1,000 changes are written and received in 10 ms.
-- **A Lua `call` costs ~6 µs** in a batch, for a function that returns its argument.
+- **An observer keeps up**: 1,000 changes are written and received in 8 ms.
+- **A Lua `call` costs ~5 µs** in a batch, for a function that returns its argument.
 - **Changing the configuration or a user takes less than 1 ms**, the write to `config.yaml` included.

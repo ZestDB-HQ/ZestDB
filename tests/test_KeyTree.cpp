@@ -55,13 +55,18 @@ TEST_CASE("KeyTree does the same as std::map", "[keytree]") {
     KeyTree tree;
     Reference expected;
     bool same = true;
+    bool grewWithRoom = false;
     for (uint64_t i = 0; i < 60000 && same; i++) {
         const std::string key = randomKey(rng);
         // Grows, then shrinks
         if (rng() % 10 < (i < 40000 ? 8U : 2U)) {
-            const auto old = tree.put(key, at(i));
             const auto it = expected.find(key);
-            same = old.has_value() == (it != expected.end()) && (!old || isAt(*old, it->second));
+            const size_t memory = tree.memory();
+            const bool fits = tree.fits(key);
+            const auto old = tree.put(key, at(i));
+            grewWithRoom = grewWithRoom || (!old && fits && tree.memory() > memory);
+            same = same && (!old || fits);
+            same = same && old.has_value() == (it != expected.end()) && (!old || isAt(*old, it->second));
             expected[key] = i;
         } else {
             same = tree.erase(key) == (expected.erase(key) == 1);
@@ -71,11 +76,12 @@ TEST_CASE("KeyTree does the same as std::map", "[keytree]") {
         const auto it = expected.find(probe);
         same = same && tree.size() == expected.size() && found.has_value() == (it != expected.end()) && (!found || isAt(*found, it->second));
         if (i % 5000 == 0) {
-            tree.shrink();
+            i % 10000 == 0 ? tree.shrink() : tree.squeeze();
             same = same && sameFrom(tree, expected, "") && sameFrom(tree, expected, probe);
         }
     }
     REQUIRE(same);
+    REQUIRE_FALSE(grewWithRoom);
     REQUIRE(sameFrom(tree, expected, ""));
 }
 

@@ -56,12 +56,24 @@ namespace Zest {
             return this->keyCount;
         }
 
+        /// Memory of the pages, in bytes.
+        size_t memory() const {
+            return this->leafCount * (PAGE_SIZE + PAGE_OVERHEAD);
+        }
+
+        /// True if `key` can be put without a new page: it exists, or its page has room for it.
+        bool fits(std::string_view key) const;
+
         /// Deletes never free a page: rebuilds the tree once its pages are less than a third full.
         void shrink();
+
+        /// Rebuilds the tree with full pages, unless too few keys came or went since the last time to be worth it.
+        void squeeze();
 
     private:
         static constexpr size_t PAGE_SIZE = 2048;
         static constexpr size_t MAX_CHILDREN = 128;
+        static constexpr size_t PAGE_OVERHEAD = 64; // about what the parent and the allocator add to a page
 
         struct Node {
             virtual ~Node() = default;
@@ -125,7 +137,11 @@ namespace Zest {
 
         std::unique_ptr<Node> root;
         size_t height = 0; // inner nodes above each leaf
+        size_t leafCount = 1;
         size_t keyCount = 0;
+        size_t changes = 0; // keys added or erased since the last rebuild
+
+        void rebuild();
 
         /// The leaf where `key` is or belongs; `path` receives the inner nodes above it and the child taken in each.
         Leaf* leafOf(std::string_view key, std::vector<std::pair<Inner*, size_t>>* path = nullptr) const;

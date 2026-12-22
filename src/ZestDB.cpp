@@ -431,6 +431,10 @@ namespace Zest {
             }
         }
 
+        if (enforce && !this->shardManager->hasRoom(key)) {
+            return { ResultType::Code::IndexFull };
+        }
+
         return { ResultType::Code::Success };
     }
 
@@ -834,6 +838,10 @@ namespace Zest {
 
         if (const ResultType::Code code = this->checkKey(key); code != ResultType::Code::Success) {
             return { code };
+        }
+
+        if (!this->unchecked() && !this->shardManager->hasRoom(key)) {
+            return { ResultType::Code::IndexFull };
         }
 
         std::unique_lock<std::mutex> order = this->shardManager->lockWrites(key);

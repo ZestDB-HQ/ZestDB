@@ -147,17 +147,18 @@ namespace Zest {
             }
         }
         this->index.seekp(0, std::ios::end);
-        this->recomputeLiveSize();
+        this->recomputeSizes();
         ZestLog(LogLevel::Info, "IndexManager - Loaded entries into memory tree.");
     }
 
-    void IndexManager::recomputeLiveSize() {
+    void IndexManager::recomputeSizes() {
         uint64_t total = 0;
         this->memoryTree.scan("", [&total](std::string_view, const Location& loc) {
             total += loc.size;
             return true;
         });
         this->liveSize = total;
+        this->treeMemory = this->memoryTree.memory();
     }
 
     void IndexManager::append(const IndexEntry& entry) {
@@ -208,6 +209,7 @@ namespace Zest {
             this->memoryTree.erase(key);
         } else {
             this->memoryTree.put(key, toLocation(entry));
+            this->treeMemory = this->memoryTree.memory();
             this->liveSize += entry.size;
         }
     }
@@ -218,7 +220,26 @@ namespace Zest {
         if (const std::optional<Location> old = this->memoryTree.put(entry.key, toLocation(entry))) {
             this->liveSize -= old->size;
         }
+        this->treeMemory = this->memoryTree.memory();
         this->liveSize += entry.size;
+    }
+
+    bool IndexManager::hasRoom(const std::string& key) {
+        const uint64_t limit = this->settings.IndexMemory / NUM_SHARDS;
+        if (this->settings.IndexMemory == 0 || this->treeMemory < limit) {
+            return true;
+        }
+        std::unique_lock<std::mutex> lock(this->mtx);
+        if (this->memoryTree.fits(key)) {
+            return true;
+        }
+        {
+            static std::mutex oneAtATime; // a rebuild copies the keys of its shard: never all the shards at once
+            std::lock_guard<std::mutex> turn(oneAtATime);
+            this->memoryTree.squeeze();
+        }
+        this->treeMemory = this->memoryTree.memory();
+        return this->treeMemory < limit || this->memoryTree.fits(key);
     }
 
     std::vector<IndexEntry> IndexManager::getAll(unsigned int limit) {
@@ -313,7 +334,7 @@ namespace Zest {
             this->memoryTree.erase(key);
         }
         this->memoryTree.shrink();
-        this->recomputeLiveSize();
+        this->recomputeSizes();
         ZestLog(LogLevel::Debug, "Index compaction completed successfully.");
         return entries;
     }

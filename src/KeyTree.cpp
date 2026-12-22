@@ -209,6 +209,14 @@ namespace Zest {
         return leaf->holds(i, key) ? std::optional(leaf->location(i)) : std::nullopt;
     }
 
+    bool KeyTree::fits(std::string_view key) const {
+        const Leaf* leaf = this->leafOf(key);
+        if (leaf->holds(leaf->lowerBound(key), key)) {
+            return true;
+        }
+        return key.starts_with(leaf->prefix()) && leaf->room() + leaf->deadBytes >= Leaf::sizeOf(key.size() - leaf->prefixSize, sizeof(Packed::data));
+    }
+
     std::pair<std::string, std::unique_ptr<KeyTree::Leaf>> KeyTree::split(Leaf& leaf, size_t at, std::string_view key, const Packed& loc) {
         const Leaf old = leaf;
         const auto keyAt = [&old](size_t i) {
@@ -279,11 +287,13 @@ namespace Zest {
             leaf->erase(i);
         } else {
             this->keyCount++;
+            this->changes++;
         }
         if (leaf->insert(i, key, packed)) {
             return old;
         }
         auto [separator, newLeaf] = split(*leaf, i, key, packed);
+        this->leafCount++;
 
         std::unique_ptr<Node> right = std::move(newLeaf);
         for (; !path.empty(); path.pop_back()) {
@@ -320,25 +330,34 @@ namespace Zest {
         }
         leaf->erase(i);
         this->keyCount--;
+        this->changes++;
         return true;
     }
 
     void KeyTree::shrink() {
-        size_t leaves = 0;
         size_t used = 0;
         for (const Leaf* leaf = this->leafOf(""); leaf != nullptr; leaf = leaf->next) {
-            leaves++;
             used += Leaf::CAPACITY - leaf->room() - leaf->deadBytes;
         }
-        if (leaves == 1 || used * 3 >= leaves * Leaf::CAPACITY) {
-            return;
+        if (this->leafCount > 1 && used * 3 < this->leafCount * Leaf::CAPACITY) {
+            this->rebuild();
         }
+    }
+
+    void KeyTree::squeeze() {
+        if (this->changes * 8 >= this->keyCount) {
+            this->rebuild();
+        }
+    }
+
+    void KeyTree::rebuild() {
         KeyTree dense;
         this->scan("", [&dense](std::string_view key, const Location& loc) {
             dense.put(key, loc);
             return true;
         });
         *this = std::move(dense);
+        this->changes = 0;
     }
 
 } // namespace Zest

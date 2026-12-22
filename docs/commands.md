@@ -256,6 +256,7 @@ Changes made with `scfg` apply at once and are written back to `config.yaml`.
 | `MaxValueSize` | int | Must be less than `SegSize`. |
 | `CacheSize` | int | Maximum number of values in the cache of each shard. |
 | `CacheMemory` | int | Approximate maximum memory of the cache for all the shards, in bytes (no suffix here). |
+| `IndexMemory` | int | Approximate maximum memory of the keys for all the shards, in bytes; `0` for no limit. |
 | `CompactingInterval` | int | Maximum seconds between two compactions of a shard; a shard is compacted earlier once half of its data is dead. |
 | `FlushInterval` | int | Seconds between disk syncs. |
 | `NetworkValidationStr` | string | IP allow-list regex. |

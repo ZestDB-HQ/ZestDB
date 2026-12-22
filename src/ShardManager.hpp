@@ -62,6 +62,8 @@ namespace Zest {
         ResultType cas(const std::string& key, const std::string& expected, const std::string& value, uint64_t& expiresAt);
 
         ResultType exists(const std::string& key);
+        /// False if `key` is new and its shard has reached its part of `IndexMemory`.
+        bool hasRoom(const std::string& key);
         /// Sum of every shard's count, as the response and `affectedRows`.
         ResultType count(const ValidationRule& valid);
         /// Sorted matching keys of every shard as a JSON array (the `limit` smallest ones with a limit).

@@ -158,6 +158,7 @@ The same HTTP server serves every statistic at `/metrics`, in the Prometheus tex
 | `zestdb_keys` | gauge | `shard` | Keys stored; expired keys count until the next compaction. |
 | `zestdb_live_bytes` | gauge | `shard` | Bytes of segment data the live keys point to. |
 | `zestdb_stored_bytes` | gauge | `shard` | Bytes written to the segments, live or dead. |
+| `zestdb_index_bytes` | gauge | `shard` | Memory taken by the keys, limited by [`IndexMemory`](configuration.md#memory). |
 | `zestdb_cache_entries` | gauge | `shard` | Keys in the LRU cache. |
 | `zestdb_cache_capacity` | gauge | `shard` | Maximum number of keys in the LRU cache (`CacheSize`); it holds fewer when `CacheMemory` is reached first. |
 | `zestdb_compactions_total` | counter | `shard` | Compactions run since startup. |

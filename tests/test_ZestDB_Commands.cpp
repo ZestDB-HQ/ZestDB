@@ -2082,7 +2082,7 @@ TEST_CASE("ZestDB exposes its statistics as Prometheus metrics", "[commands][met
     }
 
     for (const char* name : { "zestdb_requests_total", "zestdb_cache_misses_total", "zestdb_request_latency_avg_seconds", "zestdb_cache_miss_ratio", "zestdb_request_duration_seconds", "zestdb_keys", "zestdb_live_bytes", "zestdb_stored_bytes",
-                              "zestdb_cache_entries", "zestdb_cache_capacity", "zestdb_compactions_total", "zestdb_connections" }) {
+                              "zestdb_index_bytes", "zestdb_cache_entries", "zestdb_cache_capacity", "zestdb_compactions_total", "zestdb_connections" }) {
         INFO(name);
         REQUIRE(typed.contains(name));
     }
@@ -2138,8 +2138,59 @@ TEST_CASE("CacheMemory is read with its unit and written back by scfg", "[comman
     REQUIRE(db.getSettings().CacheMemory == 5'000'000'000);
 }
 
+TEST_CASE("New keys are refused once the index reaches IndexMemory", "[commands]") {
+    TempDbDir tmp("zestdb_test_index_memory", "IndexMemory: 256KB\n", 29601);
+    const auto put = [](ZestDB& db, const std::string& key) { return db.execCmd("set " + key + " \"v\"").code; };
+    std::vector<std::string> stored;
+    std::string refused;
+    {
+        ZestDB db;
+        for (int i = 0; i < 40000; i++) {
+            const std::string key = "user:" + std::to_string(i);
+            const ResultType::Code code = put(db, key);
+            if (code == ResultType::Code::Success) {
+                stored.push_back(key);
+            } else {
+                REQUIRE(code == ResultType::Code::IndexFull);
+                refused = key;
+            }
+        }
+        REQUIRE(stored.size() > 5000);
+        REQUIRE(stored.size() < 25000);
+
+        // Only what adds a key is refused
+        REQUIRE(put(db, refused) == ResultType::Code::IndexFull);
+        REQUIRE(db.execCmd("setnx " + refused + " \"v\"").code == ResultType::Code::IndexFull);
+        REQUIRE(db.execCmd("incr " + refused).code == ResultType::Code::IndexFull);
+        REQUIRE(db.execCmd("multi\nset " + stored[0] + " \"changed\"\nset " + refused + " \"v\"").code == ResultType::Code::IndexFull);
+        REQUIRE(db.get(stored[0]).response == "v");
+        REQUIRE(put(db, stored[1]) == ResultType::Code::Success);
+        REQUIRE(db.execCmd("expire " + stored[1] + " 1000").code == ResultType::Code::Success);
+        REQUIRE(db.execCmd("setby sw user:1 \"w\"").code == ResultType::Code::Success);
+    }
+    // Every key comes back, whatever the limit
+    ZestDB db;
+    REQUIRE(db.execCmd("count").affectedRows == static_cast<long long>(stored.size()));
+
+    // The room of the deleted keys is usable at once
+    for (size_t i = 0; i < stored.size(); i += 2) {
+        db.execCmd("del " + stored[i]);
+    }
+    size_t added = 0;
+    for (size_t i = 0; i < stored.size() / 3; i++) {
+        added += put(db, "order:" + std::to_string(i)) == ResultType::Code::Success ? 1U : 0U;
+    }
+    REQUIRE(added == stored.size() / 3);
+
+    REQUIRE(db.execCmd("scfg indexmemory 1", Role::Admin).code == ResultType::Code::Success);
+    REQUIRE(db.execCmd("scfg indexmemory 0", Role::Admin).code == ResultType::Code::Success);
+    REQUIRE(put(db, refused) == ResultType::Code::Success);
+    REQUIRE(db.execCmd("reload", Role::Admin).code == ResultType::Code::Success); // reads the 0 written by scfg
+    REQUIRE(db.getSettings().IndexMemory == 0);
+}
+
 TEST_CASE("ZestDB refuses an invalid limit in config.yaml", "[commands][ratelimit]") {
-    for (const char* bad : { "rateLimit: 0\n", "rateLimit: fast\n", "burst: 0.5\n", "bandwidthLimit: 10XB\n", "bandwidthLimit: MB\n", "bandwidthLimit: -5\n", "CacheMemory: 0\n", "CacheMemory: 10XB\n" }) {
+    for (const char* bad : { "rateLimit: 0\n", "rateLimit: fast\n", "burst: 0.5\n", "bandwidthLimit: 10XB\n", "bandwidthLimit: MB\n", "bandwidthLimit: -5\n", "CacheMemory: 0\n", "CacheMemory: 10XB\n", "IndexMemory: -1\n" }) {
         INFO(bad);
         TempDbDir tmp("zestdb_test_limits_invalid", bad, 29595);
         REQUIRE_THROWS(ZestDB());

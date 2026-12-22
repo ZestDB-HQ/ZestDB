@@ -138,6 +138,7 @@ namespace Zest {
             WalWriteFailed = 503,
             ArchiveFailed = 504,
             RestoreFailed = 505,
+            IndexFull = 506,
 
             ScriptError = 600,
             ScriptNotFound = 601,
@@ -195,6 +196,7 @@ namespace Zest {
         unsigned int MaxValueSize = 10000;
         unsigned int CacheSize = 1000;               // in keys, for each shard
         uint64_t CacheMemory = 256ULL * 1024 * 1024; // in bytes, for all the shards
+        uint64_t IndexMemory = 0;                    // in bytes, for all the shards; 0: no limit
         unsigned int CompactingInterval = 3600;
         unsigned int FlushInterval = 120;
         uint16_t DBPort = 7321;

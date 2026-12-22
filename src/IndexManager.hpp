@@ -88,6 +88,15 @@ namespace Zest {
             return this->liveSize.load();
         }
 
+        /// Memory the keys take, in bytes.
+        uint64_t memory() const {
+            return this->treeMemory.load();
+        }
+
+        /// True if `key` can be inserted within `IndexMemory`: always for a key that exists. Near the limit, it may first
+        /// rebuild the tree to take back the memory of the deleted keys.
+        bool hasRoom(const std::string& key);
+
         /// Number of keys in memory, without scanning them: expired keys count until the next compaction drops them.
         size_t size();
 
@@ -99,15 +108,16 @@ namespace Zest {
 
         KeyTree memoryTree;
 
-        bool canFlush;                      // records were appended since the last fsync
-        std::atomic<uint64_t> liveSize = 0; // sum of the sizes in memoryTree, changed under `mtx`
+        bool canFlush;                        // records were appended since the last fsync
+        std::atomic<uint64_t> liveSize = 0;   // sum of the sizes in memoryTree, changed under `mtx`
+        std::atomic<uint64_t> treeMemory = 0; // memoryTree.memory(), changed under `mtx`
 
         /// Replays the INDEX file into memory. A record whose checksum fails is skipped up to the next valid one,
         /// and an unreadable tail (a record cut by a crash) is truncated.
         void loadIndexIntoMemory();
 
-        /// Sets `liveSize` from memoryTree; the caller holds `mtx`.
-        void recomputeLiveSize();
+        /// Sets `liveSize` and `treeMemory` from memoryTree; the caller holds `mtx`.
+        void recomputeSizes();
 
         /// Appends a record to the INDEX file; the caller holds `mtx`.
         void append(const IndexEntry& entry);

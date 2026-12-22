@@ -1100,14 +1100,14 @@ namespace Zest {
             }
             this->settings.CacheSize = uintVal;
             valueSet = true;
-        } else if (param == "cachememory") {
+        } else if (param == "cachememory" || param == "indexmemory") {
             // Read back from config.yaml as a signed integer
             uint64_t bytes = 0;
-            if (!parseNumber(valueStr, bytes) || bytes == 0 || bytes > INT64_MAX) {
+            if (!parseNumber(valueStr, bytes) || (bytes == 0 && param == "cachememory") || bytes > INT64_MAX) {
                 result.code = ResultType::Code::InvalidConfigValue;
                 return result;
             }
-            this->settings.CacheMemory = bytes;
+            (param == "cachememory" ? this->settings.CacheMemory : this->settings.IndexMemory) = bytes;
             valueSet = true;
         } else if (param == "compactinginterval") {
             if (!parseNumber(valueStr, uintVal) || uintVal == 0) {
@@ -1362,7 +1362,7 @@ namespace Zest {
         oss << "\n";
         oss << "Config Parameters:" << "\n";
         oss << "  SegSize(int), MaxKeySize(int), MaxValueSize(int), "
-               "CacheSize(int), CacheMemory(int), CompactingInterval(int), FlushInterval(int), "
+               "CacheSize(int), CacheMemory(int), IndexMemory(int), CompactingInterval(int), FlushInterval(int), "
                "isDebug(bool), jsonOnly(bool), readOnly(bool), "
                "NetworkValidationStr(string), ArchiveCreationDelay(int), "
                "AutoArchiveSaving(bool)"

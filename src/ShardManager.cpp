@@ -228,6 +228,10 @@ namespace Zest {
         return this->shards[static_cast<size_t>(shardId)]->exists(key);
     }
 
+    bool ShardManager::hasRoom(const std::string& key) {
+        return this->shards[static_cast<size_t>(this->getShardId(key))]->hasRoom(key);
+    }
+
     ResultType ShardManager::count(const ValidationRule& valid) {
         std::vector<std::future<size_t>> futures;
         for (auto& shard : this->shards) {

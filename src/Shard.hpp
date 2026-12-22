@@ -87,6 +87,10 @@ namespace Zest {
         uint64_t liveBytes();
         /// Bytes written to the segments, live or dead.
         uint64_t storedBytes();
+        /// Memory the index takes, in bytes.
+        uint64_t indexMemory();
+        /// See IndexManager::hasRoom().
+        bool hasRoom(const std::string& key);
         /// Number of keys in the LRU cache, and its capacity.
         size_t cacheEntries();
         unsigned int cacheCapacity();

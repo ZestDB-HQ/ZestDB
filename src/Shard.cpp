@@ -168,6 +168,14 @@ namespace Zest {
         return this->storageManager->totalBytes();
     }
 
+    uint64_t Shard::indexMemory() {
+        return this->indexManager->memory();
+    }
+
+    bool Shard::hasRoom(const std::string& key) {
+        return this->indexManager->hasRoom(key);
+    }
+
     size_t Shard::cacheEntries() {
         return this->cache->size();
     }

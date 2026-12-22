@@ -261,6 +261,10 @@ namespace Zest {
             if (node.contains("CacheMemory") && !node["CacheMemory"].is_null()) {
                 result.CacheMemory = parseSize(node["CacheMemory"], "config", "CacheMemory");
             }
+            // 0, the default, is how scfg writes "no limit" back
+            if (node.contains("IndexMemory") && !node["IndexMemory"].is_null() && !(node["IndexMemory"].is_integer() && node["IndexMemory"].get_value<int64_t>() == 0)) {
+                result.IndexMemory = parseSize(node["IndexMemory"], "config", "IndexMemory");
+            }
             result.CompactingInterval = getOr<unsigned int>(node, "CompactingInterval", defaults.CompactingInterval);
             result.FlushInterval = getOr<unsigned int>(node, "FlushInterval", defaults.FlushInterval);
             int dbPort = getOr<int>(node, "DBPort", defaults.DBPort);
@@ -657,6 +661,7 @@ namespace Zest {
         node["MaxValueSize"] = this->settings.MaxValueSize;
         node["CacheSize"] = this->settings.CacheSize;
         node["CacheMemory"] = this->settings.CacheMemory;
+        node["IndexMemory"] = this->settings.IndexMemory;
         node["CompactingInterval"] = this->settings.CompactingInterval;
         node["FlushInterval"] = this->settings.FlushInterval;
         node["DBPort"] = static_cast<int>(this->settings.DBPort);
@@ -694,6 +699,7 @@ namespace Zest {
         j["MaxValueSize"] = this->settings.MaxValueSize;
         j["CacheSize"] = this->settings.CacheSize;
         j["CacheMemory"] = this->settings.CacheMemory;
+        j["IndexMemory"] = this->settings.IndexMemory;
         j["CompactingInterval"] = this->settings.CompactingInterval;
         j["FlushInterval"] = this->settings.FlushInterval;
         j["DBPort"] = this->settings.DBPort;

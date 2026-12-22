@@ -59,9 +59,12 @@ ZestDB follows a layered design where each layer is independently testable:
 ## In-memory index
 
 - An index file maps every key to its location (segment id, offset, size) on disk.
-- Every live entry (segment, offset, size) is kept in an in-memory `unordered_map`: lookups and pattern scans never read the index file.
+- Every live entry (segment, offset, size) is kept in memory, in a B+tree sorted by key: lookups and pattern commands never read the index file.
+- The tree stores the keys and their entries side by side in 2 KB pages, so a key costs about 55 bytes of memory more than its own length.
+- A prefix (`sw`), an exact key (`eq`), `after` and a user's key prefix are ranges of the tree: a command goes straight to its first key and stops after the last one. The other modes (`ct`, `ew`, `re`) test each key of that range, or every key without one.
+- A `lim` stops each shard after that many matching keys.
 - The index file is an append-only log: a set appends the new entry, a delete appends a tombstone, and loading replays the log in order (the last record for a key wins). Writes are sequential and buffered, with no seek.
-- Periodic compaction rewrites the index file, dropping tombstones, expired keys and unreachable entries.
+- Periodic compaction rewrites the index file, dropping tombstones, expired keys and unreachable entries. It also rebuilds the tree when most of its keys are gone, to free their memory.
 - The index file starts with a versioned header (`ZIDX`), and every record carries a CRC-32 of its content, plus the CRC-32 of the value bytes it points to. A record that fails its checksum is skipped up to the next valid one (its key is lost, the others are kept), and a value that fails its checksum is reported as a read error instead of being returned wrong.
 
 ## LRU cache

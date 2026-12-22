@@ -836,8 +836,8 @@ TEST_CASE_METHOD(ScriptFixture, "ZestDB::dropScript", "[scripts][api]") {
 TEST_CASE_METHOD(ScriptFixture, "ZestDB::createValidationRule is usable from outside ZestDB", "[scripts][api]") {
     auto prefix = db->createValidationRule("sw", "user:");
     REQUIRE(prefix.result);
-    REQUIRE(prefix.rule.func("user:1"));
-    REQUIRE_FALSE(prefix.rule.func("order:1"));
+    REQUIRE(prefix.rule.matches("user:1"));
+    REQUIRE_FALSE(prefix.rule.matches("order:1"));
 
     REQUIRE_FALSE(db->createValidationRule("xx", "a").result);
     REQUIRE_FALSE(db->createValidationRule("re", "(").result);

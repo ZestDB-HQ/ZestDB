@@ -254,7 +254,17 @@ Run on 100,000 keys. Each scenario runs 5 times, except `delby`, `save` and `res
 - **Matching is done in memory.** Counting 100,000 keys takes ~1 ms.
 - **For `keys` and `getby`, the cost grows with the number of rows returned**: ~20 ms for 50,000 rows, against ~1 ms for `count` on the same set.
 - **A regex costs about 10× a prefix** (`std::regex`). The catastrophic-backtracking pattern `(a+)+$` costs no more than a plain scan.
-- **`getby … lim N` is about twice as slow since this run**: it now returns the N smallest keys in order, as `keys` already did, so that results can be [read page by page](commands.md#reading-page-by-page). On 1 million keys, `getby sw user: lim 100` went from 11 to 23 ms.
+- **Prefixes, pages and deletions are much faster since this run**: the index is now [sorted by key](architecture.md#in-memory-index), so these commands no longer read every key. On 1 million keys, before and after (median, ms):
+
+    | Command | Hash table | Sorted index |
+    | --- | ---: | ---: |
+    | `count sw bench_user:1234` (111 rows) | 17 | 0.7 |
+    | `keys sw bench_user: lim 100` | 26 | 0.7 |
+    | `getby sw bench_user: lim 100` | 24 | 1.8 |
+    | `count` | 18 | 4.3 |
+    | `delby sw bench_` (999,000 rows) | 1,423 | 130 |
+
+    A regex, or a `getby` that returns 500,000 rows, takes the same time as before.
 - **The `setby prefix, all` figure (5.4 ms for 50,000 rows) looks too low** next to `setby … lim 1000`. Treat it with caution until it is checked.
 - **Deletion** costs ~1.3 µs per key: 131 ms for 99,000 keys.
 - **Archives**: a `save` of 100,000 keys takes ~0.56 s and a `restore` ~0.33 s.

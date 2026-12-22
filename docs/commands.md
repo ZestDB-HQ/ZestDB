@@ -209,7 +209,7 @@ getby sw user: lim 100 after user:0099    # next page
 
 - The key given to `after` does not have to exist any more.
 - Nothing is kept on the server between two pages. A key present from the first page to the last is returned exactly once; one written or deleted meanwhile may or may not appear.
-- Each page scans all the keys in memory, whatever its size: prefer pages of hundreds or thousands of entries to many small ones.
+- With `sw`, or without a pattern, a page reads only the keys it returns, wherever it starts. With `ct`, `ew` and `re`, it also tests the keys in between: when few of them match, prefer large pages.
 
 ## Observing keys
 

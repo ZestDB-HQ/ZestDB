@@ -4,13 +4,13 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
-#include <functional>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
-#include <unordered_map>
+#include <string_view>
 #include <vector>
 
+#include "KeyTree.hpp"
 #include "Settings.hpp"
 
 namespace Zest {
@@ -63,18 +63,17 @@ namespace Zest {
         /// Records the location of `entry.key`, whether the key exists or not.
         void insert(const IndexEntry& entry);
 
-        /// Live entries, at most `limit` of them; stops early once `stopEarly()` returns true.
-        std::vector<IndexEntry> getAll(unsigned int limit = UINT_MAX, const std::function<bool()>& stopEarly = {});
+        /// The first `limit` live entries, in key order.
+        std::vector<IndexEntry> getAll(unsigned int limit = UINT_MAX);
 
-        /// Live entries whose key satisfies `matches`; stops early once `stopEarly()` returns true.
-        std::vector<IndexEntry> findMatching(const std::function<bool(std::string_view)>& matches, const std::function<bool()>& stopEarly = {});
+        /// The first `rule.limit` live entries that match `rule`, in key order.
+        std::vector<IndexEntry> findMatching(const ValidationRule& rule);
 
-        /// Number of live keys that satisfy `matches` (every live key when it is empty).
-        size_t count(const std::function<bool(std::string_view)>& matches = {});
+        /// Number of live keys that match `rule`, whatever its limit.
+        size_t count(const ValidationRule& rule = {});
 
-        /// Live keys that satisfy `matches` (every live key when it is empty), in no particular order.
-        /// At most `limit` of them, the smallest ones.
-        std::vector<std::string> keys(const std::function<bool(std::string_view)>& matches = {}, size_t limit = SIZE_MAX);
+        /// The first `rule.limit` live keys that match `rule`, in order.
+        std::vector<std::string> keys(const ValidationRule& rule = {});
 
         /// Rewrites the INDEX file with one record per live key, through `INDEX.tmp` and a rename, and drops expired keys from memory.
         /// If the new file cannot be written, the current one is kept.
@@ -93,21 +92,12 @@ namespace Zest {
         size_t size();
 
     private:
-        /// What the index stores per key: an IndexEntry without the key and the tombstone flag.
-        struct Location {
-            uint64_t offset;
-            uint32_t segmentId;
-            uint32_t size;
-            uint64_t expiresAt;
-            uint32_t valueCrc;
-        };
-
         std::filesystem::path indexPath;
         std::fstream index;
         std::mutex mtx;
         Settings& settings;
 
-        std::unordered_map<std::string, Location> memoryTree;
+        KeyTree memoryTree;
 
         bool canFlush;                      // records were appended since the last fsync
         std::atomic<uint64_t> liveSize = 0; // sum of the sizes in memoryTree, changed under `mtx`
@@ -122,7 +112,11 @@ namespace Zest {
         /// Appends a record to the INDEX file; the caller holds `mtx`.
         void append(const IndexEntry& entry);
 
-        static IndexEntry toEntry(const std::string& key, const Location& loc);
+        /// Calls `visit(key, location)` in order for each live key that matches `rule`, until it returns false; the caller holds `mtx`.
+        template <typename Visitor>
+        void forEachMatching(const ValidationRule& rule, Visitor&& visit) const;
+
+        static IndexEntry toEntry(std::string_view key, const Location& loc);
         static Location toLocation(const IndexEntry& entry);
     };
 

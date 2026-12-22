@@ -58,6 +58,7 @@ The project ships a test suite built with Catch2, covering every subsystem:
 | --- | --- |
 | Data segments | `tests/test_DataSegment.cpp` |
 | Index manager | `tests/test_IndexManager.cpp` |
+| Key tree | `tests/test_KeyTree.cpp` |
 | Storage manager | `tests/test_StorageManager.cpp` |
 | Shard | `tests/test_Shard.cpp` |
 | Shard manager | `tests/test_ShardManager.cpp` |
@@ -200,7 +201,8 @@ The branch must be up to date with its target, and only merge commits are allowe
 │   ├── Settings.hpp              # settings, result codes, validation rules
 │   ├── ShardManager.{hpp,cpp}    # shard routing and parallel bulk ops
 │   ├── Shard.{hpp,cpp}           # per-shard storage engine + compactor
-│   ├── IndexManager.{hpp,cpp}    # in-memory key index
+│   ├── IndexManager.{hpp,cpp}    # key index, in memory and in the INDEX file
+│   ├── KeyTree.{hpp,cpp}         # B+tree of the keys, used by the index
 │   ├── StorageManager.{hpp,cpp}  # segment lifecycle management
 │   ├── DataSegment.{hpp,cpp}     # append-only value segments
 │   ├── LRUCache.{hpp,cpp}        # per-shard LRU cache

@@ -951,7 +951,7 @@ namespace Zest {
         std::shared_lock<std::shared_mutex> lock(this->registryMtx);
         std::vector<std::string> matching;
         for (const Trigger& t : this->registry.triggers) {
-            if (t.phase == phase && t.event == event && (!t.rule.func || t.rule.func(key))) {
+            if (t.phase == phase && t.event == event && t.rule.matches(key)) {
                 matching.push_back(t.name);
             }
         }

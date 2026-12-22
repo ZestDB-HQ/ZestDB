@@ -64,7 +64,7 @@ namespace Zest {
 
         /// `"true"` or `"false"` as the response, from the index only (no value is read).
         ResultType exists(const std::string& key);
-        /// Number of live keys matching `valid` (every key when `valid.func` is empty), from the index only.
+        /// Number of live keys matching `valid` from the index only.
         size_t count(const ValidationRule& valid);
 
         /// Live keys matching `valid`; with `valid.limit`, the `limit` smallest ones, unsorted.

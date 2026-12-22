@@ -1,10 +1,11 @@
 import argparse
 import json
 import statistics
+import sys
 import time
 import warnings
-from collections.abc import Mapping, Sequence
-from typing import Any, TypeAlias
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, TypeAlias, TypedDict
 
 import zestdb
 
@@ -15,6 +16,14 @@ ConnArgs: TypeAlias = tuple[str, int, str, str, bool]
 """host, port, user, password, tls: plain values, picklable for worker processes."""
 Stats: TypeAlias = dict[str, float]
 """count, avg, med, p95, p99, best and worst of a list of latencies."""
+Action: TypeAlias = Callable[[zestdb.Client], object]
+"""Runs the measured command."""
+
+
+class ScenarioResult(TypedDict):
+    scenario: str
+    rows: int
+    latency_ms: Stats
 
 
 def base_parser(description: str) -> argparse.ArgumentParser:
@@ -61,6 +70,38 @@ def summarize(latencies_ms: list[float]) -> Stats:
         "best": s[0],
         "worst": s[-1],
     }
+
+
+def rows(result: object) -> int:
+    """Rows read or changed: a count, or the size of the returned list or dict."""
+    if isinstance(result, int):
+        return result
+    return len(result) if isinstance(result, (list, dict)) else 0
+
+
+def measure(client: zestdb.Client, name: str, action: Action, runs: int) -> ScenarioResult:
+    latencies: list[float] = []
+    result: object = None
+    for _ in range(runs):
+        t0 = time.perf_counter()
+        try:
+            result = action(client)
+        except zestdb.ZestError as e:
+            sys.exit(f"{name!r} failed: {e}")
+        latencies.append((time.perf_counter() - t0) * 1000.0)
+    out: ScenarioResult = {"scenario": name, "rows": rows(result), "latency_ms": summarize(latencies)}
+    print(f"  {name:<26} {out['rows']:>8,} rows  {out['latency_ms']['med']:>10.2f} ms (median)")
+    return out
+
+
+def print_table(results: list[ScenarioResult]) -> None:
+    print("\n" + "=" * 92)
+    print(f"  {'Scenario':<26} | {'Rows':>8} | {'Runs':>4} | {'Avg (ms)':>9} | {'Med (ms)':>9} | {'Best (ms)':>9} | {'Worst (ms)':>10}")
+    print("-" * 92)
+    for r in results:
+        s = r["latency_ms"]
+        print(f"  {r['scenario']:<26} | {r['rows']:>8,} | {s['count']:>4} | {s['avg']:>9.2f} | {s['med']:>9.2f} | {s['best']:>9.2f} | {s['worst']:>10.2f}")
+    print("=" * 92)
 
 
 def int_list(text: str) -> list[int]:

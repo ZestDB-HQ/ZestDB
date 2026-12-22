@@ -34,7 +34,7 @@ namespace Zest {
         std::string script; // the script that registered it, so reloading or dropping that script replaces it
         TriggerPhase phase;
         TriggerEvent event;
-        ValidationRule rule; // the keys it watches; empty func means every key
+        ValidationRule rule; // the keys it watches
     };
 
     /// A function registered by a script, called with `call <name>`.

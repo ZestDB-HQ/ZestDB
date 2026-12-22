@@ -9,6 +9,7 @@ import zestdb
 
 from common import Stats, base_parser, connect, int_list, summarize, timed, write_json
 
+EXPIRY = int(time.time() * 1000) + 3_600_000  # an absolute date for setexat and expireat
 ANY = ...  # any result, as long as the command did not fail
 
 Command: TypeAlias = Callable[[zestdb.Pipeline, str, int, int], zestdb.Pipeline]
@@ -38,15 +39,29 @@ MODES: list[tuple[str, Command, object]] = [
     ("exists-miss", lambda pipe, p, i, n: pipe.exists(f"{p}missing{i}"), False),
     ("setnx-new", lambda pipe, p, i, n: pipe.setnx(f"{p}nx{i}", "v"), True),
     ("setnx-existing", lambda pipe, p, i, n: pipe.setnx(f"{p}nx{i}", "w"), False),
+    ("check-match", lambda pipe, p, i, n: pipe.check(f"{p}{i}", f"v_{i}"), True),
+    ("check-mismatch", lambda pipe, p, i, n: pipe.check(f"{p}{i}", "x"), False),
+    ("check-absent", lambda pipe, p, i, n: pipe.check(f"{p}missing{i}", None), True),
     ("cas-match", lambda pipe, p, i, n: pipe.cas(f"{p}{i}", f"v_{i}", f"w_{i}"), True),
     ("cas-mismatch", lambda pipe, p, i, n: pipe.cas(f"{p}{i}", f"v_{i}", "x"), False),
+    ("getset", lambda pipe, p, i, n: pipe.getset(f"{p}{i}", "v"), ANY),
     ("incr-new", lambda pipe, p, i, n: pipe.incr(f"{p}c{i}"), 1),
     ("incr-existing", lambda pipe, p, i, n: pipe.incr(f"{p}c{i}", 5), 6),
     ("decr", lambda pipe, p, i, n: pipe.decr(f"{p}c{i}"), 5),
+    # jget, jset and jdel work on the JSON values that set-json stores
+    ("set-json", lambda pipe, p, i, n: pipe.set(f"{p}j{i}", {"name": "Bob", "tags": ["a", "b"], "address": {"city": "Paris"}}), None),
+    ("jget", lambda pipe, p, i, n: pipe.jget(f"{p}j{i}", "/address/city"), "Paris"),
+    ("jset", lambda pipe, p, i, n: pipe.jset(f"{p}j{i}", "/address/city", "Lyon"), True),
+    ("jdel", lambda pipe, p, i, n: pipe.jdel(f"{p}j{i}", "/address/city"), True),
     ("setex", lambda pipe, p, i, n: pipe.set(f"{p}t{i}", "v", ttl=3600), None),
+    ("setexat", lambda pipe, p, i, n: pipe.set(f"{p}t{i}", "v", expire_at=EXPIRY), None),
     ("ttl", lambda pipe, p, i, n: pipe.ttl(f"{p}t{i}"), ANY),
     ("expire", lambda pipe, p, i, n: pipe.expire(f"{p}{i}", 3600), True),
+    ("expireat", lambda pipe, p, i, n: pipe.expireat(f"{p}{i}", EXPIRY), True),
     ("persist", lambda pipe, p, i, n: pipe.persist(f"{p}{i}"), True),
+    ("delif-mismatch", lambda pipe, p, i, n: pipe.delete_if(f"{p}nx{i}", "x"), False),
+    ("delif-match", lambda pipe, p, i, n: pipe.delete_if(f"{p}nx{i}", "v"), True),
+    ("getdel", lambda pipe, p, i, n: pipe.getdel(f"{p}t{i}"), "v"),
     ("del", lambda pipe, p, i, n: pipe.delete(f"{p}{i}"), True),
     ("del-miss", lambda pipe, p, i, n: pipe.delete(f"{p}{i}"), False),
 ]

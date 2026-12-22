@@ -55,13 +55,13 @@ Any other language can talk to the server through [the network protocol](docs/pr
 
 ## Performance
 
-These results are from one run on a single machine, with client and server side by side; there were no errors.
+These results are from a laptop, with the Python client and the server side by side: the time the client takes is included.
 
 | Workload | Result |
 | --- | ---: |
-| `set`, batches of 10,000 | ~750k ops/s |
-| `get`, cold / hot keys | ~370-470k / ~0.9-1M ops/s |
-| 16 concurrent clients, 80% GET | ~600k ops/s |
+| `set`, batches of 10,000 | ~190-240k ops/s |
+| `get`, cold / hot keys | ~110k / ~125-135k ops/s |
+| 16 concurrent clients, 80% GET | ~310k ops/s |
 
 ## Documentation
 

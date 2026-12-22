@@ -61,7 +61,7 @@ ZestDB follows a layered design where each layer is independently testable:
 
 - An index file maps every key to its location (segment id, offset, size) on disk.
 - Every live entry (segment, offset, size) is kept in memory, in a B+tree sorted by key: lookups and pattern commands never read the index file.
-- The tree stores the keys and their entries side by side in 2 KB pages, so a key costs about 55 bytes of memory more than its own length.
+- The tree stores the keys and their entries side by side in 2 KB pages. The prefix shared by the keys of a page is stored once, and the entries take only the bytes they need: a key like `user:123456` costs about 25 bytes in all, and a key with an expiry about 9 more.
 - A prefix (`sw`), an exact key (`eq`), `after` and a user's key prefix are ranges of the tree: a command goes straight to its first key and stops after the last one. The other modes (`ct`, `ew`, `re`) test each key of that range, or every key without one.
 - A `lim` stops each shard after that many matching keys.
 - The index file is an append-only log: a set appends the new entry, a delete appends a tombstone, and loading replays the log in order (the last record for a key wins). Writes are sequential and buffered, with no seek.

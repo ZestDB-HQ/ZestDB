@@ -12,15 +12,22 @@ using namespace Zest;
 namespace {
     using Reference = std::map<std::string, uint64_t>;
 
-    Location at(uint64_t offset) {
-        return { offset, 1, 2, 3, 4 };
+    /// The location of the i-th write: small and large numbers, with or without an expiry.
+    Location at(uint64_t i) {
+        return { i % 7 == 0 ? UINT64_MAX - i : i * 1000, static_cast<uint32_t>(i % 11 == 0 ? UINT32_MAX : i % 300), static_cast<uint32_t>(i % 13 == 0 ? UINT32_MAX : i % 200), i % 3 == 0 ? 1'700'000'000'000 + i : 0,
+                 static_cast<uint32_t>(i * 2654435761U) };
+    }
+
+    bool isAt(const Location& loc, uint64_t i) {
+        const Location expected = at(i);
+        return loc.offset == expected.offset && loc.segmentId == expected.segmentId && loc.size == expected.size && loc.expiresAt == expected.expiresAt && loc.valueCrc == expected.valueCrc;
     }
 
     bool sameFrom(const KeyTree& tree, const Reference& expected, const std::string& from) {
         auto it = expected.lower_bound(from);
         bool same = true;
         tree.scan(from, [&](std::string_view key, const Location& loc) {
-            same = it != expected.end() && it->first == key && it->second == loc.offset && loc.valueCrc == 4;
+            same = it != expected.end() && it->first == key && isAt(loc, it->second);
             ++it;
             return same;
         });
@@ -28,7 +35,12 @@ namespace {
     }
 
     /// Few different bytes, among them the smallest and the largest, so that keys share prefixes and collide.
+    /// Some belong to a family that shares a short or a very long prefix.
     std::string randomKey(std::mt19937& rng) {
+        if (rng() % 3 == 0) {
+            const std::string id = std::to_string(rng() % 3000);
+            return rng() % 2 == 0 ? "session:customer:" + id : std::string(250, 'b') + id;
+        }
         const size_t length = rng() % 4 == 0 ? 200 + rng() % 57 : 1 + rng() % 8;
         std::string key(length, 'a');
         for (size_t i = 0; i < std::min<size_t>(length, 8); i++) {
@@ -49,7 +61,7 @@ TEST_CASE("KeyTree does the same as std::map", "[keytree]") {
         if (rng() % 10 < (i < 40000 ? 8U : 2U)) {
             const auto old = tree.put(key, at(i));
             const auto it = expected.find(key);
-            same = old.has_value() == (it != expected.end()) && (!old || old->offset == it->second);
+            same = old.has_value() == (it != expected.end()) && (!old || isAt(*old, it->second));
             expected[key] = i;
         } else {
             same = tree.erase(key) == (expected.erase(key) == 1);
@@ -57,7 +69,7 @@ TEST_CASE("KeyTree does the same as std::map", "[keytree]") {
         const std::string probe = randomKey(rng);
         const auto found = tree.find(probe);
         const auto it = expected.find(probe);
-        same = same && tree.size() == expected.size() && found.has_value() == (it != expected.end()) && (!found || found->offset == it->second);
+        same = same && tree.size() == expected.size() && found.has_value() == (it != expected.end()) && (!found || isAt(*found, it->second));
         if (i % 5000 == 0) {
             tree.shrink();
             same = same && sameFrom(tree, expected, "") && sameFrom(tree, expected, probe);

@@ -5,38 +5,100 @@
 
 namespace Zest {
 
+    namespace {
+        using Slot = uint16_t;
+
+        /// Writes `value` 7 bits per byte, the lowest first; the high bit says that another byte follows. @return the end.
+        char* writeVarint(char* out, uint64_t value) {
+            for (; value >= 0x80; value >>= 7) {
+                *out++ = static_cast<char>(value | 0x80);
+            }
+            *out++ = static_cast<char>(value);
+            return out;
+        }
+
+        uint64_t readVarint(const char*& in) {
+            uint64_t value = 0;
+            for (int shift = 0;; shift += 7) {
+                const auto byte = static_cast<unsigned char>(*in++);
+                value |= static_cast<uint64_t>(byte & 0x7F) << shift;
+                if (byte < 0x80) {
+                    return value;
+                }
+            }
+        }
+
+        size_t commonPrefix(std::string_view a, std::string_view b) {
+            return static_cast<size_t>(std::ranges::mismatch(a, b).in1 - a.begin());
+        }
+    } // namespace
+
     KeyTree::KeyTree()
         : root(std::make_unique<Leaf>()) {
         static_assert(sizeof(Leaf) <= PAGE_SIZE);
     }
 
-    KeyTree::Leaf::Slot KeyTree::Leaf::slot(size_t i) const {
-        Slot s;
-        std::memcpy(&s, this->data.data() + i * sizeof(Slot), sizeof(Slot));
-        return s;
+    KeyTree::Packed::Packed(const Location& loc) {
+        std::memcpy(this->data.data(), &loc.valueCrc, sizeof(loc.valueCrc));
+        char* end = writeVarint(this->data.data() + sizeof(loc.valueCrc), loc.offset);
+        end = writeVarint(end, loc.segmentId);
+        end = writeVarint(end, uint64_t{ loc.size } << 1 | (loc.expiresAt != 0 ? 1 : 0));
+        if (loc.expiresAt != 0) {
+            end = writeVarint(end, loc.expiresAt);
+        }
+        this->size = static_cast<size_t>(end - this->data.data());
     }
 
-    std::string_view KeyTree::Leaf::key(size_t i) const {
-        const Slot s = this->slot(i);
-        return { this->data.data() + s.offset + LOCATION_SIZE, s.keySize };
+    size_t KeyTree::Leaf::sizeOf(size_t suffixSize, size_t locationSize) {
+        return sizeof(Slot) + (suffixSize < 0x80 ? 1 : 2) + suffixSize + locationSize;
     }
 
-    Location KeyTree::Leaf::location(size_t i) const {
-        Location loc;
-        std::memcpy(&loc, this->data.data() + this->slot(i).offset, LOCATION_SIZE);
+    std::string_view KeyTree::Leaf::prefix() const {
+        return { this->data.data() + CAPACITY - this->prefixSize, this->prefixSize };
+    }
+
+    std::string_view KeyTree::Leaf::suffix(size_t i) const {
+        Slot offset;
+        std::memcpy(&offset, this->data.data() + i * sizeof(Slot), sizeof(Slot));
+        const char* in = this->data.data() + offset;
+        const uint64_t size = readVarint(in);
+        return { in, static_cast<size_t>(size) };
+    }
+
+    void KeyTree::Leaf::readKey(size_t i, std::string& out) const {
+        out.assign(this->prefix());
+        out.append(this->suffix(i));
+    }
+
+    Location KeyTree::Leaf::location(size_t i, size_t* packedSize) const {
+        const std::string_view key = this->suffix(i);
+        const char* const start = key.data() + key.size();
+        const char* in = start;
+        Location loc{};
+        std::memcpy(&loc.valueCrc, in, sizeof(loc.valueCrc));
+        in += sizeof(loc.valueCrc);
+        loc.offset = readVarint(in);
+        loc.segmentId = static_cast<uint32_t>(readVarint(in));
+        const uint64_t size = readVarint(in);
+        loc.size = static_cast<uint32_t>(size >> 1);
+        loc.expiresAt = (size & 1) != 0 ? readVarint(in) : 0;
+        if (packedSize != nullptr) {
+            *packedSize = static_cast<size_t>(in - start);
+        }
         return loc;
     }
 
-    void KeyTree::Leaf::setLocation(size_t i, const Location& loc) {
-        std::memcpy(this->data.data() + this->slot(i).offset, &loc, LOCATION_SIZE);
-    }
-
     size_t KeyTree::Leaf::lowerBound(std::string_view key) const {
+        const int order = key.substr(0, this->prefixSize).compare(this->prefix());
+        if (order != 0) {
+            return order < 0 ? 0 : this->count;
+        }
+        key.remove_prefix(this->prefixSize);
         size_t low = 0;
         size_t high = this->count;
         while (low < high) {
             const size_t mid = (low + high) / 2;
-            if (this->key(mid) < key) {
+            if (this->suffix(mid) < key) {
                 low = mid + 1;
             } else {
                 high = mid;
@@ -46,40 +108,80 @@ namespace Zest {
     }
 
     bool KeyTree::Leaf::holds(size_t i, std::string_view key) const {
-        return i < this->count && this->key(i) == key;
+        return i < this->count && key.starts_with(this->prefix()) && key.substr(this->prefixSize) == this->suffix(i);
     }
 
     size_t KeyTree::Leaf::room() const {
         return this->recordsStart - this->count * sizeof(Slot);
     }
 
-    void KeyTree::Leaf::insert(size_t i, std::string_view key, const Location& loc) {
-        this->recordsStart = static_cast<uint16_t>(this->recordsStart - LOCATION_SIZE - key.size());
-        std::memcpy(this->data.data() + this->recordsStart + LOCATION_SIZE, key.data(), key.size());
+    size_t KeyTree::Leaf::shared(size_t first, size_t last, std::string_view key) const {
+        const size_t inPrefix = commonPrefix(this->prefix(), key);
+        if (inPrefix < this->prefixSize) {
+            return inPrefix;
+        }
+        // Sorted: what the first and the last share, all the keys between them share too
+        const std::string_view start = this->suffix(first);
+        return this->prefixSize + std::min(commonPrefix(start, this->suffix(last)), commonPrefix(start, key.substr(this->prefixSize)));
+    }
 
-        char* at = this->data.data() + i * sizeof(Slot);
+    void KeyTree::Leaf::write(size_t i, std::string_view key, std::string_view loc) {
+        key.remove_prefix(this->prefixSize);
+        char* const slots = this->data.data();
+        this->recordsStart = static_cast<uint16_t>(this->recordsStart - (sizeOf(key.size(), loc.size()) - sizeof(Slot)));
+        char* out = writeVarint(slots + this->recordsStart, key.size());
+        out = std::ranges::copy(key, out).out;
+        std::ranges::copy(loc, out);
+
+        char* const at = slots + i * sizeof(Slot);
         std::memmove(at + sizeof(Slot), at, (this->count - i) * sizeof(Slot));
-        const Slot s{ this->recordsStart, static_cast<uint16_t>(key.size()) };
-        std::memcpy(at, &s, sizeof(Slot));
+        std::memcpy(at, &this->recordsStart, sizeof(Slot));
         this->count++;
+    }
+
+    bool KeyTree::Leaf::insert(size_t i, std::string_view key, const Packed& loc) {
+        if (!key.starts_with(this->prefix()) || this->room() < sizeOf(key.size() - this->prefixSize, loc.size)) {
+            // Packing drops the dead records, and changes the prefix to the longest one that fits every key
+            const size_t size = this->count == 0 ? 0 : this->shared(0, this->count - 1U, key);
+            size_t needed = CAPACITY - this->room() - this->deadBytes - this->prefixSize + size + sizeOf(key.size() - size, loc.size);
+            for (size_t k = 0; k < this->count; k++) {
+                const size_t old = this->suffix(k).size();
+                needed += sizeOf(old + this->prefixSize - size, 0) - sizeOf(old, 0);
+            }
+            if (needed > CAPACITY) {
+                return false;
+            }
+            this->take(Leaf(*this), 0, this->count, size);
+        }
+        this->write(i, key, { loc.data.data(), loc.size });
         this->lastInsert = static_cast<uint16_t>(i);
-        this->setLocation(i, loc);
+        return true;
     }
 
     void KeyTree::Leaf::erase(size_t i) {
-        this->deadBytes = static_cast<uint16_t>(this->deadBytes + LOCATION_SIZE + this->slot(i).keySize);
+        size_t locationSize = 0;
+        this->location(i, &locationSize);
+        this->deadBytes = static_cast<uint16_t>(this->deadBytes + sizeOf(this->suffix(i).size(), locationSize) - sizeof(Slot));
         char* at = this->data.data() + i * sizeof(Slot);
         std::memmove(at, at + sizeof(Slot), (this->count - i - 1) * sizeof(Slot));
         this->count--;
     }
 
-    void KeyTree::Leaf::pack(size_t n) {
-        const Leaf old = *this;
+    void KeyTree::Leaf::take(const Leaf& from, size_t first, size_t last, size_t size) {
         this->count = 0;
-        this->recordsStart = CAPACITY;
         this->deadBytes = 0;
-        for (size_t i = 0; i < n; i++) {
-            this->insert(i, old.key(i), old.location(i));
+        this->prefixSize = static_cast<uint16_t>(size);
+        this->recordsStart = static_cast<uint16_t>(CAPACITY - size);
+        std::string key;
+        for (size_t i = first; i < last; i++) {
+            from.readKey(i, key);
+            if (i == first) {
+                std::memcpy(this->data.data() + this->recordsStart, key.data(), size);
+            }
+            size_t locationSize = 0;
+            from.location(i, &locationSize);
+            const std::string_view rest = from.suffix(i);
+            this->write(i - first, key, { rest.data() + rest.size(), locationSize });
         }
     }
 
@@ -107,64 +209,81 @@ namespace Zest {
         return leaf->holds(i, key) ? std::optional(leaf->location(i)) : std::nullopt;
     }
 
-    std::pair<std::string, std::unique_ptr<KeyTree::Leaf>> KeyTree::split(Leaf& leaf, size_t at, std::string_view key) {
-        // Keys that arrive in order (user:1, user:2...) are added next to each other: splitting there leaves fuller pages
-        // behind them, where halves would stay half empty
+    std::pair<std::string, std::unique_ptr<KeyTree::Leaf>> KeyTree::split(Leaf& leaf, size_t at, std::string_view key, const Packed& loc) {
+        const Leaf old = leaf;
+        const auto keyAt = [&old](size_t i) {
+            std::string out;
+            old.readKey(i, out);
+            return out;
+        };
+        const auto bytesOf = [&old](size_t i) {
+            size_t locationSize = 0;
+            old.location(i, &locationSize);
+            return Leaf::sizeOf(old.suffix(i).size(), locationSize);
+        };
+
         size_t mid = at;
-        size_t bytes = Leaf::sizeOf(key);
-        for (size_t i = at; i < leaf.count; i++) {
-            bytes += Leaf::sizeOf(leaf.key(i));
+        std::string last;  // of the left leaf
+        std::string first; // of the right leaf
+        size_t bytes = 0;
+        for (size_t i = at; i < old.count; i++) {
+            bytes += bytesOf(i);
         }
-        const bool inOrder = at == leaf.lastInsert + 1U && bytes <= Leaf::CAPACITY / 2;
-        if (!inOrder) {
+        if (old.shared(0, old.count - 1U, key) < old.shared(0, old.count - 1U, keyAt(0))) {
+            // The key comes before or after all the others, and would cost them a part of their prefix: it gets its own leaf
+            last = at == 0 ? key : keyAt(at - 1);
+            first = at == 0 ? keyAt(0) : key;
+        } else if (at == old.lastInsert + 1U && bytes <= Leaf::CAPACITY / 2) {
+            // Keys that arrive in order (user:1, user:2...) are added next to each other: splitting there leaves fuller pages
+            // behind them, where halves would stay half empty
+            last = keyAt(at - 1);
+            first = key;
+        } else {
             // Halves by size, not by number of keys: each then has room for the longest key
             bytes = 0;
-            for (mid = 0; bytes < Leaf::CAPACITY / 2 && mid + 1 < leaf.count; mid++) {
-                bytes += Leaf::sizeOf(leaf.key(mid));
+            for (mid = 0; bytes < Leaf::CAPACITY / 2 && mid + 1 < old.count; mid++) {
+                bytes += bytesOf(mid);
             }
+            last = keyAt(mid - 1);
+            first = keyAt(mid);
         }
 
+        const auto fill = [&](Leaf& to, size_t begin, size_t end) { to.take(old, begin, end, begin == end ? 0 : old.shared(begin, end - 1, keyAt(begin))); };
         auto right = std::make_unique<Leaf>();
-        for (size_t i = mid; i < leaf.count; i++) {
-            right->insert(i - mid, leaf.key(i), leaf.location(i));
-        }
-        // The shortest separator: what the first key on the right shares with the last one on the left, and one more byte
-        const std::string_view first = inOrder ? key : leaf.key(mid);
-        const std::string_view last = leaf.key(mid - 1);
-        const auto shared = static_cast<size_t>(std::ranges::mismatch(first, last).in1 - first.begin());
-        std::string separator(first.substr(0, shared + 1));
-
-        leaf.pack(mid);
-        right->next = leaf.next;
+        fill(*right, mid, old.count);
+        fill(leaf, 0, mid);
+        right->next = old.next;
         leaf.next = right.get();
+
+        // The shortest separator: what the two keys around it share, and one more byte
+        std::string separator = first.substr(0, commonPrefix(first, last) + 1);
+        Leaf& target = key < separator ? leaf : *right;
+        target.insert(target.lowerBound(key), key, loc);
         return { std::move(separator), std::move(right) };
     }
 
     std::optional<Location> KeyTree::put(std::string_view key, const Location& loc) {
         std::vector<std::pair<Inner*, size_t>> path;
         Leaf* leaf = this->leafOf(key, &path);
+        const Packed packed(loc);
         const size_t i = leaf->lowerBound(key);
+        std::optional<Location> old;
         if (leaf->holds(i, key)) {
-            const Location old = leaf->location(i);
-            leaf->setLocation(i, loc);
+            size_t oldSize = 0;
+            old = leaf->location(i, &oldSize);
+            if (oldSize == packed.size) {
+                const std::string_view suffix = leaf->suffix(i);
+                std::memcpy(leaf->data.data() + (suffix.data() + suffix.size() - leaf->data.data()), packed.data.data(), packed.size);
+                return old;
+            }
+            leaf->erase(i);
+        } else {
+            this->keyCount++;
+        }
+        if (leaf->insert(i, key, packed)) {
             return old;
         }
-
-        const size_t needed = Leaf::sizeOf(key);
-        this->keyCount++;
-        this->usedBytes += needed;
-        if (leaf->room() < needed && leaf->room() + leaf->deadBytes >= needed) {
-            leaf->pack(leaf->count);
-        }
-        if (leaf->room() >= needed) {
-            leaf->insert(i, key, loc);
-            return std::nullopt;
-        }
-
-        auto [separator, newLeaf] = split(*leaf, i, key);
-        this->leafCount++;
-        Leaf* target = key < separator ? leaf : newLeaf.get();
-        target->insert(target->lowerBound(key), key, loc);
+        auto [separator, newLeaf] = split(*leaf, i, key, packed);
 
         std::unique_ptr<Node> right = std::move(newLeaf);
         for (; !path.empty(); path.pop_back()) {
@@ -172,7 +291,7 @@ namespace Zest {
             inner->separators.insert(inner->separators.begin() + static_cast<std::ptrdiff_t>(child), std::move(separator));
             inner->children.insert(inner->children.begin() + static_cast<std::ptrdiff_t>(child) + 1, std::move(right));
             if (inner->children.size() <= MAX_CHILDREN) {
-                return std::nullopt;
+                return old;
             }
             const auto mid = static_cast<std::ptrdiff_t>(inner->separators.size() / 2);
             auto sibling = std::make_unique<Inner>();
@@ -190,7 +309,7 @@ namespace Zest {
         newRoot->children.push_back(std::move(right));
         this->root = std::move(newRoot);
         this->height++;
-        return std::nullopt;
+        return old;
     }
 
     bool KeyTree::erase(std::string_view key) {
@@ -201,12 +320,17 @@ namespace Zest {
         }
         leaf->erase(i);
         this->keyCount--;
-        this->usedBytes -= Leaf::sizeOf(key);
         return true;
     }
 
     void KeyTree::shrink() {
-        if (this->leafCount == 1 || this->usedBytes * 3 >= this->leafCount * Leaf::CAPACITY) {
+        size_t leaves = 0;
+        size_t used = 0;
+        for (const Leaf* leaf = this->leafOf(""); leaf != nullptr; leaf = leaf->next) {
+            leaves++;
+            used += Leaf::CAPACITY - leaf->room() - leaf->deadBytes;
+        }
+        if (leaves == 1 || used * 3 >= leaves * Leaf::CAPACITY) {
             return;
         }
         KeyTree dense;

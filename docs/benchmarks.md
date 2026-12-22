@@ -14,10 +14,11 @@ The scripts in [`benchmark/`](https://github.com/ZestDB-HQ/ZestDB/tree/main/benc
 
 | Script | Measures |
 | --- | --- |
-| `bench_kv.py` | Throughput and latency (avg, median, p95, p99) per batch and per command of every single-key command, for several volumes and batch sizes. |
-| `bench_bulk.py` | Latency of `count`, `keys`, `getby`, `setby` and `delby` for each mode (`sw`, `ct`, `ew`, `re`) and with `lim`, over a populated database. With `--archive`, it also measures `save`, `lsaves` and `restore`. |
+| `bench_kv.py` | Throughput and latency (avg, median, p95, p99) per batch and per command of every command that works on one key, for several volumes and batch sizes. |
+| `bench_bulk.py` | Latency of `count`, `keys`, `getby`, `setby` and `delby` for each mode (`sw`, `eq`, `ct`, `ew`, `re`) and with `lim`, over a populated database. With `--archive`, it also measures `save`, `lsaves` and `restore`. |
 | `bench_concurrency.py` | Aggregate throughput with 1 to N clients in parallel (one process each). The workload is either a GET/SET mix (`--workload getset`) or every client incrementing the same counters (`--workload incr`). |
-| `common.py` | Shared options, connection and statistics. |
+| `bench_server.py` | Latency of the other commands: `multi`, `observe`, `call`, and the administration (`info`, configuration, connections, slow commands, users, scripts). Needs an admin user. |
+| `common.py` | Shared options, connection, measurement and statistics. |
 
 `bench_kv.py` runs these modes in order, each on the state the previous ones left. Pass `--modes set,get,incr-new` to run only some of them.
 
@@ -28,9 +29,16 @@ The scripts in [`benchmark/`](https://github.com/ZestDB-HQ/ZestDB/tree/main/benc
 | `get-hot` | `get(k)` | as many reads as `get`, cycling over 1% of the keys (the case a cache is for) | the value |
 | `exists` / `exists-miss` | `exists(k)` | key present / absent | `True` / `False` |
 | `setnx-new` / `setnx-existing` | `setnx(k, "v")` | key absent / present | `True` / `False` |
+| `check-match` / `check-mismatch` / `check-absent` | `check(k, "v")`, `check(k, "x")`, `check(k, None)` | value equal / different / key absent | `True` / `False` / `True` |
 | `cas-match` / `cas-mismatch` | `cas(k, "v", "w")` | value equal / different | `True` / `False` |
+| `getset` | `getset(k, "v")` | key present | the previous value |
 | `incr-new` / `incr-existing` / `decr` | `incr(k)`, `incr(k, 5)`, `decr(k)` | key absent / present | `1` / `6` / `5` |
-| `setex` / `ttl` / `expire` / `persist` | `set(k, "v", ttl=3600)`, `ttl(k)`, `expire(k, 3600)`, `persist(k)` | key present | `None` / the TTL / `True` / `True` |
+| `set-json` | `set(k, {...})` | new key, with a small JSON object | `None` |
+| `jget` / `jset` / `jdel` | `jget(k, "/address/city")`, `jset(k, "/address/city", "Lyon")`, `jdel(k, "/address/city")` | key present, on the values of `set-json` | `"Paris"` / `True` / `True` |
+| `setex` / `setexat` | `set(k, "v", ttl=3600)`, `set(k, "v", expire_at=...)` | new key / key present | `None` |
+| `ttl` / `expire` / `expireat` / `persist` | `ttl(k)`, `expire(k, 3600)`, `expireat(k, ...)`, `persist(k)` | key present | the TTL / `True` / `True` / `True` |
+| `delif-mismatch` / `delif-match` | `delete_if(k, "x")`, `delete_if(k, "v")` | value different / equal | `False` / `True` |
+| `getdel` | `getdel(k)` | key present | the value |
 | `del` / `del-miss` | `delete(k)` | key present / absent | `True` / `False` |
 
 The commands of a batch go through one pipeline (`client.pipeline()`), sent in one frame. A command counts as an error when it fails or its result differs from the expected one, so the refusals above (`False`, `None`) are not errors. With `--workload incr`, `bench_concurrency.py` also checks that no increment was lost: the `lost` column must stay at `0`.
@@ -47,6 +55,7 @@ Options of each script:
 | `bench_bulk.py` | `--entries` | `100000` | Keys to populate |
 | | `--repeat` | `5` | Runs per scenario (`delby`, `save` and `restore` run once) |
 | | `--archive` | off | Also measure `save`, `lsaves` and `restore` |
+| `bench_server.py` | `--repeat` | `20` | Runs per scenario (`script del` runs once) |
 | `bench_concurrency.py` | `--clients` | `1,2,4,8,16` | Comma-separated client counts |
 | | `--ops` | `50000` | Operations per client |
 | | `--batch` | `100` | Commands per request |
@@ -68,8 +77,9 @@ The scripts write keys under these prefixes:
 | `tk_` | `bench_kv.py` | removed with `--cleanup` |
 | `bench_user:` and `bench_order:` | `bench_bulk.py` | removed at the end |
 | `bench_conc_` | `bench_concurrency.py` | removed at the end |
+| `bench_srv:` | `bench_server.py` | removed at the end |
 
-Run the scripts on a test database: the default `bench_kv.py` run writes 1 million keys, and `bench_bulk.py --archive` replaces the database with the archive it just took.
+Run the scripts on a test database: the default `bench_kv.py` run writes 1 million keys, and `bench_bulk.py --archive` replaces the database with the archive it just took. `bench_server.py` adds users (`bench_0`, `bench_1`...) and a script to the server, then removes them; its `reload` applies the current `config.yaml`, and `slowlog clear` empties the list of slow commands.
 
 ## Running a full benchmark
 
@@ -104,6 +114,9 @@ python3 benchmark/bench_concurrency.py --read-pct 20 --json benchmark/results/co
 python3 benchmark/bench_concurrency.py --workload incr --json benchmark/results/conc_incr.json
 ```
 ```bash
+python3 benchmark/bench_server.py --json benchmark/results/server.json
+```
+```bash
 python3 benchmark/bench_bulk.py --entries 100000 --archive --json benchmark/results/bulk.json
 ```
 
@@ -116,6 +129,8 @@ The per-command statistics are visible on `http://localhost:1237` while the scri
 - Client and server on the same machine: WSL2 Ubuntu, localhost.
 - Measured before the scripts moved to zestdb-py, with a client that sent raw frames and did not decode the replies. The current scripts also time zestdb-py's decoding, so rerun them before comparing.
 - Server config: `CacheSize: 2000`, `FlushInterval: 10`, `fsyncOnWrite: false`, automatic archiving off.
+
+- The modes and scenarios added since then (`check`, `getset`, `jget`, `delif`, `bench_server.py`...) have no figures here yet.
 
 **Outcome**: 0 errors across every run, and 0 lost increments.
 

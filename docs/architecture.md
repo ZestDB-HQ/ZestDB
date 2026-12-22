@@ -44,7 +44,7 @@ ZestDB follows a layered design where each layer is independently testable:
 
 ## Sharding
 
-- Data is partitioned over 32 shards using `std::hash` on the key. The number is fixed at compile time (`NUM_SHARDS` in `src/ZestDB.hpp`): changing it makes an existing database unreadable, since keys would map to other shards.
+- Data is partitioned over 32 shards using `std::hash` on the key. The number is fixed at compile time (`NUM_SHARDS` in `src/Settings.hpp`): changing it makes an existing database unreadable, since keys would map to other shards.
 - Each shard owns its own index, storage segments, LRU cache, WAL and performance counters, allowing independent background maintenance.
 - Parallel bulk operations are dispatched through an internal thread pool sized to the number of hardware threads.
 
@@ -70,8 +70,8 @@ ZestDB follows a layered design where each layer is independently testable:
 ## LRU cache
 
 - A per-shard LRU (Least Recently Used) cache stores recently read key-value pairs in memory. Writes only refresh keys already cached, so they do not evict the hot keys.
-- On startup, the cache is pre-filled (warm-up) with up to `CacheSize` entries of the index.
-- Cache capacity per shard is configurable via `CacheSize`.
+- On startup, the cache is pre-filled (warm-up) with entries of the index, until a limit is reached.
+- Two limits apply: `CacheSize`, the number of values per shard, and `CacheMemory`, the memory of all the caches together (each shard gets 1/32 of it).
 - The cache reports cache-miss ratio per operation type for monitoring.
 
 ## Write-ahead log (WAL)

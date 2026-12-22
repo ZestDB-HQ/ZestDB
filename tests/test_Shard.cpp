@@ -43,6 +43,31 @@ TEST_CASE_METHOD(ShardFixture, "Shard set and get", "[shard]") {
     REQUIRE(getResult.response == "value1");
 }
 
+TEST_CASE_METHOD(ShardFixture, "Shard keeps its cache within CacheMemory", "[shard]") {
+    settings.CacheMemory = 20ULL * 1024 * NUM_SHARDS; // 20 KB for this shard
+    const std::string value(5000, 'x');
+    {
+        Shard shard(settings, 0);
+        for (int i = 0; i < 20; i++) {
+            shard.set("key" + std::to_string(i), value);
+        }
+        for (int i = 0; i < 20; i++) {
+            REQUIRE(shard.get("key" + std::to_string(i)).response == value);
+        }
+        REQUIRE(shard.cacheEntries() == 3);
+    }
+    Shard shard(settings, 0); // the warm-up stops at the limit too
+    REQUIRE(shard.cacheEntries() == 3);
+    REQUIRE(shard.get("key19").response == value);
+
+    settings.CacheMemory = 100ULL * 1024 * NUM_SHARDS;
+    shard.reloadSettings(settings);
+    for (int i = 0; i < 20; i++) {
+        shard.get("key" + std::to_string(i));
+    }
+    REQUIRE(shard.cacheEntries() > 3);
+}
+
 TEST_CASE_METHOD(ShardFixture, "Shard get key not found", "[shard]") {
     Shard shard(settings, 0);
     auto result = shard.get("nonexistent");

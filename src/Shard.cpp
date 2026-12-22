@@ -85,7 +85,7 @@ namespace Zest {
         this->indexManager = std::make_unique<IndexManager>(this->settings);
         this->storageManager = std::make_unique<StorageManager>(this->settings);
 
-        this->cache = std::make_unique<LRUCache>(this->settings.CacheSize);
+        this->cache = std::make_unique<LRUCache>(this->settings.CacheSize, this->settings.CacheMemory / NUM_SHARDS);
 
         this->verifyIndexEntries();
 
@@ -248,7 +248,10 @@ namespace Zest {
             if (value.empty()) {
                 continue;
             }
-            this->cache->put(entries[i], value);
+            this->cache->put(entries[i].key, value, entries[i].expiresAt);
+            if (this->cache->size() <= static_cast<size_t>(numKeysInserted)) {
+                break; // CacheMemory is reached: the next values would only evict these ones
+            }
             numKeysInserted++;
         }
         ZestLog(LogLevel::Info, std::format("Shard {} cache filled with {} keys", shardId, numKeysInserted));
@@ -258,15 +261,11 @@ namespace Zest {
         auto start = std::chrono::high_resolution_clock::now();
         std::shared_lock<std::shared_mutex> lock(this->readMtx);
 
-        CacheEntry cacheEntry = this->cache->get(key);
-
-        bool fromCache = (cacheEntry.index.segmentId != INVALID_SEGMENT_ID && !cacheEntry.index.isTombstone && !cacheEntry.index.isExpired());
-
-        if (fromCache) {
+        if (std::optional<CachedValue> cached = this->cache->get(key)) {
             auto end = std::chrono::high_resolution_clock::now();
             double latency = std::chrono::duration<double, std::milli>(end - start).count();
             this->perfMonitor.addGetStats(false, latency);
-            return { ResultType::Code::Success, cacheEntry.value, 1 };
+            return { ResultType::Code::Success, std::move(cached->value), 1 };
         }
 
         IndexEntry entry;
@@ -278,7 +277,7 @@ namespace Zest {
                 return { ResultType::Code::ReadFailed };
             }
 
-            this->cache->put(entry, value);
+            this->cache->put(key, value, entry.expiresAt);
 
             auto end = std::chrono::high_resolution_clock::now();
             double latency = std::chrono::duration<double, std::milli>(end - start).count();
@@ -365,7 +364,7 @@ namespace Zest {
         this->indexManager->insert(entry);
 
         // Only refresh a key that is already cached: writes must not evict the keys that are read often
-        this->cache->update(entry, value);
+        this->cache->update(entry.key, value, entry.expiresAt);
     }
 
     bool Shard::existsLocked(const std::string& key) {
@@ -515,7 +514,7 @@ namespace Zest {
 
             this->indexManager->insert(newEntry);
 
-            this->cache->update(newEntry, value);
+            this->cache->update(newEntry.key, value, newEntry.expiresAt);
 
             matchCount++;
         }
@@ -569,19 +568,20 @@ namespace Zest {
 
     ResultType Shard::readLocked(const std::string& key, uint64_t& expiresAt) {
         expiresAt = 0;
-        CacheEntry cached = this->cache->get(key);
-        if (cached.index.segmentId == INVALID_SEGMENT_ID || cached.index.isTombstone || cached.index.isExpired()) {
-            cached.index = this->indexManager->search(key);
-            if (cached.index.segmentId == INVALID_SEGMENT_ID || cached.index.isTombstone) {
-                return { ResultType::Code::KeyNotFound };
-            }
-            cached.value = this->storageManager->read(cached.index);
-            if (cached.value.empty()) {
-                return { ResultType::Code::ReadFailed };
-            }
+        if (std::optional<CachedValue> cached = this->cache->get(key)) {
+            expiresAt = cached->expiresAt;
+            return { ResultType::Code::Success, std::move(cached->value), 1 };
         }
-        expiresAt = cached.index.expiresAt;
-        return { ResultType::Code::Success, cached.value, 1 };
+        const IndexEntry entry = this->indexManager->search(key);
+        if (entry.segmentId == INVALID_SEGMENT_ID || entry.isTombstone) {
+            return { ResultType::Code::KeyNotFound };
+        }
+        std::string value = this->storageManager->read(entry);
+        if (value.empty()) {
+            return { ResultType::Code::ReadFailed };
+        }
+        expiresAt = entry.expiresAt;
+        return { ResultType::Code::Success, std::move(value), 1 };
     }
 
     ResultType Shard::incr(const std::string& key, int64_t delta, uint64_t& expiresAt) {
@@ -722,7 +722,7 @@ namespace Zest {
         this->settings.IndexPath = indexPath;
         this->settings.WalPath = walPath;
 
-        this->cache->resize(set.CacheSize);
+        this->cache->resize(set.CacheSize, set.CacheMemory / NUM_SHARDS);
     }
 
 } // namespace Zest

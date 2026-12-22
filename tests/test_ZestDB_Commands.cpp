@@ -510,6 +510,9 @@ TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd set keeps trailing spaces but not th
 
 TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd scfg refuses negative numbers and zero intervals", "[commands]") {
     REQUIRE(db->execCmd("scfg cachesize -1").code == ResultType::Code::InvalidConfigValue);
+    REQUIRE(db->execCmd("scfg cachememory 0").code == ResultType::Code::InvalidConfigValue);
+    REQUIRE(db->execCmd("scfg cachememory -1").code == ResultType::Code::InvalidConfigValue);
+    REQUIRE(db->execCmd("scfg cachememory 18446744073709551615").code == ResultType::Code::InvalidConfigValue);
     REQUIRE(db->execCmd("scfg segsize -1").code == ResultType::Code::InvalidConfigValue);
     REQUIRE(db->execCmd("scfg flushinterval 0").code == ResultType::Code::InvalidConfigValue);
     REQUIRE(db->execCmd("scfg archivecreationdelay 0").code == ResultType::Code::InvalidConfigValue);
@@ -2124,8 +2127,19 @@ TEST_CASE("ZestDB resolves each user's limits against the top-level ones", "[com
     }
 }
 
+TEST_CASE("CacheMemory is read with its unit and written back by scfg", "[commands]") {
+    TempDbDir tmp("zestdb_test_cache_memory", "CacheMemory: 64MB\n", 29599);
+    {
+        ZestDB db;
+        REQUIRE(db.getSettings().CacheMemory == 64ULL * 1024 * 1024);
+        REQUIRE(db.execCmd("scfg cachememory 5000000000", Role::Admin).code == ResultType::Code::Success);
+    }
+    ZestDB db;
+    REQUIRE(db.getSettings().CacheMemory == 5'000'000'000);
+}
+
 TEST_CASE("ZestDB refuses an invalid limit in config.yaml", "[commands][ratelimit]") {
-    for (const char* bad : { "rateLimit: 0\n", "rateLimit: fast\n", "burst: 0.5\n", "bandwidthLimit: 10XB\n", "bandwidthLimit: MB\n", "bandwidthLimit: -5\n" }) {
+    for (const char* bad : { "rateLimit: 0\n", "rateLimit: fast\n", "burst: 0.5\n", "bandwidthLimit: 10XB\n", "bandwidthLimit: MB\n", "bandwidthLimit: -5\n", "CacheMemory: 0\n", "CacheMemory: 10XB\n" }) {
         INFO(bad);
         TempDbDir tmp("zestdb_test_limits_invalid", bad, 29595);
         REQUIRE_THROWS(ZestDB());

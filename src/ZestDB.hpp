@@ -25,9 +25,6 @@ namespace httplib {
     class Server;
 }
 
-// Fixed at compile time: the shard of a key depends on it, so changing it makes an existing database unreadable
-#define NUM_SHARDS 32
-
 namespace Zest {
 
     /// A write as the observers see it: a key got a value, or was deleted.

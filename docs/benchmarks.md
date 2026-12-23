@@ -128,7 +128,7 @@ The per-command statistics are visible on `http://localhost:1237` while the scri
 **Setup**
 
 - December 2026, on a laptop: Intel Core i5-1335U (12 threads), client and server on the same machine (WSL2 Ubuntu, localhost).
-- Client: zestdb-py 0.5.0 on Python 3.14. The time it takes to build the commands and decode the replies is part of the figures, so a single client does not show the limit of the server.
+- Client: zestdb-py 0.5.0 on Python 3.14. The time it takes to build the commands and decode the replies is part of the figures, so a single client does not show the limit of the server: in GET-HOT batches of 1,000, about 5 of the 6 µs per command are the client's.
 - Server config: `CacheSize: 2000`, `FlushInterval: 10`, `fsyncOnWrite: false`, automatic archiving off.
 
 **Outcome**: 0 errors across every run, and 0 lost increments.
@@ -307,9 +307,9 @@ Each scenario runs 20 times, except `script del`, which runs once. Most of the t
 
 - **Use batches of 1,000 to 10,000 commands.**
   - Going from 100 to 1,000 commands adds 10 to 35% of throughput for most commands. 10,000 gives about the same.
-  - Beyond that, throughput falls while latency climbs fast: on 1 million keys, the p99 of a SET batch goes from 4 ms at 1,000 to 73 ms at 10,000 and 2 s at 250,000.
+  - Beyond that, latency climbs fast: on 1 million keys, the p99 of a SET batch goes from 4 ms at 1,000 to 73 ms at 10,000 and 2 s at 250,000. Throughput falls too, mostly because zestdb-py 0.5.0 decodes the start of a large reply several times: the server itself runs batches of 100,000 as fast as batches of 1,000.
 - **Commands that only read the index are the fastest**: `exists`, `ttl`, `setnx` on an existing key and `check … absent` run at 300-360k ops/s in batches of 10,000.
-- **Reading a value costs more than looking up its key.** GET-MISS, which only reads the in-memory index, is 1.6 to 1.8 times as fast as GET in batches of 1,000 or 10,000. GET-HOT, mostly served by the cache, is at most 1.2 times as fast: a read that misses the cache is cheap as long as the system keeps the file in memory.
+- **The cache makes a read 2.7 times as fast, but a single Python client hides it.** The server alone, sent requests built beforehand on one connection, runs 1.5 million GET-HOT per second, against 570,000 GET, which read the file, and 1.2 million GET-MISS, which only read the in-memory index. zestdb-py 0.5.0 then takes about 2.5 µs to convert each value. In batches of 1,000 or 10,000, GET-HOT is therefore at most 1.2 times as fast as GET, and GET-MISS, which returns no value, 1.6 to 1.8 times.
 - **Commands that return the old value or work on JSON are the slowest**: `getset`, `getdel`, `jget`, `jset` and `jdel` run at 110-175k ops/s in batches of 1,000 or 10,000. `incr` runs at 205-245k ops/s, whether the key exists or not.
 - **Volume**: going from 100,000 to 1 million keys changes little, 2% for the median command in batches of 1,000 or 10,000.
 

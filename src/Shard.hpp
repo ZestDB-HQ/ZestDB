@@ -76,8 +76,9 @@ namespace Zest {
         bool flushData();
         /// flushData(), then clears the WAL, which the synced files now make useless. The WAL is kept if the flush failed.
         void flush();
-        /// Compacts the index, then rewrites the values of mostly empty segments and deletes the segments nothing points to.
-        /// Takes `compactionMtx` and `readMtx` exclusively: the shard is blocked meanwhile.
+        /// Moves the live values out of the mostly dead segments, rewrites the index, then deletes the segments nothing points to.
+        /// The requests go on meanwhile: `readMtx` is only taken to update the index and to delete the files, and never during an
+        /// fsync unless the new INDEX could not be written.
         void compact();
         /// Bytes written to the segments that no live key points to any more (overwritten, deleted or expired values).
         uint64_t deadBytes();
@@ -159,10 +160,9 @@ namespace Zest {
         void boot();
         /// Warms the cache with up to `CacheSize` values on startup.
         void fillCache();
-        /// Drops the index entries that point past the end of their segment, left by a crash between the two writes.
-        void verifyIndexEntries();
-        /// Second half of compact(): relocates the values out of segments less than half full of live data, then deletes unused segments.
-        void compactSegments(std::vector<IndexEntry> entries);
+        /// First half of compact(): copies the live values of the segments before `current` that are less than half live to the
+        /// segment being written, then points the index to the copies. @return the segments before `current` that had live values.
+        std::unordered_set<uint32_t> moveLiveValues(uint32_t current, unsigned long segSize);
         /// Writes a value; the caller holds `readMtx` exclusively.
         ResultType writeLocked(const std::string& key, const std::string& value, uint64_t expiresAt);
 
@@ -171,7 +171,7 @@ namespace Zest {
         std::unique_ptr<StorageManager> storageManager;
         std::unique_ptr<LRUCache> cache;
 
-        std::shared_mutex readMtx;       // shared by reads, exclusive for writes, flushes and compaction
+        std::shared_mutex readMtx;       // shared by reads, exclusive for writes, flushes and the short steps of a compaction
         std::shared_mutex compactionMtx; // exclusive during compaction, shared while an archive copies the files
         std::mutex writeOrderMtx;
 

@@ -22,9 +22,10 @@ namespace Zest {
 
     namespace {
         constexpr auto COMPACTION_CHECK_PERIOD = std::chrono::seconds(1);
-        constexpr uint64_t COMPACTION_DEAD_PERCENT = 50; // matches compactSegments(), which moves segments less than half live
+        constexpr uint64_t COMPACTION_DEAD_PERCENT = 50; // matches moveLiveValues(), which empties the segments less than half live
+        constexpr size_t MOVES_PER_LOCK = 1000;          // keys moved at once by a compaction, in less than 1 ms
 
-        // Held by the shard that is compacting: the others wait for their turn, so the shards never all block at once
+        // Held by the shard that is compacting: the others wait for their turn, so they never all use the disk at once
         std::mutex compactionTurnMtx;
     } // namespace
 
@@ -82,12 +83,10 @@ namespace Zest {
         this->settings.IndexPath = indexPath;
         this->settings.WalPath = walPath;
 
-        this->indexManager = std::make_unique<IndexManager>(this->settings);
         this->storageManager = std::make_unique<StorageManager>(this->settings);
+        this->indexManager = std::make_unique<IndexManager>(this->settings, [this](const IndexEntry& entry) { return this->storageManager->contains(entry); });
 
         this->cache = std::make_unique<LRUCache>(this->settings.CacheSize, this->settings.CacheMemory / NUM_SHARDS);
-
-        this->verifyIndexEntries();
 
         ZestLog(LogLevel::Info, std::format("Shard {} initialized successfully", this->shardId));
 
@@ -186,56 +185,96 @@ namespace Zest {
 
     void Shard::compact() {
         std::unique_lock<std::shared_mutex> compactionLock(this->compactionMtx);
-        std::unique_lock<std::shared_mutex> shardLock(this->readMtx);
-        this->compactSegments(this->indexManager->compact());
+        uint32_t current = 0;
+        unsigned long segSize = 0;
+        {
+            // Between two writes, when every stored value is in the index: from here on, nothing new points to a segment before the current one
+            std::shared_lock<std::shared_mutex> shardLock(this->readMtx);
+            current = this->storageManager->currentSegmentId();
+            segSize = this->settings.SegSize;
+        }
+        const std::unordered_set<uint32_t> usedBefore = this->moveLiveValues(current, segSize);
+
+        const auto rewriteIndex = [this] { return this->indexManager->compact([this](const std::unordered_set<uint32_t>& ids) { return this->storageManager->flush(&ids); }); };
+        const auto removeAllBut = [this, current](const std::unordered_set<uint32_t>& used) {
+            std::unique_lock<std::shared_mutex> shardLock(this->readMtx);
+            if (this->indexManager->size() == 0) {
+                this->storageManager->removeUnusedSegments({}); // the current one too
+            } else {
+                this->storageManager->removeUnusedSegments(used, current);
+            }
+        };
+
+        std::optional<std::unordered_set<uint32_t>> used = rewriteIndex();
+        if (!used) {
+            // The disk may be full: the segments that were already dead go first, to make room for a second try. The flush
+            // makes the current INDEX forget them: if it fails too, a crash before that try may lose the keys whose last
+            // write was not on disk.
+            this->flushData();
+            removeAllBut(usedBefore);
+            used = rewriteIndex();
+        }
+        if (used) {
+            removeAllBut(*used);
+        }
         this->compactionCount++;
     }
 
-    void Shard::compactSegments(std::vector<IndexEntry> entries) {
+    std::unordered_set<uint32_t> Shard::moveLiveValues(uint32_t current, unsigned long segSize) {
+        std::vector<IndexEntry> entries;
+        std::unordered_set<uint32_t> used;
         std::unordered_map<uint32_t, uint64_t> liveBytes;
-        for (const auto& entry : entries) {
-            liveBytes[entry.segmentId] += entry.size;
+        this->indexManager->forEachPage([&](std::vector<IndexEntry>& page) {
+            for (IndexEntry& entry : page) {
+                if (entry.segmentId < current) {
+                    used.insert(entry.segmentId);
+                    liveBytes[entry.segmentId] += entry.size;
+                    entries.push_back(std::move(entry));
+                }
+            }
+        });
+        std::erase_if(entries, [&](const IndexEntry& entry) { return liveBytes[entry.segmentId] * 2 >= segSize; });
+
+        std::vector<IndexEntry> copies;
+        copies.reserve(entries.size());
+        std::unordered_set<uint32_t> written;
+        for (const IndexEntry& entry : entries) {
+            {
+                std::shared_lock<std::shared_mutex> shardLock(this->readMtx);
+                copies.push_back(this->storageManager->copy(entry, false));
+            }
+            if (copies.back().segmentId == INVALID_SEGMENT_ID) {
+                std::unique_lock<std::shared_mutex> shardLock(this->readMtx);
+                copies.back() = this->storageManager->copy(entry, true);
+            }
+            written.insert(copies.back().segmentId);
+        }
+        // The copies must be on disk before the index points to them, otherwise a crash would lose the values
+        if (!this->storageManager->flush(&written)) {
+            ZestLog(LogLevel::Error, std::format("Shard {} - flush failed after copying values, keeping the old ones", this->shardId));
+            return used;
         }
 
-        // A segment that is less than half live data is emptied: its live values are appended again to the current
-        // segment, and the old one is deleted below once nothing points to it. The current segment is never moved,
-        // since it is still being written to.
-        const uint32_t current = this->storageManager->currentSegmentId();
-        bool moved = false;
-        for (auto& entry : entries) {
-            if (entry.segmentId == current || liveBytes[entry.segmentId] * 2 >= this->settings.SegSize) {
-                continue;
+        for (size_t i = 0; i < entries.size();) {
+            {
+                std::unique_lock<std::shared_mutex> shardLock(this->readMtx);
+                for (const size_t end = std::min(i + MOVES_PER_LOCK, entries.size()); i < end; i++) {
+                    IndexEntry entry = this->indexManager->search(entries[i].key);
+                    const bool unchanged = entry.segmentId == entries[i].segmentId && entry.offset == entries[i].offset;
+                    if (unchanged && copies[i].segmentId != INVALID_SEGMENT_ID) {
+                        entry.segmentId = copies[i].segmentId;
+                        entry.offset = copies[i].offset;
+                        this->indexManager->update(entries[i].key, entry);
+                    }
+                }
             }
-            std::string value = this->storageManager->read(entry);
-            if (value.empty()) {
-                continue;
-            }
-            IndexEntry relocated = this->storageManager->append(value);
-            if (relocated.segmentId == INVALID_SEGMENT_ID) {
-                continue;
-            }
-            relocated.key = entry.key;
-            this->indexManager->insert(relocated);
-            entry = relocated;
-            moved = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1)); // lets the waiting requests take the lock
         }
-
-        // The relocated copies and their index records must be on disk before the old segments are deleted,
-        // otherwise a crash would leave index entries pointing to a removed file
-        if (moved && !(this->storageManager->flush() && this->indexManager->flush())) {
-            ZestLog(LogLevel::Error, std::format("Shard {} - flush failed after relocating values, keeping the old segments", this->shardId));
-            return;
-        }
-
-        std::vector<uint32_t> usedSegmentIds;
-        usedSegmentIds.reserve(entries.size());
-        for (const auto& entry : entries) {
-            usedSegmentIds.push_back(entry.segmentId);
-        }
-        this->storageManager->removeUnusedSegments(usedSegmentIds);
+        return used;
     }
 
     void Shard::fillCache() {
+        std::shared_lock<std::shared_mutex> lock(this->readMtx); // the compactor has started
         std::vector<IndexEntry> entries = this->indexManager->getAll();
         int numKeysInserted = 0;
 
@@ -339,8 +378,8 @@ namespace Zest {
     ResultType Shard::writeLocked(const std::string& key, const std::string& value, uint64_t expiresAt) {
         auto start = std::chrono::high_resolution_clock::now();
 
-        // The value goes to disk first, then the index points to it: a crash in between leaves an orphan value,
-        // never an index entry pointing to nothing
+        // The value is stored first, then the index points to it. Both are buffered, so a crash can keep the second one only:
+        // such a record is ignored when the INDEX is loaded
         const IndexEntry entry = this->storeLocked(key, value, expiresAt);
 
         if (entry.segmentId == INVALID_SEGMENT_ID) {
@@ -689,33 +728,6 @@ namespace Zest {
 
             this->isStopped.store(true);
         }
-    }
-
-    void Shard::verifyIndexEntries() {
-        ZestLog(LogLevel::Info, std::format("Shard {} - Verifying index entries...", this->shardId));
-
-        std::vector<IndexEntry> entries = this->indexManager->getAll();
-        int verifiedCount = 0;
-        int removedCount = 0;
-
-        for (const auto& entry : entries) {
-            if (entry.isTombstone || entry.segmentId == INVALID_SEGMENT_ID) {
-                continue;
-            }
-
-            if (!this->storageManager->contains(entry)) {
-                ZestLog(LogLevel::Warning, std::format("Shard {} - Removing invalid index entry for key: {}", this->shardId, entry.key));
-
-                IndexEntry tombstoneEntry = entry;
-                tombstoneEntry.isTombstone = true;
-                this->indexManager->update(entry.key, tombstoneEntry);
-                removedCount++;
-            } else {
-                verifiedCount++;
-            }
-        }
-
-        ZestLog(LogLevel::Info, std::format("Shard {} - Index verification complete: {} valid, {} removed", this->shardId, verifiedCount, removedCount));
     }
 
     void Shard::reloadSettings(Settings& set) {

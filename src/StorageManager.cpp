@@ -6,7 +6,7 @@
 #include <mutex>
 #include <optional>
 #include <string_view>
-#include <unordered_set>
+#include <vector>
 #include <zstd.h>
 
 #include "Checksum.hpp"
@@ -140,14 +140,24 @@ namespace Zest {
         if (!stored) {
             return { "", INVALID_OFFSET, INVALID_SEGMENT_ID, 0, false };
         }
-        IndexEntry entry = this->appendStored(*stored);
+        IndexEntry entry = this->appendStored(*stored, true);
         if (entry.segmentId != INVALID_SEGMENT_ID) {
             entry.valueCrc = crc32Of(*stored);
         }
         return entry;
     }
 
-    IndexEntry StorageManager::appendStored(const std::string& value) {
+    IndexEntry StorageManager::copy(const IndexEntry& entry, bool mayOpen) {
+        const std::string stored = this->readStored(entry);
+        if (stored.empty()) {
+            return { "", INVALID_OFFSET, INVALID_SEGMENT_ID, 0, false };
+        }
+        IndexEntry copied = this->appendStored(stored, mayOpen);
+        copied.valueCrc = entry.valueCrc;
+        return copied;
+    }
+
+    IndexEntry StorageManager::appendStored(const std::string& value, bool mayOpen) {
         std::lock_guard<std::mutex> lock(this->mtx);
 
         uint32_t currentId = this->latestSegmentId.load();
@@ -156,6 +166,8 @@ namespace Zest {
         auto it = this->segments.find(currentId);
         if (it != this->segments.end() && !it->second->isFull()) {
             seg = it->second.get();
+        } else if (!mayOpen) {
+            return { "", INVALID_OFFSET, INVALID_SEGMENT_ID, 0, false };
         } else {
             uint32_t nextId = currentId + 1;
 
@@ -168,7 +180,7 @@ namespace Zest {
 
         // The segment was not full yet, but this value does not fit in what is left of it: start a new segment.
         // A value is never split across two segments, so the end of the previous one stays unused.
-        if (result.segmentId == INVALID_SEGMENT_ID) {
+        if (result.segmentId == INVALID_SEGMENT_ID && mayOpen) {
             ZestLog(LogLevel::Debug, std::format("StorageManager::append - segment {} full, creating new segment", seg->getSegmentId()));
             uint32_t nextId = this->latestSegmentId.load() + 1;
 
@@ -186,6 +198,10 @@ namespace Zest {
     }
 
     std::string StorageManager::read(const IndexEntry& entry) {
+        return decompressValue(this->readStored(entry));
+    }
+
+    std::string StorageManager::readStored(const IndexEntry& entry) {
         auto it = this->segments.find(entry.segmentId);
         if (it != this->segments.end()) {
             std::string stored = it->second->read(static_cast<unsigned long>(entry.offset), entry.size);
@@ -193,20 +209,19 @@ namespace Zest {
                 ZestLog(LogLevel::Error, std::format("StorageManager::read - value at offset {} of segment {} fails its checksum", entry.offset, entry.segmentId));
                 return "";
             }
-            return decompressValue(std::move(stored));
+            return stored;
         }
 
         ZestLog(LogLevel::Error, std::format("StorageManager::read - segment not found: {}", entry.segmentId));
         return "";
     }
 
-    void StorageManager::removeUnusedSegments(const std::vector<uint32_t>& usedSegmentIds) {
+    void StorageManager::removeUnusedSegments(const std::unordered_set<uint32_t>& used, uint32_t end) {
         std::lock_guard<std::mutex> lock(this->mtx);
-        std::unordered_set<uint32_t> usedSet(usedSegmentIds.begin(), usedSegmentIds.end());
 
         std::vector<uint32_t> toRemove;
         for (const auto& [id, seg] : this->segments) {
-            if (usedSet.find(id) == usedSet.end()) {
+            if (id < end && !used.contains(id)) {
                 toRemove.push_back(id);
             }
         }
@@ -226,9 +241,18 @@ namespace Zest {
         }
     }
 
-    bool StorageManager::flush() {
+    bool StorageManager::flush(const std::unordered_set<uint32_t>* ids) {
+        std::vector<DataSegment*> toSync;
+        {
+            std::lock_guard<std::mutex> lock(this->mtx);
+            for (const auto& [id, seg] : this->segments) {
+                if (!ids || ids->contains(id)) {
+                    toSync.push_back(seg.get());
+                }
+            }
+        }
         bool ok = true;
-        for (auto& [id, seg] : this->segments) {
+        for (DataSegment* seg : toSync) {
             ok = seg->flush() && ok;
         }
         return ok;

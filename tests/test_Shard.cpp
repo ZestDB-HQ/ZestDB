@@ -186,27 +186,36 @@ TEST_CASE_METHOD(ShardFixture, "Shard WAL append works", "[shard]") {
     REQUIRE(cmds[0].cmd == "set key1 val1");
 }
 
-TEST_CASE_METHOD(ShardFixture, "Shard concurrent writes, flushes and compactions keep every value", "[shard]") {
+TEST_CASE_METHOD(ShardFixture, "Shard concurrent writes, flushes and compactions keep every value", "[shard][compaction]") {
     constexpr int writers = 4;
     constexpr int perWriter = 200;
+    constexpr int rounds = 10;
+    settings.SegSize = 2000; // small segments, so the compactions have values to move
+    const uint64_t expiresAt = nowMs() + 3'600'000;
 
-    auto expected = [](int w, int i) -> std::string { return i % 3 == 0 ? "" : std::format("k{}_{}_v2", w, i); };
-    auto checkAll = [&](Shard& shard) {
+    // Of three keys, one is deleted after each write, one gets an expiry and one is left as is
+    auto isRight = [](Shard& shard, int w, int i, int round) {
+        const std::string key = std::format("k{}_{}", w, i);
+        const auto r = shard.get(key);
+        if (i % 3 == 0) {
+            return r.code == ResultType::Code::KeyNotFound;
+        }
+        return r.response == std::format("{}_v{}", key, round) && (shard.getTTL(key).response == "-1") == (i % 3 == 2);
+    };
+    auto countWrong = [&](Shard& shard) {
+        int wrong = 0;
         for (int w = 0; w < writers; w++) {
             for (int i = 0; i < perWriter; i++) {
-                auto r = shard.get(std::format("k{}_{}", w, i));
-                if (expected(w, i).empty()) {
-                    REQUIRE(r.code == ResultType::Code::KeyNotFound);
-                } else {
-                    REQUIRE(r.response == expected(w, i));
-                }
+                wrong += isRight(shard, w, i, rounds - 1) ? 0 : 1;
             }
         }
+        return wrong;
     };
 
     {
         Shard shard(settings, 0);
         std::atomic<bool> done = false;
+        std::atomic<int> wrong = 0;
         std::thread flusher([&] {
             do {
                 shard.flush();
@@ -216,20 +225,25 @@ TEST_CASE_METHOD(ShardFixture, "Shard concurrent writes, flushes and compactions
         std::thread compactor([&] {
             do {
                 shard.compact();
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
             } while (!done);
         });
         std::vector<std::thread> threads;
         for (int w = 0; w < writers; w++) {
-            threads.emplace_back([&shard, w] {
-                for (int i = 0; i < perWriter; i++) {
-                    std::string key = std::format("k{}_{}", w, i);
-                    shard.set(key, key + "_v1");
-                    shard.set(key, key + "_v2");
-                    if (i % 3 == 0) {
-                        shard.del(key);
+            threads.emplace_back([&, w] {
+                for (int round = 0; round < rounds; round++) {
+                    for (int i = 0; i < perWriter; i++) {
+                        const std::string key = std::format("k{}_{}", w, i);
+                        shard.set(key, std::format("{}_v{}", key, round));
+                        if (i % 3 == 0) {
+                            shard.del(key);
+                        } else if (i % 3 == 1) {
+                            shard.setTTL(key, expiresAt);
+                        }
+                        const int older = i * 7 % perWriter;
+                        if (!isRight(shard, w, i, round) || (round > 0 && !isRight(shard, w, older, older <= i ? round : round - 1))) {
+                            wrong++;
+                        }
                     }
-                    shard.get(key);
                 }
             });
         }
@@ -239,11 +253,32 @@ TEST_CASE_METHOD(ShardFixture, "Shard concurrent writes, flushes and compactions
         done = true;
         flusher.join();
         compactor.join();
-        checkAll(shard);
+        REQUIRE(wrong == 0);
+        REQUIRE(countWrong(shard) == 0);
     }
 
     Shard reopened(settings, 0);
-    checkAll(reopened);
+    REQUIRE(countWrong(reopened) == 0);
+}
+
+TEST_CASE_METHOD(ShardFixture, "Shard compaction started in the middle of a transaction keeps its values", "[shard][compaction]") {
+    settings.SegSize = 100; // room for one value
+    Shard shard(settings, 0);
+    const std::string value(60, 'x');
+    std::thread compactor;
+    {
+        // What ShardManager::transact() does: every value is stored before the first one is in the index
+        const auto lock = shard.lockData();
+        const IndexEntry first = shard.storeLocked("a", value, 0);
+        const IndexEntry second = shard.storeLocked("b", value, 0);
+        compactor = std::thread([&shard] { shard.compact(); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        shard.applyLocked(first, value);
+        shard.applyLocked(second, value);
+    }
+    compactor.join();
+    REQUIRE(shard.peek("a").response == value);
+    REQUIRE(shard.peek("b").response == value);
 }
 
 TEST_CASE_METHOD(ShardFixture, "Shard concurrent increments never lose an update", "[shard][incr]") {
@@ -377,6 +412,27 @@ TEST_CASE_METHOD(ShardFixture, "Shard does not return a value truncated on disk"
     REQUIRE(shard.get("key1").code == ResultType::Code::KeyNotFound);
 }
 
+TEST_CASE_METHOD(ShardFixture, "Shard keeps the previous value of a key when a crash loses the last one", "[shard]") {
+    const fs::path segment = testDir / "shards" / "0" / "seg" / "1.seg";
+    {
+        Shard shard(settings, 0);
+        shard.set("key1", "old");
+    }
+    const auto size = fs::file_size(segment);
+    {
+        Shard shard(settings, 0);
+        shard.set("key1", "new");
+        shard.set("key2", "new");
+    }
+    fs::resize_file(segment, size); // the index records reached the disk, not the values
+    for (int i = 0; i < 2; i++) {
+        Shard shard(settings, 0);
+        REQUIRE(shard.get("key1").response == "old");
+        REQUIRE(shard.get("key2").code == ResultType::Code::KeyNotFound);
+        shard.set("key3", "takes the place of the lost values");
+    }
+}
+
 TEST_CASE_METHOD(ShardFixture, "Shard compactor removes dead segments once every key is deleted", "[shard]") {
     settings.SegSize = 64;
     settings.CompactingInterval = 1;
@@ -411,6 +467,46 @@ TEST_CASE_METHOD(ShardFixture, "Shard compactor reclaims mostly dead segments an
     for (int i = 1; i < 20; i++) {
         REQUIRE(reopened.get(std::format("k{}", i)).response == std::format("new_{:05}", i));
     }
+}
+
+TEST_CASE_METHOD(ShardFixture, "Shard compaction keeps the expiry of the values it moves", "[shard][compaction][ttl]") {
+    settings.SegSize = 64;
+    {
+        Shard shard(settings, 0);
+        shard.set("k", "0123456789", nowMs() + 60'000);
+        for (int i = 0; i < 20; i++) {
+            shard.set("other", "0123456789");
+        }
+        shard.compact();
+        REQUIRE_FALSE(fs::exists(testDir / "shards" / "0" / "seg" / "1.seg"));
+        REQUIRE(shard.get("k").response == "0123456789");
+        REQUIRE(std::stoi(shard.getTTL("k").response) > 0);
+    }
+    Shard reopened(settings, 0);
+    REQUIRE(std::stoi(reopened.getTTL("k").response) > 0);
+}
+
+TEST_CASE_METHOD(ShardFixture, "Shard compaction frees the dead segments even if the INDEX cannot be rewritten", "[shard][compaction]") {
+    settings.SegSize = 1000;
+    const fs::path tmpPath = testDir / "shards" / "0" / "INDEX.tmp";
+    const auto check = [](Shard& shard) {
+        for (int i = 0; i < 20; i++) {
+            REQUIRE(shard.get(std::to_string(i)).response == std::format("{:060}", 9));
+        }
+    };
+    {
+        Shard shard(settings, 0);
+        for (int n = 0; n < 200; n++) {
+            shard.set(std::to_string(n % 20), std::format("{:060}", n / 20));
+        }
+        fs::create_directories(tmpPath / "blocked"); // like a full disk: the new file cannot be written
+        shard.compact();
+        REQUIRE(shard.storedBytes() <= 3000);
+        check(shard);
+    }
+    fs::remove_all(tmpPath);
+    Shard reopened(settings, 0);
+    check(reopened);
 }
 
 TEST_CASE_METHOD(ShardFixture, "Shard setBy keeps the expiry of each key", "[shard][ttl]") {

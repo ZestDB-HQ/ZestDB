@@ -180,15 +180,23 @@ namespace Zest {
     }
 
     bool DataSegment::flush() {
-        std::lock_guard<std::mutex> lock(this->mtx);
-
-        if (this->canFlush) {
-            if (!this->writePending() || !sync_to_disk(this->path)) {
+        std::lock_guard<std::mutex> syncLock(this->syncMtx);
+        {
+            std::lock_guard<std::mutex> lock(this->mtx);
+            if (!this->canFlush) {
+                return true;
+            }
+            if (!this->writePending()) {
                 return false;
             }
             this->canFlush = false;
         }
-        return true;
+        if (sync_to_disk(this->path)) {
+            return true;
+        }
+        std::lock_guard<std::mutex> lock(this->mtx);
+        this->canFlush = true;
+        return false;
     }
 
 } // namespace Zest

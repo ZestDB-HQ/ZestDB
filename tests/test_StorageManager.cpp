@@ -72,8 +72,27 @@ TEST_CASE_METHOD(StorageManagerFixture, "StorageManager removeUnusedSegments", "
     sm.append("a");
     sm.append("b");
     sm.flush();
-    std::vector<uint32_t> used = { 1 };
-    sm.removeUnusedSegments(used);
+    sm.removeUnusedSegments({ 1 });
+}
+
+TEST_CASE_METHOD(StorageManagerFixture, "StorageManager copies stored values and deletes their old segment", "[storagemanager][compaction]") {
+    StorageManager sm(settings);
+    const std::string value(200, 'z');
+    const auto entry = sm.append(value);
+    const auto copy = sm.copy(entry, false);
+    REQUIRE(copy.offset == entry.offset + entry.size);
+    REQUIRE(copy.size == entry.size);
+    REQUIRE(sm.read(copy) == value);
+
+    while (sm.copy(entry, false).segmentId != INVALID_SEGMENT_ID) {
+    }
+    REQUIRE(sm.currentSegmentId() == 1);
+    const auto moved = sm.copy(entry, true);
+    REQUIRE(moved.segmentId == 2);
+
+    sm.removeUnusedSegments({}, 2);
+    REQUIRE(sm.read(moved) == value);
+    REQUIRE(sm.read(entry).empty());
 }
 
 TEST_CASE_METHOD(StorageManagerFixture, "StorageManager flush", "[storagemanager]") {

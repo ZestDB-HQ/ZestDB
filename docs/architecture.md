@@ -65,7 +65,7 @@ ZestDB follows a layered design where each layer is independently testable:
 - A prefix (`sw`), an exact key (`eq`), `after` and a user's key prefix are ranges of the tree: a command goes straight to its first key and stops after the last one. The other modes (`ct`, `ew`, `re`) test each key of that range, or every key without one.
 - A `lim` stops each shard after that many matching keys.
 - The index file is an append-only log: a set appends the new entry, a delete appends a tombstone, and loading replays the log in order (the last record for a key wins). Writes are sequential and buffered, with no seek.
-- Periodic compaction rewrites the index file, dropping tombstones, expired keys and unreachable entries. It also rebuilds the tree when most of its keys are gone, to free their memory.
+- Periodic compaction rewrites the index file, dropping tombstones, expired keys and unreachable entries. Commands go on meanwhile: what they change is added to the new file before it replaces the old one. It also rebuilds the tree when most of its keys are gone, to free their memory.
 - The index file starts with a versioned header (`ZIDX`), and every record carries a CRC-32 of its content, plus the CRC-32 of the value bytes it points to. A record that fails its checksum is skipped up to the next valid one (its key is lost, the others are kept), and a value that fails its checksum is reported as a read error instead of being returned wrong.
 
 ## LRU cache
@@ -107,9 +107,9 @@ ZestDB follows a layered design where each layer is independently testable:
 
 ## Durability and background maintenance
 
-- A flush thread periodically syncs in-memory changes (index and segments) to disk at a configurable `FlushInterval`.
-- A compactor thread per shard checks every second how much of its segment data is dead (overwritten or deleted values). It compacts the index and the segments once half of the data is dead, or after `CompactingInterval` seconds at most, which also drops the expired keys. Only one shard compacts at a time, so the shards are never all blocked together.
-- A verification pass on boot detects and removes index entries that no longer point to valid on-disk data.
+- A flush thread periodically syncs in-memory changes (index and segments) to disk at a configurable `FlushInterval`. Every command waits until it ends: usually less than half a second with 1 million keys.
+- A compactor thread per shard checks every second how much of its segment data is dead (overwritten or deleted values). It compacts the index and the segments once half of the data is dead, or after `CompactingInterval` seconds at most, which also drops the expired keys. Only one shard compacts at a time, to spare the disk. Its commands go on meanwhile: they only wait for short steps in memory, a few milliseconds each on 1 million keys, and never for its disk syncs. A slow disk that these syncs keep busy can still delay their own writes.
+- On boot, an index record whose value did not reach the disk before a crash is ignored: its key keeps its previous value, then the WAL replays the writes it holds.
 
 ## Data storage model
 
@@ -139,5 +139,5 @@ The database directory (`DbPath`) is organized as follows:
 1. A `set` appends the value to the current segment, appends an index record, refreshes the cache if the key is in it and appends a WAL record.
 2. A repeated `set` on the same key appends a new index record, which replaces the previous one; nothing is rewritten in place.
 3. A `del` appends a tombstone record to the index and evicts the key from the cache.
-4. Compaction rewrites the index (without tombstones and expired keys), moves the live values out of mostly dead segments and deletes the segments nothing points to.
+4. Compaction copies the live values out of the mostly dead segments, rewrites the index (without tombstones and expired keys), then deletes the segments nothing points to. Each step is on disk before the next one, so a crash in the middle loses nothing that was on disk. If the disk is full, the dead segments are deleted first, to make room for the new index.
 5. Flushing fsyncs the index and segments to disk and clears the WAL.

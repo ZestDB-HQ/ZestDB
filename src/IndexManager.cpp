@@ -6,6 +6,7 @@
 #include <format>
 #include <iterator>
 #include <string_view>
+#include <utility>
 
 #include "Checksum.hpp"
 #include "File.hpp"
@@ -15,6 +16,7 @@ namespace Zest {
 
     namespace {
         constexpr std::string_view INDEX_MAGIC("ZIDX\x01", 5); // file header: format name and version
+        constexpr unsigned int PAGE_KEYS = 1024;               // read at once by forEachPage(), in about 30 us
 
 #pragma pack(push, 1)
 
@@ -65,7 +67,7 @@ namespace Zest {
 
     } // namespace
 
-    IndexManager::IndexManager(Settings& set)
+    IndexManager::IndexManager(Settings& set, const std::function<bool(const IndexEntry&)>& isStored)
         : settings(set),
           canFlush(false) {
         ZestLog(LogLevel::Info, "Opening INDEX file...");
@@ -80,7 +82,7 @@ namespace Zest {
             this->index.open(this->indexPath, std::ios::in | std::ios::out | std::ios::binary);
         }
 
-        this->loadIndexIntoMemory();
+        this->loadIndexIntoMemory(isStored);
         this->compact();
     }
 
@@ -98,7 +100,7 @@ namespace Zest {
         return { entry.offset, entry.segmentId, entry.size, entry.expiresAt, entry.valueCrc };
     }
 
-    void IndexManager::loadIndexIntoMemory() {
+    void IndexManager::loadIndexIntoMemory(const std::function<bool(const IndexEntry&)>& isStored) {
         std::unique_lock<std::mutex> lock(this->mtx);
         this->index.clear();
         this->index.seekg(0, std::ios::beg);
@@ -117,6 +119,7 @@ namespace Zest {
             size_t goodEnd = pos;
             size_t skipped = 0;
             size_t pendingSkip = 0;
+            size_t missing = 0;
             while (pos < data.size()) {
                 IndexEntry entry;
                 size_t next = pos;
@@ -129,8 +132,10 @@ namespace Zest {
                 pendingSkip = 0;
                 if (entry.isTombstone) {
                     this->memoryTree.erase(entry.key);
-                } else {
+                } else if (!isStored || isStored(entry)) {
                     this->memoryTree.put(entry.key, toLocation(entry));
+                } else {
+                    missing++;
                 }
                 pos = next;
                 goodEnd = next;
@@ -138,6 +143,9 @@ namespace Zest {
 
             if (skipped > 0) {
                 ZestLog(LogLevel::Error, std::format("IndexManager - Skipped {} corrupted bytes in {}: the records they held are lost", skipped, this->indexPath.string()));
+            }
+            if (missing > 0) {
+                ZestLog(LogLevel::Warning, std::format("IndexManager - Ignored {} records of {} whose value is not on disk", missing, this->indexPath.string()));
             }
             if (goodEnd < data.size()) {
                 ZestLog(LogLevel::Warning, std::format("IndexManager - Truncating {} unreadable bytes at the end of the INDEX", data.size() - goodEnd));
@@ -166,6 +174,9 @@ namespace Zest {
         const std::string record = encodeRecord(entry);
         this->index.write(record.data(), static_cast<std::streamsize>(record.size()));
         this->canFlush = true;
+        if (this->changes) {
+            this->changes->records += record;
+        }
     }
 
     template <typename Visitor>
@@ -289,29 +300,61 @@ namespace Zest {
         return res;
     }
 
-    std::vector<IndexEntry> IndexManager::compact() {
+    void IndexManager::forEachPage(const std::function<void(std::vector<IndexEntry>&)>& visit) {
+        ValidationRule rule;
+        rule.limit = PAGE_KEYS;
+        for (std::vector<IndexEntry> page = this->findMatching(rule); !page.empty(); page = this->findMatching(rule)) {
+            rule.startAfter(page.back().key);
+            visit(page);
+        }
+    }
+
+    std::optional<std::unordered_set<uint32_t>> IndexManager::compact(const std::function<bool(const std::unordered_set<uint32_t>&)>& syncValues) {
         ZestLog(LogLevel::Debug, "Starting index compaction...");
+        {
+            std::unique_lock<std::mutex> lock(this->mtx);
+            this->changes.emplace();
+        }
 
-        std::vector<IndexEntry> entries = this->getAll();
-
-        std::unique_lock<std::mutex> lock(this->mtx);
-
-        const std::filesystem::path tmpPath = this->settings.DbPath / "INDEX.tmp";
+        const std::filesystem::path tmpPath = this->indexPath.parent_path() / "INDEX.tmp";
         std::fstream tmp(tmpPath, std::ios::out | std::ios::in | std::ios::binary | std::ios::trunc);
         tmp.write(INDEX_MAGIC.data(), static_cast<std::streamsize>(INDEX_MAGIC.size()));
-        for (const auto& entry : entries) {
-            const std::string record = encodeRecord(entry);
-            tmp.write(record.data(), static_cast<std::streamsize>(record.size()));
-        }
+        std::unordered_set<uint32_t> used;
+        this->forEachPage([&tmp, &used](const std::vector<IndexEntry>& page) {
+            for (const auto& entry : page) {
+                const std::string record = encodeRecord(entry);
+                tmp.write(record.data(), static_cast<std::streamsize>(record.size()));
+                used.insert(entry.segmentId);
+            }
+        });
+        bool written = tmp.good() && (!syncValues || syncValues(used)) && flush_and_fsync(tmp, tmpPath);
 
-        std::error_code ec;
-        if (!tmp.good() || !flush_and_fsync(tmp, tmpPath)) {
-            ZestLog(LogLevel::Error, "Compact failed: could not write INDEX.tmp, keeping the current INDEX");
-            tmp.close();
-            std::filesystem::remove(tmpPath, ec);
-            return entries;
+        std::unique_lock<std::mutex> lock(this->mtx);
+        // Replayed after the entries above, the last record of a key wins: the new file gives the same state as the current one.
+        // Only what was already synced is synced again: the values of the later records may not be on disk yet. The lock is
+        // released meanwhile, so that no command waits for the disk.
+        while (written && this->changes && this->changes->synced > 0) {
+            const std::string synced = this->changes->records.substr(0, this->changes->synced);
+            this->changes->records.erase(0, synced.size());
+            this->changes->synced = 0;
+            lock.unlock();
+            tmp.write(synced.data(), static_cast<std::streamsize>(synced.size()));
+            written = flush_and_fsync(tmp, tmpPath);
+            lock.lock();
+        }
+        const std::string added = std::exchange(this->changes, std::nullopt).value_or(Changes{}).records;
+        if (written) {
+            tmp.write(added.data(), static_cast<std::streamsize>(added.size()));
+            written = tmp.flush().good();
         }
         tmp.close();
+
+        std::error_code ec;
+        if (!written) {
+            ZestLog(LogLevel::Error, "Compact failed: could not write INDEX.tmp, keeping the current INDEX");
+            std::filesystem::remove(tmpPath, ec);
+            return std::nullopt;
+        }
 
         this->index.close();
         std::filesystem::rename(tmpPath, this->indexPath, ec);
@@ -319,10 +362,10 @@ namespace Zest {
         this->index.seekp(0, std::ios::end);
         if (ec || !this->index.is_open()) {
             ZestLog(LogLevel::Error, std::format("Compact failed: could not replace the INDEX: {}", ec.message()));
-            return entries;
+            return std::nullopt;
         }
 
-        this->canFlush = false;
+        this->canFlush = !added.empty();
         std::vector<std::string> expired;
         this->memoryTree.scan("", [&expired, now = nowMs()](std::string_view key, const Location& loc) {
             if (loc.expiresAt != 0 && loc.expiresAt <= now) {
@@ -336,7 +379,7 @@ namespace Zest {
         this->memoryTree.shrink();
         this->recomputeSizes();
         ZestLog(LogLevel::Debug, "Index compaction completed successfully.");
-        return entries;
+        return used;
     }
 
     bool IndexManager::flush() {
@@ -347,6 +390,9 @@ namespace Zest {
                 return false;
             }
             this->canFlush = false;
+            if (this->changes) {
+                this->changes->synced = this->changes->records.size();
+            }
         }
         return true;
     }

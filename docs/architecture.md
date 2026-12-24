@@ -71,6 +71,7 @@ ZestDB follows a layered design where each layer is independently testable:
 ## LRU cache
 
 - A per-shard LRU (Least Recently Used) cache stores recently read key-value pairs in memory. Writes only refresh keys already cached, so they do not evict the hot keys.
+- Once the cache is full, a new key enters it at its second read, not at its first: keys read only once evict nothing, and reading them costs less.
 - On startup, the cache is pre-filled (warm-up) with entries of the index, until a limit is reached.
 - Two limits apply: `CacheSize`, the number of values per shard, and `CacheMemory`, the memory of all the caches together (each shard gets 1/32 of it).
 - The cache reports cache-miss ratio per operation type for monitoring.
@@ -79,7 +80,7 @@ ZestDB follows a layered design where each layer is independently testable:
 
 - Every successful write is appended to a WAL file, which guarantees durability across unexpected shutdowns.
 - Writes are journaled as their effect, not as the command: `setex` / `expire` as an absolute date (`setexat` / `expireat`), and `incr`, `setnx`, `cas`, `getset`, `jset`, `jdel` and values changed by a script trigger as the value they wrote (with its expiry date), and `delif` and `getdel` as a `del`. A `multi` is one record holding the effects of all its writes, in the WAL of one of its shards, so a replay applies all of them or none. Replaying the WAL therefore gives the same state, without running any trigger again.
-- Optional `fsyncOnWrite` to force a synchronous fsync after every write.
+- Optional `fsyncOnWrite` to force a synchronous fsync after every write. The commands of a batch share one fsync per shard they wrote to, and these run at the same time.
 - Each shard has a write order lock, held from a write until its record is appended. So the records of one key are numbered in the order its writes were applied, even when they come from several threads. A `setby` / `delby` holds the locks of every shard and is logged as one record (or key by key, when a trigger, a replica, an observer or a user's key prefix needs it), and a `multi` those of its shards, always taken in the same order. A `multi` also syncs its record before it changes the index, whose file is written as it goes: a crash cannot leave a part of it without the record that completes it. Triggers run after the lock is released.
 - On startup, WAL entries are collected, sorted by sequence number, and replayed to rebuild the in-memory state, after which the WAL is cleared.
 - A flush first moves the WAL of every shard to `shards/flushing/`, and the next writes go to new files. It then syncs the segments and the index, and deletes the moved files. If a step fails, they stay there until a flush succeeds; after a crash, they are replayed before the current ones.

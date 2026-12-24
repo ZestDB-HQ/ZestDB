@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -42,6 +43,11 @@ namespace Zest {
         /// one sync (group commit). @return false if the write failed.
         bool sync();
 
+        /// True if records were appended since the last sync().
+        bool needsSync() const {
+            return this->dirty;
+        }
+
         /// Reads every record of the file up to the first one that is cut by a crash or fails its checksum.
         std::vector<WalEntry> getCmds();
         /// Adds the records of the file at `path` to `entries`, as getCmds() does. A missing file has none.
@@ -58,8 +64,9 @@ namespace Zest {
         std::fstream wal;
         std::filesystem::path WalPath;
         std::mutex mtx;
-        bool hasRecords = false; // the file holds records
-        bool dirty = false;      // records were appended since the last sync
+        bool hasRecords = false;         // the file holds records
+        std::atomic<bool> dirty = false; // records were appended since the last sync
+        std::string record;              // the one being appended, kept to reuse its memory
 
         /// Opens the file, and writes its header if it is new.
         void open();

@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace Zest {
 
@@ -29,6 +30,10 @@ namespace Zest {
         /// Inserts or replaces `key`, evicting the least recently used keys to stay within the limits.
         /// A value that takes more than the whole cache is not kept.
         void put(const std::string& key, const std::string& value, uint64_t expiresAt = 0);
+
+        /// put(), but while the cache is full a new key only enters it the second time it is offered: a key read once does
+        /// not evict one read often, and its value is not copied.
+        void offer(const std::string& key, const std::string& value, uint64_t expiresAt = 0);
 
         /// Replaces `key` only if it is already cached; never inserts.
         void update(const std::string& key, const std::string& value, uint64_t expiresAt = 0);
@@ -66,6 +71,7 @@ namespace Zest {
 
         std::list<Node> nodes;                                // most recently used first
         std::unordered_map<std::string_view, NodeIter> index; // the keys point into `nodes`
+        std::vector<uint32_t> offered;                        // hashes of the keys refused by offer(), each in the slot of its hash
         std::mutex mtx;
     };
 

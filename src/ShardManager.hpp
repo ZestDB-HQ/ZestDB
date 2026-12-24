@@ -42,7 +42,7 @@ namespace Zest {
 
         ResultType get(const std::string& key);
         /// Like get(), but without caching the value.
-        ResultType peek(const std::string& key);
+        ResultType peek(const std::string& key, IndexEntry* readAt = nullptr);
         ResultType set(const std::string& key, const std::string& value, uint64_t expiresAt = 0, bool returnOld = false);
         ResultType del(const std::string& key, const std::string* expected = nullptr, bool returnOld = false);
 
@@ -61,7 +61,7 @@ namespace Zest {
         ResultType incr(const std::string& key, int64_t delta, uint64_t& expiresAt);
         ResultType setnx(const std::string& key, const std::string& value, uint64_t expiresAt = 0);
         ResultType replace(const std::string& key, const std::string& value, uint64_t& expiresAt);
-        ResultType cas(const std::string& key, const std::string& expected, const std::string& value, uint64_t& expiresAt);
+        ResultType cas(const std::string& key, const std::string& expected, const std::string& value, uint64_t& expiresAt, const IndexEntry* readAt = nullptr);
 
         ResultType exists(const std::string& key);
         /// False if `key` is new and its shard has reached its part of `IndexMemory`.
@@ -118,6 +118,7 @@ namespace Zest {
         int numShards;
         std::vector<std::unique_ptr<Shard>> shards;
         std::unique_ptr<ThreadPool> threadPool;
+        ThreadPool syncPool; // for syncWAL(): the pattern commands of `threadPool` must not wait for the disk, nor make it wait
 
         static constexpr auto hashFunction = std::hash<std::string>{};
     };

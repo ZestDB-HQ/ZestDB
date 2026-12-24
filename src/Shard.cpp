@@ -324,12 +324,12 @@ namespace Zest {
                 return { ResultType::Code::ReadFailed };
             }
 
-            this->cache->put(key, value, entry.expiresAt);
+            this->cache->offer(key, value, entry.expiresAt);
 
             auto end = std::chrono::high_resolution_clock::now();
             double latency = std::chrono::duration<double, std::milli>(end - start).count();
             this->perfMonitor.addGetStats(true, latency);
-            return { ResultType::Code::Success, value, 1 };
+            return { ResultType::Code::Success, std::move(value), 1 };
         }
 
         auto end = std::chrono::high_resolution_clock::now();
@@ -607,13 +607,13 @@ namespace Zest {
         return { ResultType::Code::Success, "", matchCount };
     }
 
-    ResultType Shard::peek(const std::string& key) {
+    ResultType Shard::peek(const std::string& key, IndexEntry* readAt) {
         std::shared_lock<std::shared_mutex> lock(this->readMtx);
         uint64_t expiresAt = 0;
-        return this->readLocked(key, expiresAt);
+        return this->readLocked(key, expiresAt, readAt);
     }
 
-    ResultType Shard::readLocked(const std::string& key, uint64_t& expiresAt) {
+    ResultType Shard::readLocked(const std::string& key, uint64_t& expiresAt, IndexEntry* readAt) {
         expiresAt = 0;
         if (std::optional<CachedValue> cached = this->cache->get(key)) {
             expiresAt = cached->expiresAt;
@@ -628,6 +628,9 @@ namespace Zest {
             return { ResultType::Code::ReadFailed };
         }
         expiresAt = entry.expiresAt;
+        if (readAt) {
+            *readAt = entry;
+        }
         return { ResultType::Code::Success, std::move(value), 1 };
     }
 
@@ -658,10 +661,17 @@ namespace Zest {
         return written;
     }
 
-    ResultType Shard::cas(const std::string& key, const std::string& expected, const std::string& value, uint64_t& expiresAt) {
+    ResultType Shard::cas(const std::string& key, const std::string& expected, const std::string& value, uint64_t& expiresAt, const IndexEntry* readAt) {
         std::unique_lock<std::shared_mutex> lock(this->readMtx);
 
-        ResultType stored = this->readLocked(key, expiresAt);
+        if (readAt && readAt->segmentId != INVALID_SEGMENT_ID) {
+            const IndexEntry current = this->indexManager->search(key);
+            if (current.segmentId == readAt->segmentId && current.offset == readAt->offset) {
+                expiresAt = current.expiresAt;
+                return this->writeLocked(key, value, expiresAt);
+            }
+        }
+        ResultType stored = this->readLocked(key, expiresAt); // a compaction may have moved the same value
         if (stored.code != ResultType::Code::Success) {
             return stored;
         }

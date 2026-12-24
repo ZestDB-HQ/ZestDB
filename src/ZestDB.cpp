@@ -32,7 +32,9 @@ namespace Zest {
     using json = nlohmann::json;
 
     std::string ZestDB::responseToJson(const ResultType& resp) {
-        std::string out = "{\"affectedRows\":";
+        std::string out;
+        out.reserve(resp.response.size() + 64);
+        out += "{\"affectedRows\":";
         out += std::to_string(resp.affectedRows);
         out += ",\"code\":";
         out += std::to_string(static_cast<int>(resp.code));
@@ -388,18 +390,19 @@ namespace Zest {
             return { code };
         }
         while (true) {
-            ResultType stored = this->shardManager->peek(key);
+            IndexEntry readAt{ "", INVALID_OFFSET, INVALID_SEGMENT_ID, 0, false };
+            ResultType stored = this->shardManager->peek(key, &readAt);
             if (stored.code != ResultType::Code::Success) {
                 return stored;
             }
             if (!json::accept(stored.response)) {
                 return { ResultType::Code::NotJson };
             }
-            const std::optional<std::string> updated = value ? jsonSet(stored.response, *path, *value) : jsonRemove(stored.response, *path);
+            std::optional<std::string> updated = value ? jsonSet(stored.response, *path, *value) : jsonRemove(stored.response, *path);
             if (!updated) {
                 return { ResultType::Code::PathNotFound };
             }
-            ResultType result = this->cas(key, stored.response, *updated);
+            ResultType result = this->cas(key, stored.response, std::move(*updated), &readAt);
             if (result.code != ResultType::Code::ValueMismatch) {
                 return result;
             }
@@ -438,22 +441,32 @@ namespace Zest {
         return { ResultType::Code::Success };
     }
 
-    /// `value` between double quotes with `"` and `\` escaped: the form a command (and so a WAL record) expects.
-    static std::string quoteValue(std::string_view value) {
-        std::string out = "\"";
-        for (char c : value) {
-            if (c == '"' || c == '\\') {
-                out += '\\';
-            }
-            out += c;
-        }
+    /// Adds `value` to `out` between double quotes, with `"` and `\` escaped: the form a command (and so a WAL record) expects.
+    static void appendQuoted(std::string& out, std::string_view value) {
         out += '"';
-        return out;
+        size_t pos = 0;
+        for (size_t next = value.find_first_of("\"\\"); next != std::string_view::npos; next = value.find_first_of("\"\\", next + 1)) {
+            out += value.substr(pos, next - pos);
+            out += '\\';
+            pos = next;
+        }
+        out += value.substr(pos);
+        out += '"';
     }
 
     /// The WAL record of a write: `s key "value"`, or `setexat key <ms> "value"` when it has an expiry date.
     static std::string setCommand(const std::string& key, const std::string& value, uint64_t expiresAt) {
-        return expiresAt != 0 ? std::format("setexat {} {} {}", key, expiresAt, quoteValue(value)) : std::format("s {} {}", key, quoteValue(value));
+        std::string out;
+        out.reserve(key.size() + value.size() + 40);
+        out += expiresAt != 0 ? "setexat " : "s ";
+        out += key;
+        out += ' ';
+        if (expiresAt != 0) {
+            out += std::to_string(expiresAt);
+            out += ' ';
+        }
+        appendQuoted(out, value);
+        return out;
     }
 
     bool ZestDB::scripted() const {
@@ -553,78 +566,70 @@ namespace Zest {
         return result;
     }
 
-    ResultType ZestDB::set(const std::string& key, const std::string& value, uint64_t expiresAt, bool returnOld) {
+    ResultType ZestDB::set(const std::string& key, std::string value, uint64_t expiresAt, bool returnOld) {
         ResultType check = this->checkWrite(key, value);
         if (check.code != ResultType::Code::Success) {
             return check;
         }
-        std::string stored = value;
-        ResultType before = this->beforeWrite(key, stored);
+        ResultType before = this->beforeWrite(key, value);
         if (before.code != ResultType::Code::Success) {
             return before;
         }
         std::unique_lock<std::mutex> order = this->shardManager->lockWrites(key);
-        ResultType result = this->shardManager->set(key, stored, expiresAt, returnOld);
-        result = this->logWrite(key, setCommand(key, stored, expiresAt), result);
+        ResultType result = this->shardManager->set(key, value, expiresAt, returnOld);
+        result = this->logWrite(key, setCommand(key, value, expiresAt), result);
         order.unlock();
-        return this->afterWrite(TriggerEvent::Set, key, stored, result);
+        return this->afterWrite(TriggerEvent::Set, key, value, result);
     }
 
-    ResultType ZestDB::replace(const std::string& key, const std::string& value) {
+    ResultType ZestDB::replace(const std::string& key, std::string value) {
         ResultType check = this->checkWrite(key, value);
         if (check.code != ResultType::Code::Success) {
             return check;
         }
-        std::string stored = value;
-        ResultType before = this->beforeWrite(key, stored);
+        ResultType before = this->beforeWrite(key, value);
         if (before.code != ResultType::Code::Success) {
             return before;
         }
         uint64_t expiresAt = 0;
         std::unique_lock<std::mutex> order = this->shardManager->lockWrites(key);
-        ResultType result = this->shardManager->replace(key, stored, expiresAt);
-        result = this->logWrite(key, setCommand(key, stored, expiresAt), result);
+        ResultType result = this->shardManager->replace(key, value, expiresAt);
+        result = this->logWrite(key, setCommand(key, value, expiresAt), result);
         order.unlock();
-        return this->afterWrite(TriggerEvent::Set, key, stored, result);
+        return this->afterWrite(TriggerEvent::Set, key, value, result);
     }
 
-    ResultType ZestDB::setnx(const std::string& key, const std::string& value, uint64_t expiresAt) {
+    ResultType ZestDB::setnx(const std::string& key, std::string value, uint64_t expiresAt) {
         ResultType check = this->checkWrite(key, value);
         if (check.code != ResultType::Code::Success) {
             return check;
         }
-        std::string stored = value;
-        ResultType before = this->beforeWrite(key, stored);
+        ResultType before = this->beforeWrite(key, value);
         if (before.code != ResultType::Code::Success) {
             return before;
         }
         std::unique_lock<std::mutex> order = this->shardManager->lockWrites(key);
-        ResultType result = this->shardManager->setnx(key, stored, expiresAt);
-        result = this->logWrite(key, setCommand(key, stored, expiresAt), result);
+        ResultType result = this->shardManager->setnx(key, value, expiresAt);
+        result = this->logWrite(key, setCommand(key, value, expiresAt), result);
         order.unlock();
-        return this->afterWrite(TriggerEvent::Set, key, stored, result);
+        return this->afterWrite(TriggerEvent::Set, key, value, result);
     }
 
-    ResultType ZestDB::cas(const std::string& key, const std::string& expected, const std::string& value) {
+    ResultType ZestDB::cas(const std::string& key, const std::string& expected, std::string value, const IndexEntry* readAt) {
+        ResultType check = this->checkWrite(key, value);
+        if (check.code != ResultType::Code::Success) {
+            return check;
+        }
+        ResultType before = this->beforeWrite(key, value);
+        if (before.code != ResultType::Code::Success) {
+            return before;
+        }
         uint64_t expiresAt = 0;
-        return this->casBy(key, expected, value, expiresAt);
-    }
-
-    ResultType ZestDB::casBy(const std::string& key, const std::string& expected, const std::string& value, uint64_t& expiresAt) {
-        ResultType check = this->checkWrite(key, value);
-        if (check.code != ResultType::Code::Success) {
-            return check;
-        }
-        std::string stored = value;
-        ResultType before = this->beforeWrite(key, stored);
-        if (before.code != ResultType::Code::Success) {
-            return before;
-        }
         std::unique_lock<std::mutex> order = this->shardManager->lockWrites(key);
-        ResultType result = this->shardManager->cas(key, expected, stored, expiresAt);
-        result = this->logWrite(key, setCommand(key, stored, expiresAt), result);
+        ResultType result = this->shardManager->cas(key, expected, value, expiresAt, readAt);
+        result = this->logWrite(key, setCommand(key, value, expiresAt), result);
         order.unlock();
-        return this->afterWrite(TriggerEvent::Set, key, stored, result);
+        return this->afterWrite(TriggerEvent::Set, key, value, result);
     }
 
     ResultType ZestDB::setTTL(const std::string& key, uint64_t expiresAt) {

@@ -32,7 +32,8 @@ namespace Zest {
         /// With `returnOld`, `response` holds the value it replaced, empty if there was none.
         ResultType set(const std::string& key, const std::string& value, uint64_t expiresAt = 0, bool returnOld = false);
         /// Value of `key` without adding it to the cache, for the bulk reads, which would evict the keys read often.
-        ResultType peek(const std::string& key);
+        /// `readAt` receives where the value is stored, unless it came from the cache.
+        ResultType peek(const std::string& key, IndexEntry* readAt = nullptr);
         /// Appends a tombstone for `key`. KeyNotFound if it does not exist.
         /// With `expected`, deletes it only if its value equals it; ValueMismatch otherwise.
         /// With `returnOld`, `response` holds the deleted value.
@@ -60,7 +61,8 @@ namespace Zest {
         /// KeyNotFound if the key does not exist (it is never created). Used by setby, which must not touch the TTL.
         ResultType replace(const std::string& key, const std::string& value, uint64_t& expiresAt);
         /// Replaces the value of `key` only if it equals `expected`; ValueMismatch otherwise. The expiry date is kept and returned in `expiresAt`.
-        ResultType cas(const std::string& key, const std::string& expected, const std::string& value, uint64_t& expiresAt);
+        /// `readAt`: where peek() read `expected`; if the value is still there, it is not read again.
+        ResultType cas(const std::string& key, const std::string& expected, const std::string& value, uint64_t& expiresAt, const IndexEntry* readAt = nullptr);
 
         /// `"true"` or `"false"` as the response, from the index only (no value is read).
         ResultType exists(const std::string& key);
@@ -131,7 +133,7 @@ namespace Zest {
         }
 
         /// Reads a value from the cache or the disk, and its expiry date; the caller holds `readMtx`.
-        ResultType readLocked(const std::string& key, uint64_t& expiresAt);
+        ResultType readLocked(const std::string& key, uint64_t& expiresAt, IndexEntry* readAt = nullptr);
         /// True if `key` exists, from the index only; the caller holds `readMtx`.
         bool existsLocked(const std::string& key);
         /// Writes a value to the segments, where nothing points to it until applyLocked(). The segment id of the entry is

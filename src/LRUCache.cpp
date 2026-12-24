@@ -1,5 +1,6 @@
 #include "LRUCache.hpp"
 
+#include <bit>
 #include <iterator>
 
 #include "IndexManager.hpp"
@@ -29,6 +30,23 @@ namespace Zest {
 
     void LRUCache::put(const std::string& key, const std::string& value, uint64_t expiresAt) {
         std::lock_guard<std::mutex> lock(this->mtx);
+        this->store(key, value, expiresAt);
+    }
+
+    void LRUCache::offer(const std::string& key, const std::string& value, uint64_t expiresAt) {
+        std::lock_guard<std::mutex> lock(this->mtx);
+        const bool full = this->index.size() >= this->capacity || this->bytes + key.size() + value.size() > this->maxBytes;
+        if (full && !this->index.contains(key)) {
+            if (this->offered.size() < this->index.size() || this->offered.empty()) {
+                this->offered.assign(std::bit_ceil(this->index.size()) * 2, 0);
+            }
+            const uint64_t hash = std::hash<std::string_view>{}(key);
+            uint32_t& slot = this->offered[hash & (this->offered.size() - 1)];
+            if (const uint32_t mark = static_cast<uint32_t>(hash >> 32); slot != mark) {
+                slot = mark;
+                return;
+            }
+        }
         this->store(key, value, expiresAt);
     }
 

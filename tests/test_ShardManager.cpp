@@ -96,6 +96,32 @@ TEST_CASE_METHOD(ShardManagerFixture, "ShardManager delBy parallel", "[shardmana
     REQUIRE(sm.get("xyz_1").code == ResultType::Code::Success);
 }
 
+TEST_CASE_METHOD(ShardManagerFixture, "ShardManager syncWAL writes the records of every shard", "[shardmanager][wal]") {
+    settings.fsyncOnWrite = GENERATE(true, false);
+    ShardManager sm(settings, 8);
+    std::atomic<bool> ok = true;
+    std::vector<std::jthread> writers;
+    for (int t = 0; t < 4; t++) {
+        writers.emplace_back([&sm, &ok, t] {
+            for (int i = 0; i < 50; i++) {
+                if (!sm.appendToWAL(std::format("k{}-{}", t, i), "s k v") || (i % 10 == 9 && !sm.syncWAL())) {
+                    ok = false;
+                }
+            }
+        });
+    }
+    writers.clear();
+    REQUIRE(ok);
+    size_t records = 0;
+    for (const auto& shard : sm.getShards()) {
+        REQUIRE_FALSE(shard->getWAL().needsSync());
+        std::vector<WalEntry> onDisk;
+        REQUIRE(WAL::read(testDir / "shards" / std::to_string(shard->getShardId()) / "WAL", onDisk));
+        records += onDisk.size();
+    }
+    REQUIRE(records == 200);
+}
+
 TEST_CASE_METHOD(ShardManagerFixture, "ShardManager flush", "[shardmanager]") {
     ShardManager sm(settings, 4);
     sm.set("key1", "val1");

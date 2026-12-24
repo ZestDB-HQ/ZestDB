@@ -14,6 +14,7 @@ namespace Zest {
 
     namespace {
         constexpr std::string_view WAL_MAGIC("ZWAL\x01", 5); // file header: format name and version
+        constexpr size_t MAX_KEPT_RECORD = 65536;            // a larger buffer is freed: there is one per shard
 
         uint32_t recordCrc(uint32_t size, std::string_view cmd, uint64_t seq) {
             uint32_t crc = crc32Of(std::string_view(reinterpret_cast<const char*>(&size), sizeof(size)));
@@ -91,10 +92,14 @@ namespace Zest {
         }
 
         const uint32_t crc = recordCrc(size, cmd, seq);
-        this->wal.write(reinterpret_cast<const char*>(&size), sizeof(size));
-        this->wal.write(reinterpret_cast<const char*>(&crc), sizeof(crc));
-        this->wal.write(cmd.c_str(), static_cast<long int>(size));
-        this->wal.write(reinterpret_cast<const char*>(&seq), sizeof(seq));
+        this->record.assign(reinterpret_cast<const char*>(&size), sizeof(size));
+        this->record.append(reinterpret_cast<const char*>(&crc), sizeof(crc));
+        this->record += cmd;
+        this->record.append(reinterpret_cast<const char*>(&seq), sizeof(seq));
+        this->wal.write(this->record.data(), static_cast<std::streamsize>(this->record.size()));
+        if (this->record.capacity() > MAX_KEPT_RECORD) {
+            this->record = std::string();
+        }
         this->dirty = true;
 
         if (!this->wal.good()) {

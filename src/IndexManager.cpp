@@ -38,8 +38,9 @@ namespace Zest {
 
         std::string encodeRecord(const IndexEntry& entry) {
             const RecordHeader header{ 0, static_cast<uint32_t>(entry.key.size()), entry.offset, entry.segmentId, entry.size, static_cast<uint8_t>(entry.isTombstone ? FLAG_TOMBSTONE : 0), entry.expiresAt, entry.valueCrc };
-            std::string out(sizeof(header), '\0');
-            std::memcpy(out.data(), &header, sizeof(header));
+            std::string out;
+            out.reserve(sizeof(header) + entry.key.size());
+            out.append(reinterpret_cast<const char*>(&header), sizeof(header));
             out += entry.key;
             const uint32_t crc = crc32Of(std::string_view(out).substr(sizeof(header.crc)));
             std::memcpy(out.data(), &crc, sizeof(crc));

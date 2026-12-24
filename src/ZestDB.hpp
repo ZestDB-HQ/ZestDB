@@ -102,7 +102,7 @@ namespace Zest {
         ResultType jset(const std::string& key, std::string_view pointer, const std::string* value);
         /// Stores `value` (expiry date in ms, 0 for none), with validation, triggers and WAL.
         /// With `returnOld`, `response` holds the value it replaced, empty if there was none.
-        ResultType set(const std::string& key, const std::string& value, uint64_t expiresAt = 0, bool returnOld = false);
+        ResultType set(const std::string& key, std::string value, uint64_t expiresAt = 0, bool returnOld = false);
         /// Deletes `key`, with the `del` triggers and WAL. With `expected`, only if its value equals it; ValueMismatch otherwise.
         /// With `returnOld`, `response` holds the deleted value.
         ResultType del(const std::string& key, const std::string* expected = nullptr, bool returnOld = false);
@@ -127,9 +127,10 @@ namespace Zest {
         /// Adds `delta` to an integer value (a missing key counts as 0); the new value is the response. Runs the `after` triggers only.
         ResultType incr(const std::string& key, int64_t delta);
         /// Stores `value` (expiry date in ms, 0 for none) only if `key` does not exist; KeyExists otherwise.
-        ResultType setnx(const std::string& key, const std::string& value, uint64_t expiresAt = 0);
+        ResultType setnx(const std::string& key, std::string value, uint64_t expiresAt = 0);
         /// Replaces the value only if it equals `expected`; ValueMismatch otherwise. The expiry date is kept.
-        ResultType cas(const std::string& key, const std::string& expected, const std::string& value);
+        /// `readAt`: see Shard::cas().
+        ResultType cas(const std::string& key, const std::string& expected, std::string value, const IndexEntry* readAt = nullptr);
 
         /// Replaces the data with an archive of ArchiveStoragePath (a file name, not a path). The archive is extracted
         /// first; commands are blocked only while the shards are swapped. The previous data is kept if anything fails.
@@ -397,11 +398,9 @@ namespace Zest {
         /// delBy with an explicit choice, like setBy.
         ResultType delBy(ValidationRule& valid, bool perRow);
         /// One row of setBy when triggers are loaded: set() for an existing key, keeping its expiry date (also logged).
-        ResultType replace(const std::string& key, const std::string& value);
+        ResultType replace(const std::string& key, std::string value);
         /// incr that also returns the key's expiry date, needed to log the new value with it.
         ResultType incrBy(const std::string& key, int64_t delta, uint64_t& expiresAt);
-        /// cas that also returns the key's expiry date, needed to log the new value with it.
-        ResultType casBy(const std::string& key, const std::string& expected, const std::string& value, uint64_t& expiresAt);
         /// Checks a write: read-only mode, key and value sizes, empty value, jsonOnly. Most checks are skipped during the
         /// WAL replay, so a stricter configuration does not drop data that was accepted before.
         ResultType checkWrite(const std::string& key, const std::string& value) const;

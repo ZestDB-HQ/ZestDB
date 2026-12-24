@@ -23,7 +23,8 @@ namespace Zest {
         : settings(baseSettings),
           flushingPath(baseSettings.DbPath / "shards" / "flushing"),
           numShards(numShardsCount),
-          threadPool(std::make_unique<ThreadPool>(std::thread::hardware_concurrency() > 0 ? std::thread::hardware_concurrency() : 8)) {
+          threadPool(std::make_unique<ThreadPool>(std::thread::hardware_concurrency() > 0 ? std::thread::hardware_concurrency() : 8)),
+          syncPool(static_cast<size_t>(numShardsCount)) {
         for (int i = 0; i < this->numShards; ++i) {
             this->shards.push_back(std::make_unique<Shard>(baseSettings, i));
         }
@@ -43,8 +44,8 @@ namespace Zest {
         return this->shards[static_cast<size_t>(shardId)]->get(key);
     }
 
-    ResultType ShardManager::peek(const std::string& key) {
-        return this->shards[static_cast<size_t>(this->getShardId(key))]->peek(key);
+    ResultType ShardManager::peek(const std::string& key, IndexEntry* readAt) {
+        return this->shards[static_cast<size_t>(this->getShardId(key))]->peek(key, readAt);
     }
 
     ResultType ShardManager::set(const std::string& key, const std::string& value, uint64_t expiresAt, bool returnOld) {
@@ -62,9 +63,9 @@ namespace Zest {
         return this->shards[static_cast<size_t>(shardId)]->replace(key, value, expiresAt);
     }
 
-    ResultType ShardManager::cas(const std::string& key, const std::string& expected, const std::string& value, uint64_t& expiresAt) {
+    ResultType ShardManager::cas(const std::string& key, const std::string& expected, const std::string& value, uint64_t& expiresAt, const IndexEntry* readAt) {
         int shardId = this->getShardId(key);
-        return this->shards[static_cast<size_t>(shardId)]->cas(key, expected, value, expiresAt);
+        return this->shards[static_cast<size_t>(shardId)]->cas(key, expected, value, expiresAt, readAt);
     }
 
     ResultType ShardManager::setTTL(const std::string& key, uint64_t expiresAt) {
@@ -483,9 +484,25 @@ namespace Zest {
     }
 
     bool ShardManager::syncWAL() {
+        std::vector<std::future<bool>> others;
+        WAL* first = nullptr;
         bool ok = true;
         for (auto& shard : this->shards) {
-            ok = shard->getWAL().sync() && ok;
+            WAL* wal = &shard->getWAL();
+            if (!wal->needsSync()) {
+                continue;
+            }
+            if (!this->settings.fsyncOnWrite) {
+                ok = wal->sync() && ok;
+            } else if (!first) {
+                first = wal;
+            } else {
+                others.push_back(this->syncPool.enqueue([wal]() { return wal->sync(); }));
+            }
+        }
+        ok = (!first || first->sync()) && ok; // here, so that a write to one shard needs no other thread
+        for (auto& other : others) {
+            ok = other.get() && ok;
         }
         return ok;
     }

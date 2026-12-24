@@ -380,6 +380,47 @@ TEST_CASE_METHOD(ShardFixture, "Shard writes do not fill the cache, reads do, an
     REQUIRE(misses() == 2);
 }
 
+TEST_CASE_METHOD(ShardFixture, "Shard full cache takes a new key at its second read", "[shard][lru]") {
+    settings.CacheSize = 2;
+    Shard shard(settings, 0);
+    auto missed = [&shard](const std::string& key) {
+        auto misses = [&shard] { return shard.getPerfMonitoring().getPerformances()["get"]["nbCacheMisses"].get<unsigned int>(); };
+        const unsigned int before = misses();
+        REQUIRE(shard.get(key).response == "v" + key);
+        return misses() > before;
+    };
+    for (const std::string key : { "a", "b", "c" }) {
+        shard.set(key, "v" + key);
+    }
+    REQUIRE(missed("a"));
+    REQUIRE(missed("b"));
+    REQUIRE_FALSE(missed("a")); // cached at the first read while there is room
+    REQUIRE(missed("c"));
+    REQUIRE_FALSE(missed("b")); // `c` did not evict it
+    REQUIRE(missed("c"));
+    REQUIRE_FALSE(missed("c"));
+    REQUIRE(missed("a")); // evicted by `c`
+}
+
+TEST_CASE_METHOD(ShardFixture, "Shard cas with the place of the value read before", "[shard][cas]") {
+    settings.CacheSize = 0;
+    Shard shard(settings, 0);
+    shard.set("k", "v1", nowMs() + 100000);
+    IndexEntry readAt{};
+    REQUIRE(shard.peek("k", &readAt).response == "v1");
+
+    uint64_t expiresAt = 0;
+    REQUIRE(shard.cas("k", "v1", "v2", expiresAt, &readAt).code == ResultType::Code::Success);
+    REQUIRE(expiresAt > nowMs());
+    REQUIRE(shard.cas("k", "v1", "v3", expiresAt, &readAt).code == ResultType::Code::ValueMismatch); // written since
+    REQUIRE(shard.peek("k").response == "v2");
+    shard.set("k", "v1");
+    REQUIRE(shard.cas("k", "v1", "v3", expiresAt, &readAt).code == ResultType::Code::Success); // same value elsewhere
+    REQUIRE(shard.peek("k", &readAt).response == "v3");
+    shard.del("k");
+    REQUIRE(shard.cas("k", "v3", "v4", expiresAt, &readAt).code == ResultType::Code::KeyNotFound);
+}
+
 TEST_CASE_METHOD(ShardFixture, "Shard reloadSettings resizes the cache, 0 disables it", "[shard]") {
     Shard shard(settings, 0);
     shard.set("key1", "value1");

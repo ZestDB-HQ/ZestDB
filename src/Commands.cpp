@@ -536,7 +536,7 @@ namespace Zest {
         } else if (!readLastValue(sv, words[2], value)) {
             result.code = ResultType::Code::InvalidValueFormat;
         } else {
-            result = this->set(std::string(words[1]), value, 0, c.name == "getset");
+            result = this->set(std::string(words[1]), std::move(value), 0, c.name == "getset");
         }
         return result;
     }
@@ -557,7 +557,7 @@ namespace Zest {
         } else if (!readLastValue(sv, words[3], value)) {
             result.code = ResultType::Code::InvalidValueFormat;
         } else {
-            result = this->set(std::string(words[1]), value, ttl);
+            result = this->set(std::string(words[1]), std::move(value), ttl);
         }
         return result;
     }
@@ -620,7 +620,7 @@ namespace Zest {
             } else if (hasOption && !parseTTL(words.back(), true, ttl)) {
                 result.code = ResultType::Code::InvalidTtl;
             } else {
-                result = this->setnx(std::string(words[1]), value, ttl);
+                result = this->setnx(std::string(words[1]), std::move(value), ttl);
             }
         }
         return result;
@@ -757,7 +757,7 @@ namespace Zest {
         } else if (!expectedOk || !readQuoted(sv, valuePos, value) || !onlySpacesFrom(sv, valuePos)) {
             result.code = ResultType::Code::InvalidValueFormat;
         } else {
-            result = this->cas(std::string(words[1]), expected, value);
+            result = this->cas(std::string(words[1]), expected, std::move(value));
         }
         return result;
     }

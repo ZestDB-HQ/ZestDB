@@ -784,8 +784,16 @@ namespace Zest {
         return this->shardManager->getBy(valid);
     }
 
+    /// Counts one row of setby / delby in `result`, which keeps the code of a row that did not reach the disk.
+    static void addRow(ResultType& result, ResultType::Code row) {
+        result.affectedRows += row == ResultType::Code::Success;
+        if (row == ResultType::Code::WriteFailed || row == ResultType::Code::WalWriteFailed) {
+            result.code = row;
+        }
+    }
+
     ResultType ZestDB::setBy(ValidationRule& valid, const std::string& value) {
-        return this->setBy(valid, value, this->logsRows());
+        return this->setBy(valid, value, valid.limit != UINT_MAX || this->logsRows());
     }
 
     ResultType ZestDB::setBy(ValidationRule& valid, const std::string& value, bool perRow) {
@@ -813,15 +821,15 @@ namespace Zest {
         if (!perRow) {
             return this->shardManager->setBy(valid, value);
         }
-        long long updated = 0;
+        ResultType result = { ResultType::Code::Success };
         for (const std::string& key : this->shardManager->firstMatchingKeys(valid)) {
-            updated += this->replace(key, value).code == ResultType::Code::Success;
+            addRow(result, this->replace(key, value).code);
         }
-        return { ResultType::Code::Success, "", updated };
+        return result;
     }
 
     ResultType ZestDB::delBy(ValidationRule& valid) {
-        return this->delBy(valid, this->logsRows());
+        return this->delBy(valid, valid.limit != UINT_MAX || this->logsRows());
     }
 
     ResultType ZestDB::delBy(ValidationRule& valid, bool perRow) {
@@ -833,11 +841,11 @@ namespace Zest {
         if (!perRow) {
             return this->shardManager->delBy(valid);
         }
-        long long deleted = 0;
+        ResultType result = { ResultType::Code::Success };
         for (const std::string& key : this->shardManager->firstMatchingKeys(valid)) {
-            deleted += this->del(key).code == ResultType::Code::Success;
+            addRow(result, this->del(key).code);
         }
-        return { ResultType::Code::Success, "", deleted };
+        return result;
     }
 
     ResultType ZestDB::incr(const std::string& key, int64_t delta) {
@@ -926,6 +934,9 @@ namespace Zest {
         this->replaying.store(true);
         this->shardManager->replayAllWAL([this](const std::string& cmd) {
             auto resp = this->execCmd(cmd);
+            if (resp.code == ResultType::Code::WriteFailed) { // going on would delete the only copy of a confirmed write
+                throw std::runtime_error("the WAL cannot be replayed, a value could not be written (disk full?). Nothing is lost: free some space, then start again");
+            }
             if (resp.code != ResultType::Code::Success) {
                 ZestLog(LogLevel::Warning, std::format("WAL replay: '{}' failed with code {}", cmd, static_cast<int>(resp.code)));
             }

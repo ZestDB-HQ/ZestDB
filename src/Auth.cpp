@@ -127,9 +127,13 @@ namespace Zest {
 
     void ZestDB::recordAuthResult(const std::string& username, const std::string& ip, bool success) {
         const std::pair key(username, lockoutAddress(ip));
+        const bool known = this->roleOf(username).has_value(); // only those are kept: anyone can send any name, of any size
         std::lock_guard<std::mutex> lock(this->authFailuresMtx);
         if (success) {
             this->authFailures.erase(key);
+            return;
+        }
+        if (!known) {
             return;
         }
 

@@ -194,7 +194,7 @@ delif lock:report "worker-1"           # releases it only if it is still ours
 - `sw` - key starts with the pattern.
 - `ct` - key contains the pattern.
 - `ew` - key ends with the pattern.
-- `lim <n>` - global cap on the number of matched/affected entries, enforced across all shards: the `n` smallest keys.
+- `lim <n>` - global cap on the number of matched/affected entries, enforced across all shards: the `n` smallest keys. `setby` and `delby` then change and log the keys one by one, so another client can see the state in between.
 
 Bulk operations are executed in parallel across shards and the results are merged.
 

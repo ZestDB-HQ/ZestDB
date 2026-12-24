@@ -2569,3 +2569,76 @@ TEST_CASE("ZestDB refuses a replica outside allowedReplicas, and replication fro
         REQUIRE(std::chrono::steady_clock::now() - start < std::chrono::seconds(4)); // the connection in progress does not hold the stop
     }
 }
+
+/// The WAL files of `db`, with what they hold, as a crash would leave them.
+static std::vector<std::pair<fs::path, std::string>> readWals(const fs::path& db) {
+    std::vector<std::pair<fs::path, std::string>> wals;
+    for (const auto& entry : fs::recursive_directory_iterator(db)) {
+        if (entry.path().filename() == "WAL") {
+            std::ifstream in(entry.path(), std::ios::binary);
+            wals.emplace_back(entry.path(), std::string(std::istreambuf_iterator<char>(in), {}));
+        }
+    }
+    return wals;
+}
+
+static void writeWals(const std::vector<std::pair<fs::path, std::string>>& wals) {
+    for (const auto& [path, bytes] : wals) {
+        std::ofstream(path, std::ios::binary | std::ios::trunc) << bytes;
+    }
+}
+
+TEST_CASE("setby and delby with a lim change no other key when they are replayed", "[commands][wal]") {
+    TempDbDir tmp("zestdb_test_lim_replay", "", testPort());
+    std::vector<std::pair<fs::path, std::string>> wals;
+    {
+        ZestDB db;
+        for (int i = 0; i < 10; i++) {
+            db.execCmd(std::format("s k{} \"old\"", i));
+        }
+        db.execCmd("f");
+        REQUIRE(db.execCmd("delby sw k lim 3").affectedRows == 3);
+        REQUIRE(db.execCmd("setby sw k \"new\"LIM 2").affectedRows == 2); // k3 and k4
+        REQUIRE(db.execCmd("d k3").code == ResultType::Code::Success);
+        wals = readWals(tmp.dir / "db");
+    }
+    writeWals(wals); // a crash after the index reached the disk, before the WAL was deleted
+    ZestDB db;
+    REQUIRE(db.execCmd("keys").response == R"(["k4","k5","k6","k7","k8","k9"])");
+    REQUIRE(db.execCmd("g k4").response == "new");
+    REQUIRE(db.execCmd("g k5").response == "old");
+}
+
+TEST_CASE("The server refuses to start rather than lose the writes it cannot replay", "[commands][wal]") {
+    TempDbDir tmp("zestdb_test_replay_full", "", testPort());
+    const std::string config = std::format("DbPath: {}\nMaxKeySize: 255\nDBPort: {}\nWebPort: {}\nArchiveStoragePath: {}\nAutoArchiveSaving: false\n", (tmp.dir / "db").string(), testPort(), testPort() + 1, (tmp.dir / "archive").string());
+    const auto [set, replayed] = GENERATE(table<std::string, std::string>({ { "s k{} \"{}\"", "" }, { "s k{} \"a\"", "setby sw k \"{}\"" } }));
+    const std::string value(2000, 'v');
+    std::vector<std::pair<fs::path, std::string>> wals;
+    {
+        ZestDB db;
+        for (int i = 0; i < 20; i++) {
+            REQUIRE(db.execCmd(std::vformat(set, std::make_format_args(i, value))).code == ResultType::Code::Success);
+        }
+        if (!replayed.empty()) {
+            REQUIRE(db.execCmd(std::vformat(replayed, std::make_format_args(value))).affectedRows == 20);
+        }
+        wals = readWals(tmp.dir / "db");
+    }
+    fs::remove_all(tmp.dir / "db" / "shards");
+    for (const auto& [path, bytes] : wals) {
+        fs::create_directories(path.parent_path());
+    }
+    writeWals(wals);
+
+    // Segments too small for the values: every write fails, as on a full disk
+    tmp.writeConfig(config + "SegSize: 1000\nMaxValueSize: 100\n");
+    REQUIRE_THROWS_WITH(ZestDB(), Catch::Matchers::ContainsSubstring("cannot be replayed"));
+    REQUIRE_THROWS_WITH(ZestDB(), Catch::Matchers::ContainsSubstring("cannot be replayed"));
+
+    tmp.writeConfig(config);
+    ZestDB db;
+    for (int i = 0; i < 20; i++) {
+        REQUIRE(db.execCmd(std::format("g k{}", i)).response == value);
+    }
+}

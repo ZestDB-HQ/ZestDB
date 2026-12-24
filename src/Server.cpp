@@ -237,7 +237,7 @@ namespace Zest {
                         cmd_size = ntohl(cmd_size);
                         offset += 4;
 
-                        if (offset + cmd_size > payload_size) {
+                        if (cmd_size > payload_size - offset) {
                             final_result += (final_result.empty() ? "" : "\r\n\r\n") + ZestDB::responseToJson({ ResultType::Code::MalformedBatch });
                             break;
                         }

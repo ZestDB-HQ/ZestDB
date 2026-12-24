@@ -384,7 +384,7 @@ namespace Zest {
         /// True while the WAL is replayed or a replicated write runs: the values were checked when first written.
         bool unchecked() const;
         /// True when setby / delby must log each key they touch, not the command: for the triggers, for the replicas, or for
-        /// a user limited to a prefix (replayed as is, the command would touch every key).
+        /// a user limited to a prefix (replayed as is, the command would touch every key). With a `lim`, they always do.
         bool logsRows() const;
         /// Runs the `before set` triggers on `value` (which they may change), then checks the new value again.
         ResultType beforeWrite(const std::string& key, std::string& value);

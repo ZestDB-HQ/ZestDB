@@ -53,7 +53,7 @@ namespace Zest {
         /// With a limit, the `limit` smallest matching keys, sorted.
         ResultType getBy(ValidationRule& valid);
         /// Without a limit, runs setBy on every shard in parallel. With a limit, writes the `limit` smallest matching keys,
-        /// so replaying the same command from the WAL picks the same keys.
+        /// so replaying the same command from the WAL of an earlier version picks the same keys.
         ResultType setBy(ValidationRule& valid, const std::string& value);
         /// Like setBy: parallel without a limit, the `limit` smallest matching keys with one.
         ResultType delBy(ValidationRule& valid);
@@ -80,6 +80,7 @@ namespace Zest {
         /// Blocks the compaction of every shard for as long as the returned locks live (used while an archive copies the files).
         std::vector<std::shared_lock<std::shared_mutex>> pauseCompaction();
         /// Reads the WAL of every shard, with those that an unfinished flush left, replays all the records through `execCmdFunc` in sequence order, then flushes.
+        /// If `execCmdFunc` throws, the WALs stay as they are, for the next start.
         void replayAllWAL(const std::function<std::string(const std::string&)>& execCmdFunc);
         /// `stored` is the result of a read: Success if its value equals `expected`, KeyNotFound or ValueMismatch
         /// otherwise. With a null `expected`, Success if the key does not exist, KeyExists otherwise.
@@ -113,6 +114,7 @@ namespace Zest {
         int getShardId(const std::string& key) const;
 
         Settings settings;
+        bool keepWAL = false;               // the replay did not end: the WALs still hold writes that no shard has
         std::filesystem::path flushingPath; // where flush() moves the WALs, in a folder named after the next sequence number
         std::mutex flushMtx;                // held by a whole flush()
         int numShards;

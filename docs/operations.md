@@ -20,6 +20,8 @@ The process also starts the HTTP monitoring server and an interactive REPL. Type
 
 A client that loses its connection without a reply cannot know whether its last request was applied. The writes of a request that ran are in the WAL either way, so retry it only if it is safe to apply twice.
 
+After a crash, the server needs free disk space to replay the WAL. If the disk is full, it logs `the WAL cannot be replayed` and does not start. The WAL is kept: free some space, then start it again.
+
 ## Connections
 
 `clients` (admin role) lists the open connections, and `clients kill <id>` closes one:

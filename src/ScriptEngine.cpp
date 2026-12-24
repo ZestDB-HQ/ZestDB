@@ -401,6 +401,31 @@ namespace Zest {
         return this->anyTrigger.load(std::memory_order_relaxed);
     }
 
+    /// Calls `fn` with `args`, which are copied into Lua inside the protected call: too many or too large, they fail the call.
+    /// sol2 would copy them before it, where a Lua error ends the server.
+    static sol::protected_function_result callWith(const sol::protected_function& fn, const std::vector<std::string_view>& args) {
+        lua_State* L = fn.lua_state();
+        const int handler = lua_gettop(L) + 1;
+        lua_pushcfunction(L, &sol::default_traceback_error_handler);
+        lua_pushcfunction(L, [](lua_State* state) {
+            const auto& values = *static_cast<const std::vector<std::string_view>*>(lua_touserdata(state, 2));
+            lua_settop(state, 1);
+            const int count = static_cast<int>(std::min<size_t>(values.size(), INT_MAX));
+            luaL_checkstack(state, count, "too many arguments");
+            for (const std::string_view value : values) {
+                lua_pushlstring(state, value.data(), value.size());
+            }
+            lua_call(state, count, LUA_MULTRET);
+            return lua_gettop(state);
+        });
+        fn.push(L);
+        lua_pushlightuserdata(L, const_cast<std::vector<std::string_view>*>(&args));
+        const int status = lua_pcall(L, 2, LUA_MULTRET, handler);
+        lua_remove(L, handler);
+        const int returned = lua_gettop(L) - handler + 1;
+        return { L, handler, returned, returned, static_cast<sol::call_status>(status) };
+    }
+
     ResultType ScriptEngine::before(TriggerEvent event, const std::string& key, std::string& value) {
         if (!this->hasTriggers()) {
             return { ResultType::Code::Success };
@@ -422,13 +447,13 @@ namespace Zest {
                 return { ResultType::Code::ScriptError, std::format("trigger {} is not loaded", name) };
             }
             if (event == TriggerEvent::Del) {
-                sol::protected_function_result result = it->second(key);
+                sol::protected_function_result result = callWith(it->second, { key });
                 if (!result.valid()) {
                     return failure(result, ResultType::Code::TriggerRejected, name);
                 }
                 continue;
             }
-            sol::protected_function_result result = it->second(key, value);
+            sol::protected_function_result result = callWith(it->second, { key, value });
             if (!result.valid()) {
                 return failure(result, ResultType::Code::TriggerRejected, name);
             }
@@ -460,7 +485,7 @@ namespace Zest {
             if (it == ctx.triggers.end()) {
                 return { ResultType::Code::ScriptError, std::format("trigger {} is not loaded", name) };
             }
-            sol::protected_function_result result = event == TriggerEvent::Set ? it->second(key, value) : it->second(key);
+            sol::protected_function_result result = event == TriggerEvent::Set ? callWith(it->second, { key, value }) : callWith(it->second, { key });
             if (!result.valid()) {
                 return failure(result, ResultType::Code::ScriptError, name);
             }
@@ -479,7 +504,7 @@ namespace Zest {
         if (!scope.ok) {
             return { ResultType::Code::ScriptLimitExceeded, std::format("{}: scripts nested more than {} levels", LIMIT_MARK, MAX_DEPTH) };
         }
-        sol::protected_function_result result = it->second(sol::as_args(args));
+        sol::protected_function_result result = callWith(it->second, { args.begin(), args.end() });
         if (!result.valid()) {
             return failure(result, ResultType::Code::ScriptError, name);
         }

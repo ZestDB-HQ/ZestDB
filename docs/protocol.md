@@ -33,7 +33,7 @@ Authorization: <username>.<sha256(username+password)>
 ```
 The server replies with `{"code":0,...}` on success; on failure it replies with code `300` and closes the connection. Any other command sent before authentication gets the same answer: code `300`, then the connection is closed. With no user in `config.yaml`, no client can authenticate. Each user has a role, checked on every command (see [users and roles](configuration.md#users-and-roles)). Deleting a user, or changing its password or its key prefix (`user del`, `user passwd`, `user prefix`, or a `reload`), closes its open connections: an idle one at once, a busy one after its current command. If the user is gone or its password changed, the rest of the batch is answered with code `302`.
 
-A user is locked out for 60 seconds after 5 failed authentications in a row from the same address. The lock only holds for that user from that address: someone who knows a user name cannot lock its owner out, unless they share an address.
+A user is locked out for 60 seconds after 5 failed authentications in a row from the same address. The lock only holds for that user from that address: someone who knows a user name cannot lock its owner out, unless they share an address. Failures for a user name that does not exist are not counted.
 
 - IPv6 addresses are counted by `/64` network, since a client can usually take any address of its own.
 - Behind a proxy or a NAT (ngrok, some Docker setups), every client comes from the same address, so they share the lock.

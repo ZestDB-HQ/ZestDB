@@ -1538,3 +1538,20 @@ TEST_CASE_METHOD(ScriptFixture, "setby keeps the TTL when it goes key by key for
     REQUIRE(db->execCmd("g t:1").response == "B");
     REQUIRE(std::stoi(db->execCmd("ttl t:1").response) > 0);
 }
+
+TEST_CASE_METHOD(ScriptFixture, "too many or too large arguments fail the call, not the server", "[scripts][sandbox]") {
+    REQUIRE(load("count", R"lua(
+        zest.register_function("count", function(...) return select("#", ...) end)
+        zest.register_trigger{ name = "t", phase = "before", event = "set", mode = "sw", pattern = "big:", fn = function(key, value) return value end }
+    )lua")
+                .code == ResultType::Code::Success);
+
+    std::string many = "call count";
+    for (int i = 0; i < 1'100'000; i++) {
+        many += " \"\"";
+    }
+    REQUIRE(db->execCmd(many).code == ResultType::Code::ScriptError);
+    REQUIRE(db->execCmd(std::format("call count \"{}\"", std::string(70 << 20, 'x'))).code == ResultType::Code::ScriptLimitExceeded);
+    REQUIRE(db->execCmd(R"(call count "a" "b")").response == "2");
+    REQUIRE(db->execCmd(R"(s big:1 "v")").code == ResultType::Code::Success);
+}

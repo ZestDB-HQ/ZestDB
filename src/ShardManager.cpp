@@ -155,15 +155,19 @@ namespace Zest {
     }
 
     ResultType ShardManager::setBy(ValidationRule& valid, const std::string& value) {
-        // With a limit, the parallel path would pick whichever keys each shard scans first, which differs from run to run.
-        // The WAL logs this command as is, so the replay must touch the same keys: take the `limit` smallest ones.
+        // With a limit, the parallel path would pick whichever keys each shard scans first, which differs from run to run:
+        // take the `limit` smallest ones
         if (valid.limit != UINT_MAX) {
-            long long updated = 0;
+            ResultType result = { ResultType::Code::Success };
             for (const auto& key : this->firstMatchingKeys(valid)) {
                 uint64_t expiresAt = 0;
-                updated += this->replace(key, value, expiresAt).code == ResultType::Code::Success;
+                const ResultType::Code row = this->replace(key, value, expiresAt).code;
+                result.affectedRows += row == ResultType::Code::Success;
+                if (row == ResultType::Code::WriteFailed) {
+                    result.code = row;
+                }
             }
-            return { ResultType::Code::Success, "", updated };
+            return result;
         }
 
         std::atomic<unsigned int> globalCount(0);
@@ -178,17 +182,19 @@ namespace Zest {
         }
 
         long long totalUpdated = 0;
+        ResultType::Code code = ResultType::Code::Success;
         for (auto& f : futures) {
-            ResultType r = f.get();
-            if (r.code == ResultType::Code::Success) {
-                totalUpdated += r.affectedRows;
+            const ResultType r = f.get();
+            totalUpdated += r.affectedRows;
+            if (r.code != ResultType::Code::Success) {
+                code = r.code;
             }
         }
         valid.globalMatchCount = nullptr;
         if (valid.limit != UINT_MAX && totalUpdated > static_cast<long long>(valid.limit)) {
             totalUpdated = static_cast<long long>(valid.limit);
         }
-        return { ResultType::Code::Success, "", totalUpdated };
+        return { code, "", totalUpdated };
     }
 
     ResultType ShardManager::delBy(ValidationRule& valid) {
@@ -259,6 +265,9 @@ namespace Zest {
     }
 
     void ShardManager::flush() {
+        if (this->keepWAL) {
+            return;
+        }
         std::lock_guard<std::mutex> turn(this->flushMtx);
         this->syncWAL(); // so that little is left to sync under the locks
         bool ok = true;
@@ -474,11 +483,13 @@ namespace Zest {
             WAL::advanceSequence(allWalEntries.back().seq + 1);
         }
 
+        this->keepWAL = true;
         for (const auto& entry : allWalEntries) {
             ZestLog(LogLevel::Debug, std::format("WAL replay command: {}", entry.cmd));
             std::string result = execCmdFunc(entry.cmd);
             ZestLog(LogLevel::Debug, std::format("WAL replay result: {}", result));
         }
+        this->keepWAL = false;
 
         this->flush();
     }

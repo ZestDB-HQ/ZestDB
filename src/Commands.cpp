@@ -380,6 +380,17 @@ namespace Zest {
         return table;
     }
 
+    /// Whether a setby / delby may have a `lim <n>`, which can touch the closing quote of the value. A value that holds the
+    /// word counts too: its keys are then logged one by one for nothing, which is only slower.
+    static bool hasLimitWord(const std::vector<std::string_view>& words) {
+        for (size_t i = 3; i + 1 < words.size(); i++) {
+            if (words[i].size() >= 3 && toLowerStr(words[i].substr(words[i].size() - 3)) == "lim") {
+                return true;
+            }
+        }
+        return false;
+    }
+
     std::string ZestDB::logEntry(const Command& c, const std::string& user, const std::string& ip, ResultType::Code code, std::optional<double> ms) {
         const std::vector<std::string_view>& words = c.words;
         const std::string sub = words.size() > 1 ? toLowerStr(words[1]) : "";
@@ -463,7 +474,9 @@ namespace Zest {
         // Without triggers or replicas, setby / delby are logged as one record: no other write may come between them
         // and it. Otherwise each key they touch is logged on its own (cmd.rowsLogged).
         const bool setOrDelBy = cmd.name == "sb" || cmd.name == "db";
-        bool loggedAsOne = setOrDelBy && !this->logsRows();
+        // With a `lim` too: replayed after a crash, the command would pick the keys that follow those already changed
+        const bool limited = !this->replaying.load() && hasLimitWord(cmd.words);
+        bool loggedAsOne = setOrDelBy && !limited && !this->logsRows();
         std::vector<std::unique_lock<std::mutex>> order;
         if (loggedAsOne) {
             order = this->shardManager->lockAllWrites();

@@ -532,6 +532,7 @@ namespace Zest {
         std::vector<IndexEntry> entries = this->indexManager->findMatching(valid);
 
         int matchCount = 0;
+        ResultType::Code code = ResultType::Code::Success;
 
         for (const IndexEntry& entry : entries) {
             if (entry.isTombstone || entry.segmentId == INVALID_SEGMENT_ID) {
@@ -553,6 +554,7 @@ namespace Zest {
                 ZestLog(LogLevel::Error, std::format("Shard::setBy - FAILED to write for key: "
                                                      "{} - segment full",
                                                      entry.key));
+                code = ResultType::Code::WriteFailed;
                 continue;
             }
 
@@ -570,7 +572,7 @@ namespace Zest {
         double latency = std::chrono::duration<double, std::milli>(end - start).count();
         this->perfMonitor.addSetByStats(false, latency);
 
-        return { ResultType::Code::Success, "", matchCount };
+        return { code, "", matchCount };
     }
 
     ResultType Shard::delBy(ValidationRule& valid) {

@@ -115,7 +115,7 @@ Some behaviours to know:
 
 - **When several triggers match a write**, they run in the order they were registered. Each `before` trigger receives the value returned by the previous one.
 - **The value a `before` trigger returns is checked again** like any value: it must not be empty, must fit in `MaxValueSize`, and must be valid JSON when `jsonOnly` is enabled.
-- **`setby` / `delby` write and log each key on its own while a trigger is loaded**, which is slower than one operation for all of them. They also do so once a replica or an observer has connected, and for a user limited to a key prefix.
+- **`setby` / `delby` write and log each key on its own while a trigger is loaded**, which is slower than one operation for all of them. They also do so once a replica or an observer has connected, for a user limited to a key prefix, and with a `lim`.
 - **A trigger without `mode` and `pattern`** runs Lua on every write of its event.
 - **Each write made by a trigger is logged in the WAL** as its own effect. When the WAL is replayed after a crash, the triggers are not run again.
 - **An `after` trigger cannot undo the write.** If it fails, the command returns its error, but the write stays.
@@ -127,8 +127,8 @@ Some behaviours to know:
 - **What scripts can use:** `string` (without `string.dump`), `table`, `math` and `utf8`, plus the base functions. They have no `io`, `os`, `package`, `require`, `debug`, `dofile`, `loadfile` or `collectgarbage`. `load` only accepts text, never bytecode.
 - **No clock:** to measure time, use a key's TTL, as [`rate_limit.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/rate_limit.lua) does.
 - **Instructions:** each command may run about 20 million Lua instructions, shared by every function and trigger it runs, `zest.call` included.
-- **Memory:** each server thread's Lua state may use 64 MB.
-- **What happens past a limit:** the script stops with code `604`.
+- **Memory:** each server thread's Lua state may use 64 MB, the arguments of a `call` and the value given to a trigger included.
+- **What happens past a limit:** the script stops with code `604`. A `call` with about a million arguments or more fails with code `600`.
 - **Global variables** are neither shared between server threads nor kept after a reload. Keep any state in the database.
 - **A user limited to a [key prefix](configuration.md#limiting-a-user-to-a-key-prefix) keeps this limit** in the functions it calls: another key raises an error with code `301`. Triggers are not limited.
 - **A procedure is not a transaction.** Each `zest.*` call is atomic on its own key, but another client can see the state between two calls, and an error or a crash leaves the writes already done. Group the writes that go together in one [`zest.multi`](#transactions).

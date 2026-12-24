@@ -1099,3 +1099,19 @@ TEST_CASE_METHOD(SessionFixture, "A restore and a deleted user close the observe
     REQUIRE(db->execCmd("user del reader", Role::Admin).code == ResultType::Code::Success);
     REQUIRE(again.closes());
 }
+
+TEST_CASE_METHOD(SessionFixture, "A command length that overflows 32 bits is a malformed batch", "[session]") {
+    Client c;
+    REQUIRE(login(c, "reader", "r").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    // 4 + 0xFFFFFFFC wraps to 0: the session read the same command forever
+    REQUIRE(c.sendRaw(be32(4) + be32(0xFFFFFFFC)).find(codeOf(ResultType::Code::MalformedBatch)) != std::string::npos);
+    REQUIRE(c.send("exists k").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+}
+
+TEST_CASE_METHOD(SessionFixture, "The failures of an unknown user name are not kept", "[session][auth]") {
+    const std::string name(100000, 'x');
+    for (int i = 0; i < 10; i++) {
+        db->recordAuthResult(name, "10.0.0.1", false);
+    }
+    REQUIRE(db->authAllowed(name, "10.0.0.1")); // no entry: the memory it would take has no other bound than the attempts
+}

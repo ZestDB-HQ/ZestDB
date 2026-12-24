@@ -84,7 +84,7 @@ The project ships a test suite built with Catch2, covering every subsystem:
 ```bash
 make tests
 ```
-All the C++ test files are compiled into a single executable, `build/Release/zestdb_tests` (`build/Debug/` with `DEBUG=1`, or the folder above in WSL), and `make tests` runs each test case through `ctest`. To run a subset directly, use Catch2 tags or names:
+All the C++ test files are compiled into a single executable, `build/Release/zestdb_tests` (`build/Debug/` with `DEBUG=1`, or the folder above in WSL), and `make tests` runs each test case in its own process through `ctest`, `JOBS` (6) at a time. A new test that starts a server therefore needs a port no other test uses: take `testPort()`, from `tests/testPort.hpp`. To run a subset directly, use Catch2 tags or names:
 ```bash
 ./build/Release/zestdb_tests "[shard]"
 ```

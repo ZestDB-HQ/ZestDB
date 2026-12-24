@@ -13,11 +13,12 @@
 
 #include "ZestDB.hpp"
 #include "lib/json.hpp"
+#include "testPort.hpp"
 
 using namespace Zest;
 namespace fs = std::filesystem;
 
-static constexpr unsigned short TEST_DB_PORT = 29521;
+static const unsigned short TEST_DB_PORT = testPort();
 
 class SessionFixture {
 public:
@@ -34,7 +35,7 @@ public:
         cfg << "MaxKeySize: 255\n";
         cfg << "AuditLogPath: " << (testDir / "audit.log").string() << "\n";
         cfg << "DBPort: " << TEST_DB_PORT << "\n";
-        cfg << "WebPort: 29522\n";
+        cfg << "WebPort: " << TEST_DB_PORT + 1 << "\n";
         cfg << "ArchiveStoragePath: " << (testDir / "archive").string() << "\n";
         cfg << "AutoArchiveSaving: false\n";
         cfg << "MaxConnections: " << MAX_CONNECTIONS << "\n";

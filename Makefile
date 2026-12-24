@@ -25,7 +25,7 @@ $(BUILD_DIR)/CMakeCache.txt:
 
 tests: $(BUILD_DIR)/CMakeCache.txt
 	cmake --build $(BUILD_DIR) --parallel $(JOBS)
-	ctest --test-dir $(BUILD_DIR) --output-on-failure
+	ctest --test-dir $(BUILD_DIR) --parallel $(JOBS) --output-on-failure
 
 clean:
 	rm -rf build $(BUILD_ROOT) bin obj test_bin

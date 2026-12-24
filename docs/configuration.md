@@ -59,7 +59,7 @@ Every key stays in memory, whatever the size of its value: about 25 bytes for a 
 - The room of the deleted keys is used again at once. That of expired keys comes back at the next compaction (`CompactingInterval`).
 - Nothing already stored is lost: a restart, a `restore` and the writes a replica receives ignore the limit.
 
-The server also needs `CacheMemory`, about 20 MB of its own and, once a replica or an `observe` has connected, the last `historySize` writes with their values. Keep the total under the memory of the machine or the container. The metric `zestdb_index_bytes` shows how much the keys take.
+The server also needs `CacheMemory`, about 20 MB of its own and, once a replica or an `observe` has connected, the last `historySize` writes with their values, up to 256 MB. Keep the total under the memory of the machine or the container. The metric `zestdb_index_bytes` shows how much the keys take.
 
 ## Users and roles
 
@@ -116,9 +116,9 @@ user ls                           # [{"role":"write","user":"carol"}, ...]
 
 - The password is sent in clear, as a quoted value, and only its hash is kept: enable `useSSL` outside a trusted network. These commands are not written to the WAL.
 - A name has 1 to 64 printable characters, without `.` (it ends the name in the `Authorization` line), spaces, quotes or backslashes.
-- `user del`, `user passwd` and `user prefix` close the user's open connections: an idle one at once; a busy one finishes its current command, answers `302` (`SessionRevoked`) to the rest of its batch, then closes. `user role` closes nothing: the new role applies from the next command. A `reload` that removes a user or changes its `tokenHash` closes its connections the same way.
+- `user del`, `user passwd` and `user prefix` close the user's open connections: an idle one at once; a busy one finishes its current command, answers `302` (`SessionRevoked`) to the rest of its batch, then closes. `user role` closes nothing, as the new role applies from the next command, except when it takes the `replica` role away. A `reload` that removes a user, changes its `tokenHash` or takes its `replica` role away closes its connections the same way.
 - The last admin cannot be deleted or lose the role (code `309`): the REPL stays admin, but remote administration would be lost.
-- `config.yaml` is rewritten through a temporary file and a rename. Each entry keeps its other fields (its rate limits and `keyPrefix`), a `password` field is replaced by the `tokenHash`, and new users are added at the end. Comments in the file are not kept.
+- `config.yaml` is rewritten through a temporary file and a rename, and keeps its permissions. If the file is mounted alone in a container, it cannot be renamed, so it is written in place. Each entry keeps its other fields (its rate limits and `keyPrefix`), a `password` field is replaced by the `tokenHash`, and new users are added at the end. Comments in the file are not kept.
 - A new user has no limit of its own: the top-level rate limits apply, and it reaches every key unless `user add` gives it a [prefix](#limiting-a-user-to-a-key-prefix).
 
 ## Replication
@@ -156,7 +156,7 @@ replication:
 | `user` / `password` | | Replica only, required: the primary's user it logs in as. |
 | `primaryCA` | "" | Replica only: with `useSSL`, the primary's certificate is checked against this CA file, host name included. Unset, the certificate is not checked, and a warning is logged. |
 | `allowedReplicas` | ".*" | Primary only: a regex the replicas' IP addresses must match (code `310` otherwise). |
-| `historySize` | 100000 | How many writes are kept in memory for the replicas that reconnect (a replica further behind gets a full sync) and for [`observe`](commands.md#observing-keys), on a replica too. |
+| `historySize` | 100000 | How many writes are kept in memory, up to 256 MB of them, for the replicas that reconnect (a replica further behind gets a full sync) and for [`observe`](commands.md#observing-keys), on a replica too. |
 
 - The block is read at startup only: a `reload` that changes it fails with code `402`.
 - The link uses TLS when `useSSL` is set, on both sides.

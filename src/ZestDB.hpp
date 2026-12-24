@@ -432,12 +432,12 @@ namespace Zest {
         Settings loadConfig(std::unordered_map<std::string, UserEntry>& usersOut);
         /// `reload`: rereads config.yaml. Refuses changes to the paths, ports, SSL and connection limits.
         ResultType reloadConfig();
-        /// Writes the current settings back to config.yaml (after `scfg`).
-        void setConfig();
+        /// Writes the current settings back to config.yaml (after `scfg`). @return false if it could not.
+        bool setConfig();
         /// The current settings as JSON (`gcfg`).
         std::string getConfig() const;
 
-        /// Zips DbPath into ArchiveStoragePath, then applies ArchiveRetention.
+        /// Zips the shards and scripts of DbPath into ArchiveStoragePath, then applies ArchiveRetention.
         /// Commands are blocked only while the shards are flushed and the file sizes recorded; the files are then copied
         /// up to those sizes (compaction paused), and the zip is built from the copy.
         bool createArchive();

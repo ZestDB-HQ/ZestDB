@@ -31,7 +31,7 @@ namespace Zest {
     static bool isRegexTooComplex(std::string_view pattern) {
         constexpr size_t maxLength = 1024;
         constexpr size_t maxDepth = 32;
-        constexpr uint64_t maxStates = 100000;
+        constexpr uint64_t maxStates = 2000;
         if (pattern.size() > maxLength) {
             return true;
         }
@@ -112,12 +112,20 @@ namespace Zest {
 #else
                 std::regex keyRegex(patStr, std::regex::ECMAScript);
 #endif
-                valid.func = [reg = std::move(keyRegex)](std::string_view key) {
-                    try {
-                        return std::regex_match(std::string(key), reg);
-                    } catch (const std::regex_error&) {
+                valid.timeLeft = std::make_shared<std::atomic<int64_t>>(INT64_MAX / 2);
+                valid.func = [reg = std::move(keyRegex), left = valid.timeLeft](std::string_view key) {
+                    if (left->load(std::memory_order_relaxed) <= 0) {
                         return false;
                     }
+                    const auto start = std::chrono::steady_clock::now();
+                    bool found = false;
+                    try {
+                        found = std::regex_match(std::string(key), reg);
+                    } catch (const std::regex_error&) {
+                        found = false;
+                    }
+                    left->fetch_add(std::chrono::nanoseconds(ValidationRule::TIME_PER_KEY - (std::chrono::steady_clock::now() - start)).count(), std::memory_order_relaxed);
+                    return found;
                 };
             } catch (const std::regex_error&) {
                 validMode = false;
@@ -1203,8 +1211,7 @@ namespace Zest {
         }
 
         if (valueSet) {
-            result.code = ResultType::Code::Success;
-            this->setConfig();
+            result.code = this->setConfig() ? ResultType::Code::Success : ResultType::Code::WriteFailed;
             this->shardManager->reloadSettings(this->settings);
         }
         return result;

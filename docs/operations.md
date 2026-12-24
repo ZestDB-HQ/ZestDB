@@ -22,6 +22,8 @@ A client that loses its connection without a reply cannot know whether its last 
 
 After a crash, the server needs free disk space to replay the WAL. If the disk is full, it logs `the WAL cannot be replayed` and does not start. The WAL is kept: free some space, then start it again.
 
+If the disk fills up while the server runs, the writes cannot be confirmed: the server closes the connections, new ones included. Once there is space again, clients can reconnect without a restart.
+
 ## Connections
 
 `clients` (admin role) lists the open connections, and `clients kill <id>` closes one:
@@ -53,7 +55,7 @@ docker run -it -p 7321:7321 -p 1237:1237 \
 
 ## Archives
 
-- The entire database directory, scripts included, can be zipped into an archive stored in a separate `ArchiveStoragePath`, named after its creation time in UTC (`zestdb_archive_2026-11-15_10-00-00.123456789.zip`).
+- The data and the scripts (`shards/` and `scripts/` in `DbPath`) can be zipped into an archive stored in a separate `ArchiveStoragePath`, named after its creation time in UTC (`zestdb_archive_2026-11-15_10-00-00.123456789.zip`).
 - Automatic archiving at a configurable `ArchiveCreationDelay` (in seconds), resuming from the most recent archive on restart. It can be disabled entirely with `AutoArchiveSaving`.
 - Manual archiving on demand via the `save` command (admin role).
 - Commands are blocked only while the last writes are flushed and the file sizes recorded: a first flush runs before that, without blocking them. Compaction is paused while the flushed files are copied to a snapshot, and the zip is built from that copy.
@@ -203,7 +205,7 @@ Set `AuditLogPath` in `config.yaml` to record every admin command, one JSON obje
 - Passwords are replaced by `***`, and the code of a `script load` is left out. A command longer than 500 characters is cut.
 - The server never deletes nor empties the file. It opens it for each line, so you can move it or use `logrotate` without a restart.
 - The server refuses to start if it cannot write the file. If a write fails later, the command still runs and the error goes to the server's log.
-- Changing the path needs a restart. Keep the file outside `DbPath`: a `restore` replaces that folder, and archives and replicas get a copy of it.
+- Changing the path needs a restart.
 - Failed logins are not commands, so they are not there.
 
 ## Logging

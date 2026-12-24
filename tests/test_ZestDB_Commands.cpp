@@ -471,6 +471,7 @@ TEST_CASE("ZestDB refuses an interval of 0 seconds in the config", "[commands]")
 TEST_CASE("ZestDB archives do not contain previous archives", "[commands]") {
     TempDbDir tmp("zestdb_test_archive_nesting", "", 29537);
     tmp.writeConfig(std::format("DbPath: {}\nDBPort: 29537\nWebPort: 29538\nArchiveStoragePath: {}\nAutoArchiveSaving: false\n", tmp.dir.string(), (tmp.dir / "archive").string()));
+    std::ofstream(tmp.dir / "key.pem") << "secret";
     ZestDB db;
     db.execCmd(R"(s key "value")");
     REQUIRE(db.execCmd("save").code == ResultType::Code::Success);
@@ -482,6 +483,7 @@ TEST_CASE("ZestDB archives do not contain previous archives", "[commands]") {
         REQUIRE(zip.open(libzippp::ZipArchive::ReadOnly));
         for (const auto& entry : zip.getEntries()) {
             REQUIRE_FALSE(entry.getName().ends_with(".zip"));
+            REQUIRE((entry.getName().starts_with("shards/") || entry.getName().starts_with("scripts/"))); // no config.yaml, no key.pem
         }
         zip.close();
     }
@@ -2665,4 +2667,39 @@ TEST_CASE("A crash in the middle of a restore keeps the previous data", "[comman
     fs::rename(tmp.dir / "db" / "shards", tmp.dir / "db" / ".restore-previous");
     ZestDB db;
     REQUIRE(db.get("a").response == "1");
+}
+
+TEST_CASE("Writing config.yaml keeps its permissions and reports a failure", "[commands][config]") {
+    TempDbDir tmp("zestdb_test_config_write", "users:\n  - user: root\n    role: admin\n    password: r\n", testPort());
+    const fs::path config = tmp.dir / "config.yaml";
+    fs::permissions(config, fs::perms::owner_read | fs::perms::owner_write);
+    const fs::perms before = fs::status(config).permissions(); // Windows only knows read-only
+    ZestDB db;
+    REQUIRE(db.execCmd("user add bob \"b\"").code == ResultType::Code::Success);
+    REQUIRE(fs::status(config).permissions() == before);
+    REQUIRE(db.execCmd("scfg CacheSize 77").code == ResultType::Code::Success);
+    REQUIRE(fs::status(config).permissions() == before);
+    std::ifstream in(config);
+    const std::string text(std::istreambuf_iterator<char>(in), {});
+    in.close();
+    REQUIRE(text.find("CacheSize: 77") != std::string::npos);
+    REQUIRE(text.find("bob") != std::string::npos);
+
+    // Nothing to read back: writing the settings alone would lose the users
+    fs::remove(config);
+    REQUIRE(db.execCmd("scfg CacheSize 78").code == ResultType::Code::WriteFailed);
+    REQUIRE_FALSE(fs::exists(config));
+}
+
+TEST_CASE("A regex too slow for the keys is stopped", "[commands]") {
+    TempDbDir tmp("zestdb_test_slow_regex", "fsyncOnWrite: false\n", testPort());
+    ZestDB db;
+    REQUIRE(db.execCmd("count re (a?){5000}").code == ResultType::Code::InvalidRegex); // too many states
+    const std::string key(240, 'a');
+    for (int i = 0; i < 20000; i++) {
+        db.set(std::format("{}{}", key, i), "v");
+    }
+    REQUIRE(db.execCmd("count re a+[0-9]+").response == "20000");
+    REQUIRE(db.execCmd("count re (a?){500}a*b").code == ResultType::Code::InvalidRegex);
+    REQUIRE(db.execCmd("count re a+[0-9]+").response == "20000");
 }

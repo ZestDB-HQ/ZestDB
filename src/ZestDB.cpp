@@ -786,9 +786,20 @@ namespace Zest {
         return { code, "", affectedRows };
     }
 
+    /// Runs a command that reads the keys of `rule`, or gives InvalidRegex if its regex is too slow to finish.
+    static ResultType withinTime(const ValidationRule& rule, const std::function<ResultType()>& read) {
+        constexpr std::chrono::nanoseconds REGEX_TIME = std::chrono::seconds(10);
+        if (!rule.timeLeft) {
+            return read();
+        }
+        rule.timeLeft->store(REGEX_TIME.count());
+        ResultType result = read();
+        return rule.timeLeft->load() > 0 ? result : ResultType{ ResultType::Code::InvalidRegex };
+    }
+
     ResultType ZestDB::getBy(ValidationRule& valid) {
         valid.restrictTo(ScriptEngine::callerPrefix());
-        return this->shardManager->getBy(valid);
+        return withinTime(valid, [&] { return this->shardManager->getBy(valid); });
     }
 
     /// Counts one row of setby / delby in `result`, which keeps the code of a row that did not reach the disk.
@@ -891,13 +902,13 @@ namespace Zest {
     ResultType ZestDB::count(const ValidationRule& valid) {
         ValidationRule reachable = valid;
         reachable.restrictTo(ScriptEngine::callerPrefix());
-        return this->shardManager->count(reachable);
+        return withinTime(reachable, [&] { return this->shardManager->count(reachable); });
     }
 
     ResultType ZestDB::keys(const ValidationRule& valid) {
         ValidationRule reachable = valid;
         reachable.restrictTo(ScriptEngine::callerPrefix());
-        return this->shardManager->keys(reachable);
+        return withinTime(reachable, [&] { return this->shardManager->keys(reachable); });
     }
 
     bool ZestDB::appendToWAL(const std::string& key, const std::string& command) {

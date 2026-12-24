@@ -85,12 +85,13 @@ ZestDB follows a layered design where each layer is independently testable:
 - On startup, WAL entries are collected, sorted by sequence number, and replayed to rebuild the in-memory state, after which the WAL is cleared. If a value cannot be written during the replay (full disk), the server refuses to start and keeps the WAL: nothing is lost, start it again once there is space.
 - A flush first moves the WAL of every shard to `shards/flushing/`, and the next writes go to new files. It then syncs the segments and the index, and deletes the moved files. If a step fails, they stay there until a flush succeeds; after a crash, they are replayed before the current ones.
 - The WALs are all moved at the same moment, under every write order lock, and deleted by a single rename (to `shards/flushed/`): a `multi` is logged in one shard only, so keeping a part of the older records could bring back an old value of another shard's key.
+- The records are kept in memory until they are written to the file. If a write fails (full disk), the next one first cuts what the failed one left, then writes them all again.
 - The WAL file starts with a versioned header (`ZWAL`), and every record carries a CRC-32. The replay of a shard's WAL stops at the first record that is cut short or fails its checksum, since the records after it may depend on it.
 
 ## Replication
 
 - **Primary side.**
-  - The writes go to a `ReplicationLog`, an in-memory circular buffer of `historySize` WAL records. Each record carries its WAL sequence number.
+  - The writes go to a `ReplicationLog`, an in-memory circular buffer of `historySize` WAL records, fewer if they take more than 256 MB. Each record carries its WAL sequence number.
   - The log stays off until a replica or an observer first connects. Then every write is pushed to it in `appendToWAL`, under the write order lock, so the log keeps the WAL's order.
   - Each replica's session sends the records from its own cursor and is woken after each push. A slow replica only delays itself. A replica that falls out of the buffer is disconnected.
   - Pushing a record never waits for the network.

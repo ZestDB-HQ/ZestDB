@@ -1571,3 +1571,18 @@ TEST_CASE_METHOD(ScriptFixture, "a script cannot write a key that the WAL would 
     }
     REQUIRE(db->execCmd("count").response == "0");
 }
+
+TEST_CASE_METHOD(ScriptFixture, "a script cannot get around the instruction limit", "[scripts][sandbox]") {
+    REQUIRE(load("around", R"lua(
+        zest.register_function("catch", function()
+            while true do pcall(function() while true do end end) end
+        end)
+        zest.register_function("match", function(pattern)
+            return tostring(string.find(string.rep("a", 5000), pattern))
+        end)
+    )lua")
+                .code == ResultType::Code::Success);
+    REQUIRE(db->execCmd("call catch").code == ResultType::Code::ScriptLimitExceeded);
+    REQUIRE(db->execCmd("call match \"a*a*a*a*a*b\"").code == ResultType::Code::ScriptLimitExceeded);
+    REQUIRE(db->execCmd("call match \"^a+$\"").response == "1");
+}

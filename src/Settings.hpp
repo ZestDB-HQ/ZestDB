@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <climits>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <regex>
 #include <string>
@@ -27,6 +29,10 @@ namespace Zest {
         unsigned int limit = UINT_MAX;              // `lim <n>`, UINT_MAX without one
         // Set by ShardManager during a parallel command with a limit: the rows already taken by every shard
         std::atomic<unsigned int>* globalMatchCount = nullptr;
+        // With a regex only: nanoseconds it may still use, over all the threads. Each key brings TIME_PER_KEY, so that a large
+        // database alone never uses it up. No key matches any more once it is spent.
+        std::shared_ptr<std::atomic<int64_t>> timeLeft;
+        static constexpr std::chrono::nanoseconds TIME_PER_KEY = std::chrono::microseconds(50);
 
         /// Also requires the key to start with `prefix`. An empty prefix changes nothing.
         void restrictTo(const std::string& prefix) {

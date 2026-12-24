@@ -99,14 +99,23 @@ namespace Zest {
             return block;
         }
 
+        void countHook(lua_State* L, lua_Debug*);
+
+        /// Raises a Lua error once the command used MAX_INSTRUCTIONS. From then on each instruction raises it again: a script
+        /// that calls pcall in a loop would otherwise catch it and go on.
+        void countSteps(lua_State* L, uint64_t steps) {
+            Limits* limits = *static_cast<Limits**>(lua_getextraspace(L));
+            limits->instructions += steps;
+            if (limits->instructions > MAX_INSTRUCTIONS) {
+                lua_sethook(L, &countHook, LUA_MASKCOUNT, 1);
+                luaL_error(L, "%s: too many instructions", LIMIT_MARK);
+            }
+        }
+
         /// Count hook called every HOOK_STEP instructions: raises a Lua error once the command used MAX_INSTRUCTIONS,
         /// which ends an infinite loop. The state's Limits pointer is stored in the state's extra space.
         void countHook(lua_State* L, lua_Debug*) {
-            Limits* limits = *static_cast<Limits**>(lua_getextraspace(L));
-            limits->instructions += static_cast<uint64_t>(HOOK_STEP);
-            if (limits->instructions > MAX_INSTRUCTIONS) {
-                luaL_error(L, "%s: too many instructions", LIMIT_MARK);
-            }
+            countSteps(L, static_cast<uint64_t>(lua_gethookcount(L)));
         }
 
         /// Turns the failed result of a ZestDB call made by a script into a Lua error (sol2 converts the exception).
@@ -174,10 +183,15 @@ namespace Zest {
         sol::protected_function tostring; // the original tostring, which a script cannot replace for call()
         int depth = 0;
 
+        void resetInstructions() {
+            this->limits.instructions = 0;
+            lua_sethook(this->lua.lua_state(), &countHook, LUA_MASKCOUNT, HOOK_STEP);
+        }
+
         /// Opens one nesting level; the instruction count restarts with each top-level command. False past MAX_DEPTH.
         bool enter() {
             if (this->depth == 0) {
-                this->limits.instructions = 0;
+                this->resetInstructions();
             }
             return ++this->depth <= MAX_DEPTH;
         }
@@ -185,7 +199,7 @@ namespace Zest {
         /// Runs a script's top-level code (text only, never bytecode), named `<name>.lua` in error messages.
         sol::protected_function_result run(const std::string& name, const std::string& code) {
             this->script = name;
-            this->limits.instructions = 0;
+            this->resetInstructions();
             return this->lua.safe_script(code, sol::script_pass_on_error, "@" + name + ".lua", sol::load_mode::text);
         }
     };
@@ -571,7 +585,6 @@ namespace Zest {
         lua_State* L = lua.lua_state();
         // The hook is a plain function: it finds this state's limits through the extra space Lua reserves per state
         *static_cast<Limits**>(lua_getextraspace(L)) = &ctx.limits;
-        lua_sethook(L, &countHook, LUA_MASKCOUNT, HOOK_STEP);
 
         // Sandbox: no io, os, package, debug or coroutine library, no file loading, and `load` limited to text chunks,
         // since precompiled bytecode can crash the VM
@@ -988,3 +1001,10 @@ namespace Zest {
     }
 
 } // namespace Zest
+
+/// Called by the patched lstrlib.c (see CMakeLists.txt) for each step of a pattern match.
+void zest_count_match(lua_State* L);
+
+void zest_count_match(lua_State* L) {
+    Zest::countSteps(L, 1);
+}

@@ -17,6 +17,7 @@
 #include <thread>
 #include <unordered_set>
 
+#include "File.hpp"
 #include "IndexManager.hpp"
 #include "Logger.hpp"
 #include "ZestDB.hpp"
@@ -212,6 +213,47 @@ namespace Zest {
         }
     }
 
+    /// Replaces config.yaml by `yaml` through a synced temporary file, so that a crash leaves the old file or the new one. The
+    /// permissions stay the same: the file holds password hashes.
+    static void replaceConfig(const fs::path& configPath, const std::string& yaml) {
+        const fs::path target = fs::canonical(configPath);
+        const fs::path tmp = target.string() + ".tmp";
+        const auto write = [&yaml](const fs::path& path) {
+            std::ofstream out(path, std::ios::trunc);
+            out << yaml;
+            if (!out.flush()) {
+                throw std::runtime_error("cannot write " + path.string());
+            }
+        };
+        std::error_code ec;
+        try {
+            std::ofstream(tmp, std::ios::trunc).close();
+            fs::permissions(tmp, fs::status(target).permissions()); // before it holds anything
+            write(tmp);
+            if (!sync_to_disk(tmp)) {
+                throw std::runtime_error("cannot sync " + tmp.string());
+            }
+        } catch (...) {
+            fs::remove(tmp, ec);
+            throw;
+        }
+        fs::rename(tmp, target, ec);
+        if (ec) { // a file mounted alone in a container cannot be replaced, only written
+            write(target);
+            fs::remove(tmp, ec);
+        }
+    }
+
+    /// The parsed config.yaml. Throws if it cannot be read, rather than let the caller write back an empty one.
+    static fkyaml::node readConfig(const fs::path& configPath) {
+        std::ifstream in(configPath);
+        std::stringstream buffer;
+        if (!in || !(buffer << in.rdbuf())) {
+            throw std::runtime_error("cannot read " + configPath.string());
+        }
+        return fkyaml::node::deserialize(buffer.str());
+    }
+
     /// A name usable in `Authorization: <user>.<token>`: 1 to 64 printable characters, without `.` (it ends the name
     /// in that line), spaces, quotes or backslashes.
     static bool validUserName(const std::string& name) {
@@ -405,10 +447,10 @@ namespace Zest {
             {
                 std::unique_lock<std::shared_mutex> usersLock(this->usersMtx);
                 // The sessions of a user that is gone, or whose password or keys changed, are closed below: an observer
-                // only checks its keys when it starts
+                // only checks its keys when it starts, and a replica its role
                 for (const auto& [name, user] : this->users) {
                     auto it = newUsers.find(name);
-                    if (it == newUsers.end() || it->second.tokenHash != user.tokenHash || it->second.keyPrefix != user.keyPrefix) {
+                    if (it == newUsers.end() || it->second.tokenHash != user.tokenHash || it->second.keyPrefix != user.keyPrefix || (user.role == Role::Replica && it->second.role != Role::Replica)) {
                         revoked.push_back(name);
                     }
                 }
@@ -494,7 +536,8 @@ namespace Zest {
         if (!parsed) {
             return { ResultType::Code::InvalidRole };
         }
-        return this->changeUsers(name, false, [&](auto& list) -> ResultType {
+        const bool wasReplica = this->roleOf(name) == Role::Replica && *parsed != Role::Replica; // its link checks its role only once
+        return this->changeUsers(name, wasReplica, [&](auto& list) -> ResultType {
             auto it = list.find(name);
             if (it == list.end()) {
                 return { ResultType::Code::UserNotFound };
@@ -576,11 +619,8 @@ namespace Zest {
 
     bool ZestDB::writeUsers(const std::unordered_map<std::string, UserEntry>& updated) {
         const fs::path configPath = this->configDir / "config.yaml";
-        const fs::path tmpPath = this->configDir / "config.yaml.tmp";
         try {
-            std::stringstream buffer;
-            buffer << std::ifstream(configPath).rdbuf();
-            auto node = fkyaml::node::deserialize(buffer.str());
+            auto node = readConfig(configPath);
 
             // The entries of the users still there keep their place and their other fields (limits); a `password`
             // field gives way to the tokenHash
@@ -623,36 +663,19 @@ namespace Zest {
             }
             node["users"] = std::move(list);
 
-            {
-                std::string yaml;
-                writeYaml(yaml, node);
-                std::ofstream out(tmpPath, std::ios::trunc);
-                out << yaml;
-                if (!out.good()) {
-                    throw std::runtime_error("cannot write " + tmpPath.string());
-                }
-            }
-            fs::rename(tmpPath, configPath);
+            std::string yaml;
+            writeYaml(yaml, node);
+            replaceConfig(configPath, yaml);
             return true;
         } catch (const std::exception& e) {
             ZestLog(LogLevel::Error, std::format("Cannot save the users to config.yaml: {}", e.what()));
-            std::error_code ec;
-            fs::remove(tmpPath, ec);
             return false;
         }
     }
 
-    void ZestDB::setConfig() {
-        const fs::path current_path = this->configDir;
-        const std::string configName = "config.yaml";
-        fs::path configPath = current_path / configName;
-
-        std::fstream configFile(configPath);
-        std::stringstream buffer;
-        buffer << configFile.rdbuf();
-        configFile.close();
-
-        auto node = fkyaml::node::deserialize(buffer.str());
+    bool ZestDB::setConfig() try {
+        const fs::path configPath = this->configDir / "config.yaml";
+        auto node = readConfig(configPath);
 
         node["DbPath"] = this->settings.DbPath.string();
         node["ArchiveStoragePath"] = this->settings.ArchiveStoragePath.string();
@@ -683,11 +706,14 @@ namespace Zest {
 
         std::string yaml;
         writeYaml(yaml, node);
-        std::ofstream outFile(configPath);
-        outFile << yaml;
-        outFile.close();
+        replaceConfig(configPath, yaml);
 
         ZestLog(LogLevel::Info, "Configuration saved to config.yaml");
+        return true;
+    } catch (const std::exception& e) {
+
+        ZestLog(LogLevel::Error, std::format("Cannot save the settings to config.yaml: {}", e.what()));
+        return false;
     }
 
     std::string ZestDB::getConfig() const {

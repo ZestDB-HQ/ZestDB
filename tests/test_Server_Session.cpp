@@ -1164,3 +1164,17 @@ TEST_CASE_METHOD(SessionFixture, "A batch stops once its replies are too large",
     REQUIRE(c.send("exists big").find("true") != std::string::npos);
     REQUIRE(db->execCmd("exists last").response == "false");
 }
+
+TEST_CASE_METHOD(SessionFixture, "A replica that loses its role loses its link", "[session][replication]") {
+    Client c;
+    REQUIRE(login(c, "repl", "p").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(c.send("replicate - 0").find("fullsync") != std::string::npos);
+    REQUIRE(db->execCmd("user role repl read").code == ResultType::Code::Success);
+    std::string buf(1 << 20, '\0');
+    std::error_code ec;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!ec && std::chrono::steady_clock::now() < deadline) {
+        static_cast<void>(c.sock.read_some(asio::buffer(buf), ec)); // the snapshot, the heartbeats, then the end
+    }
+    REQUIRE(ec);
+}

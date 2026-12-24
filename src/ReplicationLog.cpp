@@ -15,10 +15,11 @@ namespace Zest {
     }
 
     void ReplicationLog::push(uint64_t seq, std::string cmd) {
-        // shortcut: bounded in events, not bytes; with large values `capacity` events can take a lot of memory
+        this->bytes += cmd.size();
         this->events.push_back({ seq, std::move(cmd) });
         this->next = seq + 1;
-        if (this->events.size() > this->capacity) {
+        while (this->events.size() > this->capacity || (this->bytes > MAX_BYTES && this->events.size() > 1)) {
+            this->bytes -= this->events.front().cmd.size();
             this->horizon = this->events.front().seq + 1;
             this->events.pop_front();
         }

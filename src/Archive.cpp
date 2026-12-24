@@ -127,20 +127,23 @@ namespace Zest {
                 fs::remove_all(snapshot);
 
                 const fs::path archiveDir = fs::weakly_canonical(archivePath);
-                for (auto it = fs::recursive_directory_iterator(folder_to_zip); it != fs::recursive_directory_iterator(); ++it) {
-                    if (it->is_directory() && fs::weakly_canonical(it->path()) == archiveDir) {
-                        it.disable_recursion_pending();
-                        continue;
-                    }
-                    if (it->is_regular_file()) {
-                        fs::path target = snapshot / fs::relative(it->path(), folder_to_zip);
-                        fs::create_directories(target.parent_path());
-                        // The WALs were just cleared by the flush, so they are copied now; the other files are only
-                        // appended to, so recording their size here is enough to copy a consistent state after unlocking
-                        if (it->path().filename() == "WAL") {
-                            fs::copy_file(it->path(), target);
-                        } else {
-                            toCopy.emplace_back(it->path(), it->file_size());
+                // Only the database: DbPath may be the server's folder, with its config.yaml and its TLS key
+                for (const char* part : { "shards", "scripts" }) {
+                    for (auto it = fs::recursive_directory_iterator(folder_to_zip / part, ec); it != fs::recursive_directory_iterator(); ++it) {
+                        if (it->is_directory() && fs::weakly_canonical(it->path()) == archiveDir) {
+                            it.disable_recursion_pending();
+                            continue;
+                        }
+                        if (it->is_regular_file()) {
+                            fs::path target = snapshot / fs::relative(it->path(), folder_to_zip);
+                            fs::create_directories(target.parent_path());
+                            // The WALs were just cleared by the flush, so they are copied now; the other files are only
+                            // appended to, so recording their size here is enough to copy a consistent state after unlocking
+                            if (it->path().filename() == "WAL") {
+                                fs::copy_file(it->path(), target);
+                            } else {
+                                toCopy.emplace_back(it->path(), it->file_size());
+                            }
                         }
                     }
                 }

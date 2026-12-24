@@ -189,7 +189,7 @@ delif lock:report "worker-1"           # releases it only if it is still ours
 
 `getby`, `setby`, `delby`, `count` and `keys` select keys with a matching rule:
 
-- `re` - regex match on the full key (ECMAScript syntax via `std::regex`).
+- `re` - regex match on the full key (ECMAScript syntax via `std::regex`). A regex that would expand to more than 2,000 states is refused with code `107`, for example `(a?){5000}`. So is a `getby`, `count` or `keys` whose regex is too slow: more than 10 seconds of computing, plus 50 µs per key.
 - `eq` - key equals the pattern.
 - `sw` - key starts with the pattern.
 - `ct` - key contains the pattern.
@@ -247,7 +247,7 @@ zestdb> g name
 
 ## `scfg` parameters
 
-Changes made with `scfg` apply at once and are written back to `config.yaml`.
+Changes made with `scfg` apply at once and are written back to `config.yaml`. Code `502` means that the file could not be written: the change applies, but only until the next restart or `reload`.
 
 | Parameter | Type | Notes |
 | --- | --- | --- |

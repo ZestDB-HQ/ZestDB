@@ -4,6 +4,7 @@
 #include <format>
 #include <iostream>
 #include <string_view>
+#include <utility>
 
 #include "Checksum.hpp"
 #include "File.hpp"
@@ -13,6 +14,7 @@ namespace Zest {
 
     namespace {
         constexpr std::string_view WAL_MAGIC("ZWAL\x01", 5); // file header: format name and version
+        constexpr size_t MAX_KEPT_RECORD = 65536;            // a larger buffer is freed: there is one per shard
 
         uint32_t recordCrc(uint32_t size, std::string_view cmd, uint64_t seq) {
             uint32_t crc = crc32Of(std::string_view(reinterpret_cast<const char*>(&size), sizeof(size)));
@@ -24,52 +26,54 @@ namespace Zest {
     // Shared by every shard: the sequence numbers order the records of all the WALs, so the replay can merge them
     static std::atomic<uint64_t> nextSeq{ 0 };
 
-    WAL::WAL(Settings& set, const std::filesystem::path& walPath)
+    WAL::WAL(Settings& set, std::filesystem::path walPath)
         : settings(set),
-          canClear(true) {
+          WalPath(std::move(walPath)) {
         ZestLog(LogLevel::Info, "Opening WAL file...");
-        this->WalPath = walPath;
+        this->open();
+    }
 
-        this->wal.open(this->WalPath, std::ios::in | std::ios::out | std::ios::binary | std::ios::app);
-        if (!this->wal.is_open()) {
-            this->wal.open(this->WalPath, std::ios::out | std::ios::binary);
-            this->wal.close();
-            this->wal.open(this->WalPath, std::ios::in | std::ios::out | std::ios::binary | std::ios::app);
-        }
-
+    void WAL::open() {
         std::string head(WAL_MAGIC.size(), '\0');
-        this->wal.seekg(0, std::ios::beg);
-        this->wal.read(head.data(), static_cast<std::streamsize>(head.size()));
-        const std::streamsize headSize = this->wal.gcount();
-        this->wal.clear();
-        if (headSize == 0) {
-            this->writeHeader();
+        std::ifstream in(this->WalPath, std::ios::binary);
+        in.read(head.data(), static_cast<std::streamsize>(head.size()));
+        // A header cut by a crash is written again, or the records after it would be unreadable
+        const bool isNew = in.gcount() < static_cast<std::streamsize>(head.size());
+        this->hasRecords = !isNew && in.peek() != std::ifstream::traits_type::eof();
+        in.close();
+
+        if (isNew) {
+            std::ofstream(this->WalPath, std::ios::binary | std::ios::trunc) << WAL_MAGIC;
         } else if (head != WAL_MAGIC) {
             ZestLog(LogLevel::Warning, std::format("WAL - {} has a damaged file header, reading its records anyway", this->WalPath.string()));
         }
+        this->wal.open(this->WalPath, std::ios::in | std::ios::out | std::ios::binary | std::ios::app);
+        if (!this->wal.is_open()) {
+            ZestLog(LogLevel::Error, std::format("WAL - cannot open {}", this->WalPath.string()));
+        }
     }
 
-    bool WAL::writeHeader() {
-        this->wal.write(WAL_MAGIC.data(), static_cast<std::streamsize>(WAL_MAGIC.size()));
-        // Synced right away: a header cut by a crash would make the records after it unreadable
-        if (!(this->settings.fsyncOnWrite ? flush_and_fsync(this->wal, this->WalPath) : this->wal.flush().good())) {
-            ZestLog(LogLevel::Error, "WAL - cannot write the file header");
+    bool WAL::moveTo(const std::filesystem::path& target) {
+        std::lock_guard<std::mutex> lock(this->mtx);
+        if (!this->wal.is_open()) {
+            this->open();
+        }
+        if (!this->hasRecords) {
+            return this->wal.is_open();
+        }
+        this->wal.clear();
+        if (!this->syncLocked()) {
             return false;
         }
-        return true;
-    }
-
-    void WAL::clear() {
-        std::lock_guard<std::mutex> lock(this->mtx);
-        if (this->canClear) {
-            this->wal.close();
-            this->wal.open(this->WalPath, std::ios::out | std::ios::binary | std::ios::trunc);
-            this->wal.close();
-            this->wal.open(this->WalPath, std::ios::in | std::ios::out | std::ios::binary | std::ios::app);
-            this->writeHeader();
-            this->canClear = false;
-            this->dirty = false;
+        this->wal.close();
+        std::error_code ec;
+        std::filesystem::create_directories(target.parent_path(), ec);
+        std::filesystem::rename(this->WalPath, target, ec);
+        this->open();
+        if (ec) {
+            ZestLog(LogLevel::Error, std::format("WAL - cannot move {}: {}", this->WalPath.string(), ec.message()));
         }
+        return !ec && this->wal.is_open();
     }
 
     bool WAL::append(const std::string& cmd, uint64_t* seqOut) {
@@ -79,7 +83,7 @@ namespace Zest {
             return false;
         }
         this->wal.clear();
-        this->canClear = true;
+        this->hasRecords = true;
 
         uint32_t size = static_cast<uint32_t>(cmd.size());
         uint64_t seq = nextSeq.fetch_add(1);
@@ -88,10 +92,14 @@ namespace Zest {
         }
 
         const uint32_t crc = recordCrc(size, cmd, seq);
-        this->wal.write(reinterpret_cast<const char*>(&size), sizeof(size));
-        this->wal.write(reinterpret_cast<const char*>(&crc), sizeof(crc));
-        this->wal.write(cmd.c_str(), static_cast<long int>(size));
-        this->wal.write(reinterpret_cast<const char*>(&seq), sizeof(seq));
+        this->record.assign(reinterpret_cast<const char*>(&size), sizeof(size));
+        this->record.append(reinterpret_cast<const char*>(&crc), sizeof(crc));
+        this->record += cmd;
+        this->record.append(reinterpret_cast<const char*>(&seq), sizeof(seq));
+        this->wal.write(this->record.data(), static_cast<std::streamsize>(this->record.size()));
+        if (this->record.capacity() > MAX_KEPT_RECORD) {
+            this->record = std::string();
+        }
         this->dirty = true;
 
         if (!this->wal.good()) {
@@ -103,6 +111,10 @@ namespace Zest {
 
     bool WAL::sync() {
         std::lock_guard<std::mutex> lock(this->mtx);
+        return this->syncLocked();
+    }
+
+    bool WAL::syncLocked() {
         if (!this->dirty) {
             return true;
         }
@@ -129,41 +141,43 @@ namespace Zest {
     std::vector<WalEntry> WAL::getCmds() {
         std::lock_guard<std::mutex> lock(this->mtx);
         std::vector<WalEntry> res;
+        this->wal.flush();
+        read(this->WalPath, res);
+        return res;
+    }
 
-        if (!this->wal.is_open()) {
-            ZestLog(LogLevel::Error, "WAL::getCmds - WAL not open");
-            return res;
+    bool WAL::read(const std::filesystem::path& path, std::vector<WalEntry>& entries) {
+        std::ifstream in(path, std::ios::binary | std::ios::ate);
+        if (!in) {
+            return !std::filesystem::exists(path);
         }
+        std::streamoff left = in.tellg() - static_cast<std::streamoff>(WAL_MAGIC.size());
 
-        this->wal.clear();
-        this->wal.seekg(0, std::ios::end);
-        const std::streamoff fileSize = this->wal.tellg();
-
-        this->wal.seekg(static_cast<std::streamoff>(WAL_MAGIC.size()), std::ios::beg);
+        in.seekg(static_cast<std::streamoff>(WAL_MAGIC.size()), std::ios::beg);
         uint32_t size;
         uint32_t crc;
         uint64_t seq;
-        while (this->wal.read(reinterpret_cast<char*>(&size), sizeof(size)) && this->wal.read(reinterpret_cast<char*>(&crc), sizeof(crc))) {
+        constexpr std::streamoff FIXED_SIZE = sizeof(size) + sizeof(crc) + sizeof(seq);
+        while (left > 0) {
             // A length past the end of the file is a record cut by a crash (or garbage): do not allocate it
-            if (static_cast<std::streamoff>(size) > fileSize - this->wal.tellg()) {
-                ZestLog(LogLevel::Warning, "WAL::getCmds - Truncated record, stopping");
-                break;
+            if (!in.read(reinterpret_cast<char*>(&size), sizeof(size)) || !in.read(reinterpret_cast<char*>(&crc), sizeof(crc)) || static_cast<std::streamoff>(size) > left - FIXED_SIZE) {
+                ZestLog(LogLevel::Warning, std::format("WAL - Truncated record in {}, stopping", path.string()));
+                return false;
             }
             std::string cmd(size, '\0');
-            if (!this->wal.read(cmd.data(), static_cast<std::streamsize>(size)) || !this->wal.read(reinterpret_cast<char*>(&seq), sizeof(seq))) {
-                break;
+            if (!in.read(cmd.data(), static_cast<std::streamsize>(size)) || !in.read(reinterpret_cast<char*>(&seq), sizeof(seq))) {
+                ZestLog(LogLevel::Warning, std::format("WAL - Truncated record in {}, stopping", path.string()));
+                return false;
             }
             // The records after a damaged one may depend on it: the replay stops there instead of skipping it
             if (recordCrc(size, cmd, seq) != crc) {
-                ZestLog(LogLevel::Error, std::format("WAL::getCmds - Record {} of {} fails its checksum, stopping the replay of this WAL there", res.size() + 1, this->WalPath.string()));
-                break;
+                ZestLog(LogLevel::Error, std::format("WAL - Record {} of {} fails its checksum, stopping the replay of this WAL there", entries.size() + 1, path.string()));
+                return false;
             }
-            res.push_back({ std::move(cmd), seq });
+            entries.push_back({ std::move(cmd), seq });
+            left -= FIXED_SIZE + static_cast<std::streamoff>(size);
         }
-
-        this->wal.clear();
-        this->wal.seekg(0, std::ios::end);
-        return res;
+        return true;
     }
 
 } // namespace Zest

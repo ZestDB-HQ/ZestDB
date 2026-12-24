@@ -75,30 +75,47 @@ TEST_CASE_METHOD(WALFixture, "WAL getCmds multiple entries ordered by sequence",
     }
 }
 
-TEST_CASE_METHOD(WALFixture, "WAL clear empties the file", "[wal]") {
+TEST_CASE_METHOD(WALFixture, "WAL moveTo moves the records and goes on with an empty file", "[wal]") {
+    const bool fsyncOnWrite = GENERATE(false, true);
+    settings.fsyncOnWrite = fsyncOnWrite;
+    const fs::path first = testDir / "a" / "b" / "WAL";
+    const fs::path second = testDir / "c" / "WAL";
     WAL wal(settings, walPath);
-    wal.append("test");
-    wal.clear();
-    auto cmds = wal.getCmds();
-    REQUIRE(cmds.empty());
+    REQUIRE(wal.append("one"));
+    REQUIRE(wal.moveTo(first)); // not synced before: the move does it
+    REQUIRE(wal.getCmds().empty());
+    REQUIRE(wal.append("two"));
+    REQUIRE(wal.getCmds().size() == 1);
+    REQUIRE(wal.getCmds()[0].cmd == "two");
+
+    std::vector<WalEntry> moved;
+    REQUIRE(WAL::read(first, moved));
+    REQUIRE(moved.size() == 1);
+    REQUIRE(moved[0].cmd == "one");
+
+    REQUIRE(wal.moveTo(second));
+    REQUIRE(wal.moveTo(testDir / "d" / "WAL")); // nothing left to move
+    REQUIRE_FALSE(fs::exists(testDir / "d"));
+    REQUIRE(WAL::read(testDir / "d" / "WAL", moved));
+    REQUIRE(moved.size() == 1);
 }
 
-TEST_CASE_METHOD(WALFixture, "WAL double clear is no-op", "[wal]") {
+TEST_CASE_METHOD(WALFixture, "WAL moveTo keeps the records it cannot move", "[wal]") {
+    std::ofstream(testDir / "file") << "not a folder";
     WAL wal(settings, walPath);
-    wal.append("test");
-    wal.clear();
-    wal.clear();
-    auto cmds = wal.getCmds();
-    REQUIRE(cmds.empty());
+    REQUIRE(wal.append("one"));
+    REQUIRE_FALSE(wal.moveTo(testDir / "file" / "WAL"));
+    REQUIRE(wal.append("two"));
+    REQUIRE(wal.getCmds().size() == 2);
+    REQUIRE(wal.moveTo(testDir / "moved"));
+    REQUIRE(wal.getCmds().empty());
 }
 
-TEST_CASE_METHOD(WALFixture, "WAL clear then append then clear", "[wal]") {
+TEST_CASE_METHOD(WALFixture, "WAL writes again a header cut by a crash", "[wal]") {
+    std::ofstream(walPath, std::ios::binary) << "ZW";
     WAL wal(settings, walPath);
-    wal.clear();
-    wal.append("newcmd");
-    wal.clear();
-    auto cmds = wal.getCmds();
-    REQUIRE(cmds.empty());
+    REQUIRE(wal.append("one"));
+    REQUIRE(wal.getCmds().size() == 1);
 }
 
 TEST_CASE_METHOD(WALFixture, "WAL preserves command with newlines", "[wal]") {
@@ -190,7 +207,7 @@ TEST_CASE_METHOD(WALFixture, "WAL files start with a versioned header", "[wal][c
     WAL wal(settings, walPath);
     REQUIRE(readFile(walPath) == std::string("ZWAL\x01", 5));
     REQUIRE(wal.append("a"));
-    wal.clear();
+    REQUIRE(wal.moveTo(testDir / "moved"));
     REQUIRE(readFile(walPath) == std::string("ZWAL\x01", 5));
 }
 

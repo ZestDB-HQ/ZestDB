@@ -14,10 +14,17 @@
 
 namespace Zest {
 
+    namespace fs = std::filesystem;
+
+    // Few, so that the commands still get their share of the disk
+    static constexpr size_t FLUSH_THREADS = 4;
+
     ShardManager::ShardManager(Settings& baseSettings, int numShardsCount)
         : settings(baseSettings),
+          flushingPath(baseSettings.DbPath / "shards" / "flushing"),
           numShards(numShardsCount),
-          threadPool(std::make_unique<ThreadPool>(std::thread::hardware_concurrency() > 0 ? std::thread::hardware_concurrency() : 8)) {
+          threadPool(std::make_unique<ThreadPool>(std::thread::hardware_concurrency() > 0 ? std::thread::hardware_concurrency() : 8)),
+          syncPool(static_cast<size_t>(numShardsCount)) {
         for (int i = 0; i < this->numShards; ++i) {
             this->shards.push_back(std::make_unique<Shard>(baseSettings, i));
         }
@@ -37,8 +44,8 @@ namespace Zest {
         return this->shards[static_cast<size_t>(shardId)]->get(key);
     }
 
-    ResultType ShardManager::peek(const std::string& key) {
-        return this->shards[static_cast<size_t>(this->getShardId(key))]->peek(key);
+    ResultType ShardManager::peek(const std::string& key, IndexEntry* readAt) {
+        return this->shards[static_cast<size_t>(this->getShardId(key))]->peek(key, readAt);
     }
 
     ResultType ShardManager::set(const std::string& key, const std::string& value, uint64_t expiresAt, bool returnOld) {
@@ -56,9 +63,9 @@ namespace Zest {
         return this->shards[static_cast<size_t>(shardId)]->replace(key, value, expiresAt);
     }
 
-    ResultType ShardManager::cas(const std::string& key, const std::string& expected, const std::string& value, uint64_t& expiresAt) {
+    ResultType ShardManager::cas(const std::string& key, const std::string& expected, const std::string& value, uint64_t& expiresAt, const IndexEntry* readAt) {
         int shardId = this->getShardId(key);
-        return this->shards[static_cast<size_t>(shardId)]->cas(key, expected, value, expiresAt);
+        return this->shards[static_cast<size_t>(shardId)]->cas(key, expected, value, expiresAt, readAt);
     }
 
     ResultType ShardManager::setTTL(const std::string& key, uint64_t expiresAt) {
@@ -228,6 +235,10 @@ namespace Zest {
         return this->shards[static_cast<size_t>(shardId)]->exists(key);
     }
 
+    bool ShardManager::hasRoom(const std::string& key) {
+        return this->shards[static_cast<size_t>(this->getShardId(key))]->hasRoom(key);
+    }
+
     ResultType ShardManager::count(const ValidationRule& valid) {
         std::vector<std::future<size_t>> futures;
         for (auto& shard : this->shards) {
@@ -248,12 +259,27 @@ namespace Zest {
     }
 
     void ShardManager::flush() {
+        std::lock_guard<std::mutex> turn(this->flushMtx);
+        this->syncWAL(); // so that little is left to sync under the locks
+        bool ok = true;
+        {
+            // All at once: every record that stays is newer than those that go. A `multi` is logged in one shard only, so a
+            // record left behind could bring back an older value of another shard's key.
+            const auto order = this->lockAllWrites();
+            const fs::path target = this->flushingPath / std::format("{:020}", WAL::nextSequence());
+            for (auto& shard : this->shards) {
+                ok = shard->getWAL().moveTo(target / std::to_string(shard->getShardId()) / "WAL") && ok;
+                ok = shard->pushIndex() && ok;
+            }
+        }
+
+        // Not the pool of the pattern commands, which would wait for the disk
+        ThreadPool pool(FLUSH_THREADS);
         std::vector<std::future<bool>> results;
         for (auto& shard : this->shards) {
             Shard* rawShard = shard.get();
-            results.push_back(this->threadPool->enqueue([rawShard]() { return rawShard->flushData(); }));
+            results.push_back(pool.enqueue([rawShard]() { return rawShard->syncData(); }));
         }
-        bool ok = true;
         for (auto& result : results) {
             ok = result.get() && ok;
         }
@@ -261,7 +287,17 @@ namespace Zest {
             ZestLog(LogLevel::Error, "ShardManager - a shard failed to flush, keeping every WAL");
             return;
         }
-        this->clearAllWAL();
+        // Renamed first: a crash during the deletion must not leave a part of the records
+        const fs::path flushed = this->flushingPath.parent_path() / "flushed";
+        std::error_code ec;
+        fs::remove_all(flushed, ec);
+        if (fs::exists(this->flushingPath, ec)) {
+            fs::rename(this->flushingPath, flushed, ec);
+            if (ec) {
+                ZestLog(LogLevel::Error, std::format("ShardManager - cannot delete the flushed WALs: {}", ec.message()));
+            }
+            fs::remove_all(flushed, ec);
+        }
     }
 
     void ShardManager::stop() {
@@ -408,18 +444,26 @@ namespace Zest {
         return logged;
     }
 
-    void ShardManager::clearAllWAL() {
-        for (auto& shard : this->shards) {
-            shard->getWAL().clear();
-        }
-    }
-
     void ShardManager::replayAllWAL(const std::function<std::string(const std::string&)>& execCmdFunc) {
+        std::vector<fs::path> unfinished; // the oldest flush first
+        std::error_code ec;
+        for (auto it = fs::directory_iterator(this->flushingPath, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            unfinished.push_back(it->path());
+        }
+        std::sort(unfinished.begin(), unfinished.end());
 
         std::vector<WalEntry> allWalEntries;
 
         for (auto& shard : this->shards) {
-            std::vector<WalEntry> cmds = shard->getWAL().getCmds();
+            std::vector<WalEntry> cmds;
+            bool whole = true; // as in a single file, nothing is replayed after a damaged record
+            for (const fs::path& flush : unfinished) {
+                whole = whole && WAL::read(flush / std::to_string(shard->getShardId()) / "WAL", cmds);
+            }
+            if (whole) {
+                std::vector<WalEntry> current = shard->getWAL().getCmds();
+                cmds.insert(cmds.end(), std::make_move_iterator(current.begin()), std::make_move_iterator(current.end()));
+            }
 
             allWalEntries.insert(allWalEntries.end(), std::make_move_iterator(cmds.begin()), std::make_move_iterator(cmds.end()));
         }
@@ -440,9 +484,25 @@ namespace Zest {
     }
 
     bool ShardManager::syncWAL() {
+        std::vector<std::future<bool>> others;
+        WAL* first = nullptr;
         bool ok = true;
         for (auto& shard : this->shards) {
-            ok = shard->getWAL().sync() && ok;
+            WAL* wal = &shard->getWAL();
+            if (!wal->needsSync()) {
+                continue;
+            }
+            if (!this->settings.fsyncOnWrite) {
+                ok = wal->sync() && ok;
+            } else if (!first) {
+                first = wal;
+            } else {
+                others.push_back(this->syncPool.enqueue([wal]() { return wal->sync(); }));
+            }
+        }
+        ok = (!first || first->sync()) && ok; // here, so that a write to one shard needs no other thread
+        for (auto& other : others) {
+            ok = other.get() && ok;
         }
         return ok;
     }

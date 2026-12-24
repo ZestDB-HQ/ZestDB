@@ -36,11 +36,11 @@ namespace Zest {
     }
 
     /// A byte count: a positive integer, or a string with a `KB`, `MB` or `GB` suffix (powers of 1024), such as `10MB`.
-    static uint64_t parseSize(const fkyaml::node& value, const std::string& where) {
+    static uint64_t parseSize(const fkyaml::node& value, const std::string& where, const std::string& key) {
         if (value.is_integer()) {
             const auto bytes = value.get_value<int64_t>();
             if (bytes <= 0) {
-                throw std::runtime_error(std::format("{}: bandwidthLimit must be positive", where));
+                throw std::runtime_error(std::format("{}: {} must be positive", where, key));
             }
             return static_cast<uint64_t>(bytes);
         }
@@ -53,7 +53,7 @@ namespace Zest {
         const std::pair<const char*, uint64_t> units[] = { { "", 1 }, { "B", 1 }, { "KB", 1ULL << 10 }, { "MB", 1ULL << 20 }, { "GB", 1ULL << 30 } };
         const auto* found = std::ranges::find_if(units, [&unit](const auto& u) { return unit == u.first; });
         if (ec != std::errc() || end == text.data() || number == 0 || found == std::end(units) || number > UINT64_MAX / found->second) {
-            throw std::runtime_error(std::format("{}: invalid bandwidthLimit '{}' (use a byte count or a KB, MB or GB suffix)", where, text));
+            throw std::runtime_error(std::format("{}: invalid {} '{}' (use a byte count or a KB, MB or GB suffix)", where, key, text));
         }
         return number * found->second;
     }
@@ -85,7 +85,7 @@ namespace Zest {
             throw std::runtime_error(std::format("{}: burst must be at least 1", where));
         }
         if (node.contains("bandwidthLimit") && !node["bandwidthLimit"].is_null()) {
-            limits.bandwidthLimit = parseSize(node["bandwidthLimit"], where);
+            limits.bandwidthLimit = parseSize(node["bandwidthLimit"], where, "bandwidthLimit");
         }
         return limits;
     }
@@ -258,6 +258,13 @@ namespace Zest {
             result.MaxKeySize = getOr<unsigned int>(node, "MaxKeySize", defaults.MaxKeySize);
             result.MaxValueSize = getOr<unsigned int>(node, "MaxValueSize", defaults.MaxValueSize);
             result.CacheSize = getOr<unsigned int>(node, "CacheSize", defaults.CacheSize);
+            if (node.contains("CacheMemory") && !node["CacheMemory"].is_null()) {
+                result.CacheMemory = parseSize(node["CacheMemory"], "config", "CacheMemory");
+            }
+            // 0, the default, is how scfg writes "no limit" back
+            if (node.contains("IndexMemory") && !node["IndexMemory"].is_null() && !(node["IndexMemory"].is_integer() && node["IndexMemory"].get_value<int64_t>() == 0)) {
+                result.IndexMemory = parseSize(node["IndexMemory"], "config", "IndexMemory");
+            }
             result.CompactingInterval = getOr<unsigned int>(node, "CompactingInterval", defaults.CompactingInterval);
             result.FlushInterval = getOr<unsigned int>(node, "FlushInterval", defaults.FlushInterval);
             int dbPort = getOr<int>(node, "DBPort", defaults.DBPort);
@@ -653,6 +660,8 @@ namespace Zest {
         node["MaxKeySize"] = this->settings.MaxKeySize;
         node["MaxValueSize"] = this->settings.MaxValueSize;
         node["CacheSize"] = this->settings.CacheSize;
+        node["CacheMemory"] = this->settings.CacheMemory;
+        node["IndexMemory"] = this->settings.IndexMemory;
         node["CompactingInterval"] = this->settings.CompactingInterval;
         node["FlushInterval"] = this->settings.FlushInterval;
         node["DBPort"] = static_cast<int>(this->settings.DBPort);
@@ -689,6 +698,8 @@ namespace Zest {
         j["MaxKeySize"] = this->settings.MaxKeySize;
         j["MaxValueSize"] = this->settings.MaxValueSize;
         j["CacheSize"] = this->settings.CacheSize;
+        j["CacheMemory"] = this->settings.CacheMemory;
+        j["IndexMemory"] = this->settings.IndexMemory;
         j["CompactingInterval"] = this->settings.CompactingInterval;
         j["FlushInterval"] = this->settings.FlushInterval;
         j["DBPort"] = this->settings.DBPort;

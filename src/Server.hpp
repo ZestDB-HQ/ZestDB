@@ -160,7 +160,7 @@ namespace Zest {
         void watch_deadline();
         /// Queues a reply and starts writing if no write is in progress (asio allows one write at a time per stream).
         /// `closeAfter` closes the connection once everything queued has been sent.
-        void queue_write(const std::string& message, bool closeAfter = false);
+        void queue_write(std::string message, bool closeAfter = false);
         /// Writes the first queued reply, then the next ones in turn.
         void do_write();
 

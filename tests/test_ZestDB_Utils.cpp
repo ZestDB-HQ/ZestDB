@@ -1,6 +1,7 @@
 #include <catch2/catch_all.hpp>
 
 #include "ZestDB.hpp"
+#include "lib/json.hpp"
 
 using namespace Zest;
 
@@ -62,6 +63,19 @@ TEST_CASE("responseToJson affectedRows", "[utils]") {
     ResultType r{ ResultType::Code::Success, "ok", 42 };
     auto json = ZestDB::responseToJson(r);
     REQUIRE(json.find("\"affectedRows\":42") != std::string::npos);
+}
+
+TEST_CASE("responseToJson writes every byte like the JSON library", "[utils]") {
+    const auto expected = [](const std::string& text) { return R"({"affectedRows":1,"code":0,"response":)" + nlohmann::json(text).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "}"; };
+    for (int byte = 0; byte < 256; byte++) {
+        INFO("byte " << byte);
+        for (const std::string& text : { std::string(1, static_cast<char>(byte)), "ab" + std::string(1, static_cast<char>(byte)) + "cd" }) {
+            REQUIRE(ZestDB::responseToJson({ ResultType::Code::Success, text, 1 }) == expected(text));
+        }
+    }
+    for (const char* text : { "caf\xc3\xa9", "\xf0\x9f\x8d\x8b", "[1, 2", "{" }) {
+        REQUIRE(ZestDB::responseToJson({ ResultType::Code::Success, text, 1 }) == expected(text));
+    }
 }
 
 TEST_CASE("responseToJson value that only looks like JSON", "[utils]") {

@@ -3,6 +3,8 @@ SegSize: 67108864
 MaxKeySize: 255
 MaxValueSize: 100000
 CacheSize: 2000
+CacheMemory: 256MB
+IndexMemory: 0
 CompactingInterval: 300
 FlushInterval: 10
 

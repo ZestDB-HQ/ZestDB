@@ -262,7 +262,7 @@ namespace Zest {
                     }
 
                     final_result += '\n';
-                    this->queue_write(final_result, should_close);
+                    this->queue_write(std::move(final_result), should_close);
 
                     if (!should_close) {
                         this->do_read_size();
@@ -655,10 +655,10 @@ namespace Zest {
         });
     }
 
-    void Session::queue_write(const std::string& message, bool closeAfter) {
+    void Session::queue_write(std::string message, bool closeAfter) {
         bool write_in_progress = !write_queue_.empty();
-        write_queue_.push_back(message);
         unsent_ += message.size();
+        write_queue_.push_back(std::move(message));
         closing_ = closeAfter;
 
         if (!write_in_progress) {

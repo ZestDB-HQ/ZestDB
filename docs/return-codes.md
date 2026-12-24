@@ -101,6 +101,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | 503 | `WalWriteFailed` | The write was applied but could not be logged in the WAL. For `getdel` / `getset`, `response` still holds the previous value. |
 | 504 | `ArchiveFailed` | `save` could not create the archive (or an archive or a restore is already in progress). |
 | 505 | `RestoreFailed` | `restore` could not extract or swap the files, or an archive or a restore is already in progress. The database keeps its previous data. |
+| 506 | `IndexFull` | The key is new and the index has reached [`IndexMemory`](configuration.md#memory). Existing keys can still be changed and deleted. For a `multi`, nothing was applied. |
 
 ## 6xx - Scripts
 

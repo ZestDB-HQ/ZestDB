@@ -145,6 +145,7 @@ namespace Zest {
         perShard("zestdb_keys", "gauge", "Keys stored; expired keys count until the next compaction drops them.", [](Shard& s) { return s.keyCount(); });
         perShard("zestdb_live_bytes", "gauge", "Bytes of segment data the live keys point to.", [](Shard& s) { return s.liveBytes(); });
         perShard("zestdb_stored_bytes", "gauge", "Bytes written to the data segments, live or dead.", [](Shard& s) { return s.storedBytes(); });
+        perShard("zestdb_index_bytes", "gauge", "Memory taken by the keys (limited by IndexMemory).", [](Shard& s) { return s.indexMemory(); });
         perShard("zestdb_cache_entries", "gauge", "Keys in the LRU cache.", [](Shard& s) { return s.cacheEntries(); });
         perShard("zestdb_cache_capacity", "gauge", "Maximum number of keys in the LRU cache (CacheSize).", [](Shard& s) { return s.cacheCapacity(); });
         perShard("zestdb_compactions_total", "counter", "Compactions run since startup.", [](const Shard& s) { return s.compactions(); });

@@ -536,7 +536,7 @@ namespace Zest {
         } else if (!readLastValue(sv, words[2], value)) {
             result.code = ResultType::Code::InvalidValueFormat;
         } else {
-            result = this->set(std::string(words[1]), value, 0, c.name == "getset");
+            result = this->set(std::string(words[1]), std::move(value), 0, c.name == "getset");
         }
         return result;
     }
@@ -557,7 +557,7 @@ namespace Zest {
         } else if (!readLastValue(sv, words[3], value)) {
             result.code = ResultType::Code::InvalidValueFormat;
         } else {
-            result = this->set(std::string(words[1]), value, ttl);
+            result = this->set(std::string(words[1]), std::move(value), ttl);
         }
         return result;
     }
@@ -620,7 +620,7 @@ namespace Zest {
             } else if (hasOption && !parseTTL(words.back(), true, ttl)) {
                 result.code = ResultType::Code::InvalidTtl;
             } else {
-                result = this->setnx(std::string(words[1]), value, ttl);
+                result = this->setnx(std::string(words[1]), std::move(value), ttl);
             }
         }
         return result;
@@ -757,7 +757,7 @@ namespace Zest {
         } else if (!expectedOk || !readQuoted(sv, valuePos, value) || !onlySpacesFrom(sv, valuePos)) {
             result.code = ResultType::Code::InvalidValueFormat;
         } else {
-            result = this->cas(std::string(words[1]), expected, value);
+            result = this->cas(std::string(words[1]), expected, std::move(value));
         }
         return result;
     }
@@ -1100,6 +1100,15 @@ namespace Zest {
             }
             this->settings.CacheSize = uintVal;
             valueSet = true;
+        } else if (param == "cachememory" || param == "indexmemory") {
+            // Read back from config.yaml as a signed integer
+            uint64_t bytes = 0;
+            if (!parseNumber(valueStr, bytes) || (bytes == 0 && param == "cachememory") || bytes > INT64_MAX) {
+                result.code = ResultType::Code::InvalidConfigValue;
+                return result;
+            }
+            (param == "cachememory" ? this->settings.CacheMemory : this->settings.IndexMemory) = bytes;
+            valueSet = true;
         } else if (param == "compactinginterval") {
             if (!parseNumber(valueStr, uintVal) || uintVal == 0) {
                 result.code = ResultType::Code::InvalidConfigValue;
@@ -1353,7 +1362,7 @@ namespace Zest {
         oss << "\n";
         oss << "Config Parameters:" << "\n";
         oss << "  SegSize(int), MaxKeySize(int), MaxValueSize(int), "
-               "CacheSize(int), CompactingInterval(int), FlushInterval(int), "
+               "CacheSize(int), CacheMemory(int), IndexMemory(int), CompactingInterval(int), FlushInterval(int), "
                "isDebug(bool), jsonOnly(bool), readOnly(bool), "
                "NetworkValidationStr(string), ArchiveCreationDelay(int), "
                "AutoArchiveSaving(bool)"

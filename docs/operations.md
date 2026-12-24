@@ -54,7 +54,7 @@ docker run -it -p 7321:7321 -p 1237:1237 \
 - The entire database directory, scripts included, can be zipped into an archive stored in a separate `ArchiveStoragePath`, named after its creation time in UTC (`zestdb_archive_2026-11-15_10-00-00.123456789.zip`).
 - Automatic archiving at a configurable `ArchiveCreationDelay` (in seconds), resuming from the most recent archive on restart. It can be disabled entirely with `AutoArchiveSaving`.
 - Manual archiving on demand via the `save` command (admin role).
-- Commands are blocked only while the shards are flushed and the file sizes recorded. Compaction is paused while the flushed files are copied to a snapshot, and the zip is built from that copy.
+- Commands are blocked only while the last writes are flushed and the file sizes recorded: a first flush runs before that, without blocking them. Compaction is paused while the flushed files are copied to a snapshot, and the zip is built from that copy.
 - `ArchiveRetention` keeps the N most recent archives and deletes the older ones.
 - `lsaves` (admin role) lists the available archives, oldest first.
 - `restore <archive.zip>` (admin role) replaces the database with an archive of `ArchiveStoragePath`.
@@ -158,8 +158,9 @@ The same HTTP server serves every statistic at `/metrics`, in the Prometheus tex
 | `zestdb_keys` | gauge | `shard` | Keys stored; expired keys count until the next compaction. |
 | `zestdb_live_bytes` | gauge | `shard` | Bytes of segment data the live keys point to. |
 | `zestdb_stored_bytes` | gauge | `shard` | Bytes written to the segments, live or dead. |
+| `zestdb_index_bytes` | gauge | `shard` | Memory taken by the keys, limited by [`IndexMemory`](configuration.md#memory). |
 | `zestdb_cache_entries` | gauge | `shard` | Keys in the LRU cache. |
-| `zestdb_cache_capacity` | gauge | `shard` | Capacity of the LRU cache (`CacheSize`). |
+| `zestdb_cache_capacity` | gauge | `shard` | Maximum number of keys in the LRU cache (`CacheSize`); it holds fewer when `CacheMemory` is reached first. |
 | `zestdb_compactions_total` | counter | `shard` | Compactions run since startup. |
 | `zestdb_rate_limited_total` | counter | `user` | Commands refused by the user's rate or bandwidth limit (users with a limit only). |
 | `zestdb_connections` | gauge | | Open TCP client connections. |

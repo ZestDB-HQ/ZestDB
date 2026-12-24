@@ -59,9 +59,9 @@ These results are from a laptop, with the Python client and the server side by s
 
 | Workload | Result |
 | --- | ---: |
-| `set`, batches of 10,000 | ~190-240k ops/s |
-| `get`, cold / hot keys | ~110k / ~125-135k ops/s |
-| 16 concurrent clients, 80% GET | ~310k ops/s |
+| `set`, batches of 10,000 | ~290k ops/s |
+| `get`, cold / hot keys | ~220k / ~300k ops/s |
+| 16 concurrent clients, 80% GET | ~650k ops/s |
 
 ## Documentation
 

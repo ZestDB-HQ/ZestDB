@@ -217,5 +217,5 @@ The branch must be up to date with its target, and only merge commits are allowe
 │   └── lib/                      # vendored third-party headers
 ├── tests/                        # Catch2 tests, and shutdown.sh for the real server
 ├── examples/                     # Lua scripts, Python scripts (recipes, transactions, observe), Docker Compose examples (app, full, monitoring, replication, tls)
-└── benchmark/                    # Python benchmark scripts and results
+└── benchmark/                    # Python benchmark scripts
 ```

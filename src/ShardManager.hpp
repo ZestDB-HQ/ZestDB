@@ -1,7 +1,9 @@
 #pragma once
 
+#include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <vector>
@@ -69,16 +71,15 @@ namespace Zest {
         /// Sorted matching keys of every shard as a JSON array (the `limit` smallest ones with a limit).
         ResultType keys(const ValidationRule& valid);
 
-        /// Flushes every shard in parallel, then clears every WAL. If one shard fails, all the WALs are kept, since the
-        /// replay needs every shard's records to keep their global order.
+        /// Moves the WALs to `<DbPath>/shards/flushing/`, flushes every shard in parallel, then deletes the moved WALs. The
+        /// requests go on meanwhile: the writes only wait while the WALs are moved. If a step fails, all the moved WALs are kept
+        /// until the next flush that succeeds, since the replay needs every shard's records to keep their global order.
         void flush();
         /// flush(), then stops every shard.
         void stop();
         /// Blocks the compaction of every shard for as long as the returned locks live (used while an archive copies the files).
         std::vector<std::shared_lock<std::shared_mutex>> pauseCompaction();
-        /// Empties the WAL of every shard.
-        void clearAllWAL();
-        /// Reads the WAL of every shard, replays all the records through `execCmdFunc` in sequence order, then flushes.
+        /// Reads the WAL of every shard, with those that an unfinished flush left, replays all the records through `execCmdFunc` in sequence order, then flushes.
         void replayAllWAL(const std::function<std::string(const std::string&)>& execCmdFunc);
         /// `stored` is the result of a read: Success if its value equals `expected`, KeyNotFound or ValueMismatch
         /// otherwise. With a null `expected`, Success if the key does not exist, KeyExists otherwise.
@@ -112,6 +113,8 @@ namespace Zest {
         int getShardId(const std::string& key) const;
 
         Settings settings;
+        std::filesystem::path flushingPath; // where flush() moves the WALs, in a folder named after the next sequence number
+        std::mutex flushMtx;                // held by a whole flush()
         int numShards;
         std::vector<std::unique_ptr<Shard>> shards;
         std::unique_ptr<ThreadPool> threadPool;

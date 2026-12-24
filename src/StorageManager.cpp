@@ -104,12 +104,12 @@ namespace Zest {
                 ZestLog(LogLevel::Warning, std::format("StorageManager - Ignoring unexpected file: {}", entry.path().string()));
                 continue;
             }
-            this->segments[segId] = std::make_unique<DataSegment>(this->settings, segId);
+            this->segments[segId] = std::make_shared<DataSegment>(this->settings, segId);
             nb++;
         }
 
         if (nb == 0) {
-            this->segments[1] = std::make_unique<DataSegment>(this->settings, 1);
+            this->segments[1] = std::make_shared<DataSegment>(this->settings, 1);
             this->latestSegmentId = 1;
         } else {
             uint32_t maxId = 0;
@@ -171,7 +171,7 @@ namespace Zest {
         } else {
             uint32_t nextId = currentId + 1;
 
-            this->segments[nextId] = std::make_unique<DataSegment>(this->settings, nextId);
+            this->segments[nextId] = std::make_shared<DataSegment>(this->settings, nextId);
             this->latestSegmentId.store(nextId);
             seg = this->segments[nextId].get();
         }
@@ -184,7 +184,7 @@ namespace Zest {
             ZestLog(LogLevel::Debug, std::format("StorageManager::append - segment {} full, creating new segment", seg->getSegmentId()));
             uint32_t nextId = this->latestSegmentId.load() + 1;
 
-            this->segments[nextId] = std::make_unique<DataSegment>(this->settings, nextId);
+            this->segments[nextId] = std::make_shared<DataSegment>(this->settings, nextId);
             this->latestSegmentId.store(nextId);
             result = this->appendToSegment(this->segments[nextId].get(), value);
         }
@@ -242,17 +242,17 @@ namespace Zest {
     }
 
     bool StorageManager::flush(const std::unordered_set<uint32_t>* ids) {
-        std::vector<DataSegment*> toSync;
+        std::vector<std::shared_ptr<DataSegment>> toSync;
         {
             std::lock_guard<std::mutex> lock(this->mtx);
             for (const auto& [id, seg] : this->segments) {
                 if (!ids || ids->contains(id)) {
-                    toSync.push_back(seg.get());
+                    toSync.push_back(seg);
                 }
             }
         }
         bool ok = true;
-        for (DataSegment* seg : toSync) {
+        for (const auto& seg : toSync) {
             ok = seg->flush() && ok;
         }
         return ok;

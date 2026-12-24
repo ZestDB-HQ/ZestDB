@@ -68,8 +68,7 @@ namespace Zest {
     } // namespace
 
     IndexManager::IndexManager(Settings& set, const std::function<bool(const IndexEntry&)>& isStored)
-        : settings(set),
-          canFlush(false) {
+        : settings(set) {
         ZestLog(LogLevel::Info, "Opening INDEX file...");
         this->indexPath = set.IndexPath;
 
@@ -110,7 +109,7 @@ namespace Zest {
         if (data.empty()) {
             this->index.seekp(0, std::ios::end);
             this->index.write(INDEX_MAGIC.data(), static_cast<std::streamsize>(INDEX_MAGIC.size()));
-            this->canFlush = true;
+            this->canPush = true;
         } else {
             if (!data.starts_with(INDEX_MAGIC)) {
                 ZestLog(LogLevel::Warning, std::format("IndexManager - {} has a damaged file header, reading its records anyway", this->indexPath.string()));
@@ -173,7 +172,7 @@ namespace Zest {
         this->index.clear();
         const std::string record = encodeRecord(entry);
         this->index.write(record.data(), static_cast<std::streamsize>(record.size()));
-        this->canFlush = true;
+        this->canPush = true;
         if (this->changes) {
             this->changes->records += record;
         }
@@ -312,7 +311,7 @@ namespace Zest {
     std::optional<std::unordered_set<uint32_t>> IndexManager::compact(const std::function<bool(const std::unordered_set<uint32_t>&)>& syncValues) {
         ZestLog(LogLevel::Debug, "Starting index compaction...");
         {
-            std::unique_lock<std::mutex> lock(this->mtx);
+            std::scoped_lock lock(this->fileMtx, this->mtx);
             this->changes.emplace();
         }
 
@@ -329,14 +328,15 @@ namespace Zest {
         });
         bool written = tmp.good() && (!syncValues || syncValues(used)) && flush_and_fsync(tmp, tmpPath);
 
+        std::lock_guard<std::mutex> fileLock(this->fileMtx);
         std::unique_lock<std::mutex> lock(this->mtx);
         // Replayed after the entries above, the last record of a key wins: the new file gives the same state as the current one.
         // Only what was already synced is synced again: the values of the later records may not be on disk yet. The lock is
         // released meanwhile, so that no command waits for the disk.
-        while (written && this->changes && this->changes->synced > 0) {
+        if (written && this->changes && this->changes->synced > 0) {
             const std::string synced = this->changes->records.substr(0, this->changes->synced);
             this->changes->records.erase(0, synced.size());
-            this->changes->synced = 0;
+            this->changes->pushed -= synced.size();
             lock.unlock();
             tmp.write(synced.data(), static_cast<std::streamsize>(synced.size()));
             written = flush_and_fsync(tmp, tmpPath);
@@ -365,7 +365,8 @@ namespace Zest {
             return std::nullopt;
         }
 
-        this->canFlush = !added.empty();
+        this->canPush = false;
+        this->canSync = !added.empty();
         std::vector<std::string> expired;
         this->memoryTree.scan("", [&expired, now = nowMs()](std::string_view key, const Location& loc) {
             if (loc.expiresAt != 0 && loc.expiresAt <= now) {
@@ -383,18 +384,43 @@ namespace Zest {
     }
 
     bool IndexManager::flush() {
-        std::unique_lock<std::mutex> lock(this->mtx);
+        return this->push() && this->sync();
+    }
 
-        if (this->canFlush) {
-            if (!flush_and_fsync(this->index, this->indexPath)) {
-                return false;
-            }
-            this->canFlush = false;
-            if (this->changes) {
-                this->changes->synced = this->changes->records.size();
-            }
+    bool IndexManager::push() {
+        std::lock_guard<std::mutex> lock(this->mtx);
+        if (!this->canPush) {
+            return true;
+        }
+        if (!this->index.flush().good()) {
+            ZestLog(LogLevel::Error, std::format("IndexManager::push - cannot write to {}", this->indexPath.string()));
+            return false;
+        }
+        this->canPush = false;
+        this->canSync = true;
+        if (this->changes) {
+            this->changes->pushed = this->changes->records.size();
         }
         return true;
+    }
+
+    bool IndexManager::sync() {
+        std::lock_guard<std::mutex> fileLock(this->fileMtx);
+        std::unique_lock<std::mutex> lock(this->mtx);
+        if (!this->canSync) {
+            return true;
+        }
+        this->canSync = false;
+        const size_t pushed = this->changes ? this->changes->pushed : 0;
+        lock.unlock();
+        const bool ok = sync_to_disk(this->indexPath);
+        lock.lock();
+        if (!ok) {
+            this->canSync = true;
+        } else if (this->changes) {
+            this->changes->synced = pushed;
+        }
+        return ok;
     }
 
 } // namespace Zest

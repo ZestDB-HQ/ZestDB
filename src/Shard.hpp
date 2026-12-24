@@ -72,10 +72,14 @@ namespace Zest {
         using AddStats = void (PerfMonitoring::*)(bool isCacheMiss, double latency);
         std::vector<std::string> matchingKeys(const ValidationRule& valid, AddStats addStats = nullptr);
 
-        /// fsyncs the segments and the index. @return false if either failed.
+        /// fsyncs the segments and the index. The requests go on meanwhile: only the writes made before the call are sure to be
+        /// on disk. @return false if either failed.
         bool flushData();
-        /// flushData(), then clears the WAL, which the synced files now make useless. The WAL is kept if the flush failed.
-        void flush();
+        /// flushData() in two steps, the first one without waiting for the disk. The writes made in between stay out of the INDEX
+        /// file as long as they fit in its buffer: their WAL records may not be written yet, and replaying the older ones over
+        /// them would mix two states of a key.
+        bool pushIndex();
+        bool syncData();
         /// Moves the live values out of the mostly dead segments, rewrites the index, then deletes the segments nothing points to.
         /// The requests go on meanwhile: `readMtx` is only taken to update the index and to delete the files, and never during an
         /// fsync unless the new INDEX could not be written.
@@ -171,7 +175,7 @@ namespace Zest {
         std::unique_ptr<StorageManager> storageManager;
         std::unique_ptr<LRUCache> cache;
 
-        std::shared_mutex readMtx;       // shared by reads, exclusive for writes, flushes and the short steps of a compaction
+        std::shared_mutex readMtx;       // shared by reads, exclusive for writes and the short steps of a compaction
         std::shared_mutex compactionMtx; // exclusive during compaction, shared while an archive copies the files
         std::mutex writeOrderMtx;
 

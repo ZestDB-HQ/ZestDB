@@ -62,7 +62,7 @@ namespace Zest {
         /// Writes to `seg` and turns the offset it returns into a location.
         IndexEntry appendToSegment(DataSegment* seg, const std::string& value);
 
-        std::unordered_map<uint32_t, std::unique_ptr<DataSegment>> segments;
+        std::unordered_map<uint32_t, std::shared_ptr<DataSegment>> segments; // shared with a flush, which goes on if one is removed
         std::atomic<uint32_t> latestSegmentId;
         std::mutex mtx; // guards the segment map against append and compaction
         Settings& settings;

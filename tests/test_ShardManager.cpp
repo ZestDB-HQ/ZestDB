@@ -1,5 +1,11 @@
+#include <atomic>
 #include <catch2/catch_all.hpp>
+#include <chrono>
 #include <filesystem>
+#include <format>
+#include <fstream>
+#include <mutex>
+#include <thread>
 
 #include "ShardManager.hpp"
 
@@ -96,10 +102,126 @@ TEST_CASE_METHOD(ShardManagerFixture, "ShardManager flush", "[shardmanager]") {
     REQUIRE_NOTHROW(sm.flush());
 }
 
-TEST_CASE_METHOD(ShardManagerFixture, "ShardManager clearAllWAL", "[shardmanager]") {
+TEST_CASE_METHOD(ShardManagerFixture, "ShardManager replays the WALs of an unfinished flush before the current ones", "[shardmanager][wal]") {
+    const fs::path flushing = testDir / "shards" / "flushing";
+    const bool damaged = GENERATE(false, true);
+    {
+        ShardManager sm(settings, 1);
+        WAL& wal = sm.getShards()[0]->getWAL();
+        REQUIRE(wal.append("one"));
+        REQUIRE(wal.moveTo(flushing / "00000000000000000001" / "0" / "WAL"));
+        REQUIRE(wal.append("two"));
+        REQUIRE(wal.moveTo(flushing / "00000000000000000002" / "0" / "WAL"));
+        REQUIRE(wal.append("three"));
+        REQUIRE(wal.sync());
+        fs::create_directories(testDir / "crash");
+        fs::copy(testDir / "shards", testDir / "crash" / "shards", fs::copy_options::recursive); // closing it flushes
+    }
+    settings.DbPath = testDir / "crash";
+    const fs::path left = testDir / "crash" / "shards" / "flushing";
+    if (damaged) {
+        const fs::path file = left / "00000000000000000002" / "0" / "WAL";
+        fs::resize_file(file, fs::file_size(file) - 1);
+    }
+
+    ShardManager sm(settings, 1);
+    std::vector<std::string> replayed;
+    sm.replayAllWAL([&](const std::string& cmd) {
+        replayed.push_back(cmd);
+        return "ok";
+    });
+    REQUIRE(replayed == (damaged ? std::vector<std::string>{ "one" } : std::vector<std::string>{ "one", "two", "three" }));
+    REQUIRE_FALSE(fs::exists(left));
+    REQUIRE_FALSE(fs::exists(left.parent_path() / "flushed"));
+    REQUIRE(sm.getShards()[0]->getWAL().getCmds().empty());
+}
+
+TEST_CASE_METHOD(ShardManagerFixture, "ShardManager keeps the moved WALs until a flush succeeds", "[shardmanager][wal]") {
+    const fs::path flushing = testDir / "shards" / "flushing";
+    ShardManager sm(settings, 2);
+    REQUIRE(sm.getShards()[0]->getWAL().append("zero"));
+    REQUIRE(sm.getShards()[1]->getWAL().append("one"));
+    const fs::path target = flushing / std::format("{:020}", WAL::nextSequence());
+    fs::create_directories(target);
+    std::ofstream(target / "1") << "in the way of the folder of shard 1";
+    sm.flush();
+    REQUIRE(sm.getShards()[1]->getWAL().getCmds().size() == 1);
+    std::vector<WalEntry> kept;
+    REQUIRE(WAL::read(target / "0" / "WAL", kept));
+    REQUIRE(kept.size() == 1);
+
+    REQUIRE(sm.getShards()[0]->getWAL().append("next")); // the next flush uses another folder
+    sm.flush();
+    REQUIRE_FALSE(fs::exists(flushing));
+    REQUIRE(sm.getShards()[1]->getWAL().getCmds().empty());
+}
+
+// A `multi` is logged in one shard only: if the shards moved their WAL in turn, one that stays could be older than one that goes
+TEST_CASE_METHOD(ShardManagerFixture, "ShardManager moves no WAL while a write is in progress on any shard", "[shardmanager][wal]") {
+    ShardManager sm(settings, 2);
+    WAL& first = sm.getShards()[0]->getWAL();
+    REQUIRE(first.append("one"));
+    std::unique_lock<std::mutex> write(sm.getShards()[1]->writeOrderMutex());
+    std::thread flusher([&sm] { sm.flush(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const size_t kept = first.getCmds().size();
+    write.unlock();
+    flusher.join();
+    REQUIRE(kept == 1);
+    REQUIRE(first.getCmds().empty());
+}
+
+TEST_CASE_METHOD(ShardManagerFixture, "ShardManager flushes while writes go on without losing any", "[shardmanager][wal]") {
+    constexpr int writers = 4;
+    constexpr int keys = 50;
+    constexpr int rounds = 40;
+    settings.fsyncOnWrite = false;
+    {
+        ShardManager sm(settings, 4);
+        std::atomic<bool> done = false;
+        std::atomic<int> failed = 0;
+        std::thread flusher([&] {
+            do {
+                sm.flush();
+            } while (!done);
+        });
+        std::vector<std::thread> threads;
+        for (int w = 0; w < writers; w++) {
+            threads.emplace_back([&, w] {
+                for (int round = 0; round < rounds; round++) {
+                    for (int i = 0; i < keys; i++) {
+                        const std::string key = std::format("k{}_{}", w, i);
+                        const std::string value = std::to_string(round);
+                        const auto order = sm.lockWrites(key);
+                        const bool ok = sm.set(key, value).code == ResultType::Code::Success && sm.appendToWAL(key, key + " " + value);
+                        failed += ok && sm.syncWAL(key) ? 0 : 1;
+                    }
+                }
+            });
+        }
+        for (auto& t : threads) {
+            t.join();
+        }
+        done = true;
+        flusher.join();
+        REQUIRE(failed == 0);
+        fs::create_directories(testDir / "crash");
+        fs::copy(testDir / "shards", testDir / "crash" / "shards", fs::copy_options::recursive);
+    }
+    settings.DbPath = testDir / "crash";
     ShardManager sm(settings, 4);
-    sm.set("key1", "val1");
-    REQUIRE_NOTHROW(sm.clearAllWAL());
+    sm.replayAllWAL([&](const std::string& cmd) {
+        const size_t space = cmd.find(' ');
+        sm.set(cmd.substr(0, space), cmd.substr(space + 1));
+        return "ok";
+    });
+    int wrong = 0;
+    for (int w = 0; w < writers; w++) {
+        for (int i = 0; i < keys; i++) {
+            wrong += sm.get(std::format("k{}_{}", w, i)).response == std::to_string(rounds - 1) ? 0 : 1;
+        }
+    }
+    REQUIRE(wrong == 0);
 }
 
 TEST_CASE_METHOD(ShardManagerFixture, "ShardManager replayAllWAL", "[shardmanager]") {

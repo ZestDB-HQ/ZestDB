@@ -156,7 +156,7 @@ TEST_CASE_METHOD(ShardFixture, "Shard delBy tombstones matching keys", "[shard]"
 TEST_CASE_METHOD(ShardFixture, "Shard flush", "[shard]") {
     Shard shard(settings, 0);
     shard.set("key1", "value1");
-    REQUIRE_NOTHROW(shard.flush());
+    REQUIRE(shard.flushData());
 }
 
 TEST_CASE_METHOD(ShardFixture, "Shard stop single execution", "[shard]") {
@@ -218,7 +218,7 @@ TEST_CASE_METHOD(ShardFixture, "Shard concurrent writes, flushes and compactions
         std::atomic<int> wrong = 0;
         std::thread flusher([&] {
             do {
-                shard.flush();
+                shard.flushData();
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             } while (!done);
         });

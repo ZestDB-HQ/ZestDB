@@ -54,7 +54,7 @@ docker run -it -p 7321:7321 -p 1237:1237 \
 - The entire database directory, scripts included, can be zipped into an archive stored in a separate `ArchiveStoragePath`, named after its creation time in UTC (`zestdb_archive_2026-11-15_10-00-00.123456789.zip`).
 - Automatic archiving at a configurable `ArchiveCreationDelay` (in seconds), resuming from the most recent archive on restart. It can be disabled entirely with `AutoArchiveSaving`.
 - Manual archiving on demand via the `save` command (admin role).
-- Commands are blocked only while the shards are flushed and the file sizes recorded. Compaction is paused while the flushed files are copied to a snapshot, and the zip is built from that copy.
+- Commands are blocked only while the last writes are flushed and the file sizes recorded: a first flush runs before that, without blocking them. Compaction is paused while the flushed files are copied to a snapshot, and the zip is built from that copy.
 - `ArchiveRetention` keeps the N most recent archives and deletes the older ones.
 - `lsaves` (admin role) lists the available archives, oldest first.
 - `restore <archive.zip>` (admin role) replaces the database with an archive of `ArchiveStoragePath`.

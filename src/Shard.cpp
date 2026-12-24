@@ -702,19 +702,19 @@ namespace Zest {
     }
 
     bool Shard::flushData() {
-        std::unique_lock<std::shared_mutex> lock(this->readMtx);
-        if (this->storageManager->flush() && this->indexManager->flush()) {
+        return this->pushIndex() && this->syncData();
+    }
+
+    bool Shard::pushIndex() {
+        return this->indexManager->push();
+    }
+
+    bool Shard::syncData() {
+        if (this->storageManager->flush() && this->indexManager->sync()) {
             return true;
         }
         ZestLog(LogLevel::Error, std::format("Shard {} - flush failed", this->shardId));
         return false;
-    }
-
-    void Shard::flush() {
-        // The WAL is only cleared once the data it protects is synced: a failed flush keeps it for the next replay
-        if (this->flushData()) {
-            this->wal->clear();
-        }
     }
 
     void Shard::stop() {

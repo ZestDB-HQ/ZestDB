@@ -898,15 +898,13 @@ namespace Zest {
     }
 
     void ZestDB::flush() {
-        std::unique_lock<std::shared_mutex> lock(this->writeMtx);
+        std::shared_lock<std::shared_mutex> lock(this->writeMtx);
         this->flushLocked();
     }
 
     void ZestDB::flushLocked() {
         ZestLog(LogLevel::Debug, "Flushing all shards...");
-        this->isFlushing.store(true);
         this->shardManager->flush();
-        this->isFlushing.store(false);
     }
 
     void ZestDB::replayWAL() {

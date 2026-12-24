@@ -89,8 +89,13 @@ namespace Zest {
         /// @return these segments, or nothing if the new file could not be written: the current one is then kept.
         std::optional<std::unordered_set<uint32_t>> compact(const std::function<bool(const std::unordered_set<uint32_t>&)>& syncValues = {});
 
-        /// fsyncs the INDEX file if records were appended since the last flush. @return false if the sync failed.
+        /// push(), then sync(). @return false if either failed.
         bool flush();
+        /// Writes the buffered records to the INDEX file, without waiting for the disk. @return false if the write failed.
+        bool push();
+        /// fsyncs the INDEX file, for the records pushed since the last sync. The other calls go on meanwhile.
+        /// @return false if the sync failed.
+        bool sync();
 
         /// Bytes of segment data the index points to. Expired keys count until the next compaction drops them.
         uint64_t liveBytes() const {
@@ -113,18 +118,21 @@ namespace Zest {
         std::filesystem::path indexPath;
         std::fstream index;
         std::mutex mtx;
+        std::mutex fileMtx; // taken before `mtx`: held by a whole sync(), and by compact() while it replaces the file
         Settings& settings;
 
         KeyTree memoryTree;
 
-        bool canFlush;                        // records were appended since the last fsync
+        bool canPush = false;                 // records were appended since the last push()
+        bool canSync = false;                 // records were pushed since the last fsync
         std::atomic<uint64_t> liveSize = 0;   // sum of the sizes in memoryTree, changed under `mtx`
         std::atomic<uint64_t> treeMemory = 0; // memoryTree.memory(), changed under `mtx`
 
         /// What append() wrote since compact() started to write the new file.
         struct Changes {
             std::string records;
-            size_t synced = 0; // how many of these bytes a flush() has synced: the WAL may have forgotten them
+            size_t pushed = 0; // how many of these bytes push() has written
+            size_t synced = 0; // how many of these bytes sync() has synced: the WAL may have forgotten them
         };
 
         std::optional<Changes> changes; // set while compact() writes the new file

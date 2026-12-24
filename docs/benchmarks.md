@@ -141,7 +141,7 @@ Throughput in ops/s, by batch size (commands per request).
 
 The modes run one after the other, in the order of the table. Those that overwrite values, like JSET, JDEL and SETEXAT, leave dead data that the server [compacts](architecture.md#durability-and-background-maintenance) while the next ones run, without slowing them much.
 
-The periodic flush (every 10 seconds here) pauses every command while it writes to the disk: under 0.5 s most of the time on 1 million keys, but up to 2.2 s in these runs. One such pause is enough to lower a figure that comes from a single run: without it, SETEX on 1 million keys runs at about 245k ops/s in batches of 1,000, not 159k.
+The periodic flush (every 10 seconds here) paused every command while it wrote to the disk in the version measured here: under 0.5 s most of the time on 1 million keys, but up to 2.2 s. It no longer does, but these figures were not measured again. One such pause is enough to lower a figure that comes from a single run: without it, SETEX on 1 million keys runs at about 245k ops/s in batches of 1,000, not 159k.
 
 **100,000 keys**
 

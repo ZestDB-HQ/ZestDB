@@ -38,7 +38,7 @@ ZestDB follows a layered design where each layer is independently testable:
 - Per-shard compactor threads: index and segment compaction.
 - Global flush thread: periodic disk synchronization.
 - Global archive (save) thread: periodic database zipping.
-- Thread pool: parallel execution of the pattern commands (`getby`, `setby`, `delby`, `count`, `keys`) and of the flushes, one task per shard.
+- Thread pool: parallel execution of the pattern commands (`getby`, `setby`, `delby`, `count`, `keys`), one task per shard. A flush starts its own four threads, so that these commands do not wait for the disk.
 - Replicator thread, on a replica only: the link to the primary (see [replication](#replication)).
 - Shared-mutex (`shared_mutex`) per shard allows concurrent reads while serializing writes.
 
@@ -82,7 +82,8 @@ ZestDB follows a layered design where each layer is independently testable:
 - Optional `fsyncOnWrite` to force a synchronous fsync after every write.
 - Each shard has a write order lock, held from a write until its record is appended. So the records of one key are numbered in the order its writes were applied, even when they come from several threads. A `setby` / `delby` holds the locks of every shard and is logged as one record (or key by key, when a trigger, a replica, an observer or a user's key prefix needs it), and a `multi` those of its shards, always taken in the same order. A `multi` also syncs its record before it changes the index, whose file is written as it goes: a crash cannot leave a part of it without the record that completes it. Triggers run after the lock is released.
 - On startup, WAL entries are collected, sorted by sequence number, and replayed to rebuild the in-memory state, after which the WAL is cleared.
-- The WAL is flushed and cleared together with the index and segments during a flush cycle.
+- A flush first moves the WAL of every shard to `shards/flushing/`, and the next writes go to new files. It then syncs the segments and the index, and deletes the moved files. If a step fails, they stay there until a flush succeeds; after a crash, they are replayed before the current ones.
+- The WALs are all moved at the same moment, under every write order lock, and deleted by a single rename (to `shards/flushed/`): a `multi` is logged in one shard only, so keeping a part of the older records could bring back an old value of another shard's key.
 - The WAL file starts with a versioned header (`ZWAL`), and every record carries a CRC-32. The replay of a shard's WAL stops at the first record that is cut short or fails its checksum, since the records after it may depend on it.
 
 ## Replication
@@ -107,7 +108,7 @@ ZestDB follows a layered design where each layer is independently testable:
 
 ## Durability and background maintenance
 
-- A flush thread periodically syncs in-memory changes (index and segments) to disk at a configurable `FlushInterval`. Every command waits until it ends: usually less than half a second with 1 million keys.
+- A flush thread periodically syncs in-memory changes (index and segments) to disk at a configurable `FlushInterval`. The commands go on during the syncs: the writes only wait while the WALs are moved, which takes a few milliseconds (more with `fsyncOnWrite`, as their last records must be synced first). `reload` and `scfg` wait for the flush to end.
 - A compactor thread per shard checks every second how much of its segment data is dead (overwritten or deleted values). It compacts the index and the segments once half of the data is dead, or after `CompactingInterval` seconds at most, which also drops the expired keys. Only one shard compacts at a time, to spare the disk. Its commands go on meanwhile: they only wait for short steps in memory, a few milliseconds each on 1 million keys, and never for its disk syncs. A slow disk that these syncs keep busy can still delay their own writes.
 - On boot, an index record whose value did not reach the disk before a crash is ignored: its key keeps its previous value, then the WAL replays the writes it holds.
 
@@ -126,6 +127,7 @@ The database directory (`DbPath`) is organized as follows:
       WAL          # write-ahead log of mutating commands
       seg/
         <id>.seg   # append-only value segments
+    flushing/      # the WALs of the flush in progress
 ```
 
 ### On-disk formats
@@ -140,4 +142,4 @@ The database directory (`DbPath`) is organized as follows:
 2. A repeated `set` on the same key appends a new index record, which replaces the previous one; nothing is rewritten in place.
 3. A `del` appends a tombstone record to the index and evicts the key from the cache.
 4. Compaction copies the live values out of the mostly dead segments, rewrites the index (without tombstones and expired keys), then deletes the segments nothing points to. Each step is on disk before the next one, so a crash in the middle loses nothing that was on disk. If the disk is full, the dead segments are deleted first, to make room for the new index.
-5. Flushing fsyncs the index and segments to disk and clears the WAL.
+5. Flushing moves the WAL away, fsyncs the segments and the index, then deletes the moved WAL.

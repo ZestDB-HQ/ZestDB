@@ -227,6 +227,20 @@ TEST_CASE_METHOD(IndexManagerFixture, "IndexManager flush with changes", "[index
     REQUIRE_NOTHROW(im.flush());
 }
 
+TEST_CASE_METHOD(IndexManagerFixture, "IndexManager sync leaves the records that were not pushed", "[indexmanager]") {
+    IndexManager im(settings);
+    const auto size = [this] { return fs::file_size(settings.IndexPath); };
+    const auto empty = size();
+    im.insert({ "a", 0, 1, 10, false });
+    REQUIRE(im.push());
+    im.insert({ "b", 10, 1, 10, false });
+    REQUIRE(im.sync());
+    const auto one = size() - empty;
+    REQUIRE(one > 0);
+    REQUIRE(im.flush());
+    REQUIRE(size() - empty == 2 * one);
+}
+
 TEST_CASE_METHOD(IndexManagerFixture, "IndexManager flush without changes", "[indexmanager]") {
     IndexManager im(settings);
     REQUIRE_NOTHROW(im.flush());

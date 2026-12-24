@@ -413,9 +413,9 @@ namespace Zest {
         bool validateKey(std::string_view key) const;
         bool validateValue(std::string_view value) const;
         bool isJsonValid(std::string_view value) const;
-        /// Flushes every shard under `writeMtx`.
+        /// Flushes every shard while the commands go on, under `writeMtx` in shared mode.
         void flush();
-        /// Flushes every shard; the caller holds `writeMtx` exclusively.
+        /// Flushes every shard; the caller holds `writeMtx`.
         void flushLocked();
         /// Replays the WAL left by the previous run, with the checks and triggers off, then flushes.
         void replayWAL();
@@ -488,7 +488,6 @@ namespace Zest {
         std::atomic<bool> replaying; // the WAL is being replayed: no new WAL records, no checks, no triggers
 
         std::shared_mutex writeMtx;
-        std::atomic<bool> isFlushing;
 
         std::mutex flushThreadMtx;
         std::mutex saveThreadMtx;

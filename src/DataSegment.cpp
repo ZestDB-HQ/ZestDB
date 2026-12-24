@@ -191,7 +191,7 @@ namespace Zest {
             }
             this->canFlush = false;
         }
-        if (sync_to_disk(this->path)) {
+        if (sync_to_disk(this->file, this->path)) { // by its handle: a compaction may delete the file meanwhile
             return true;
         }
         std::lock_guard<std::mutex> lock(this->mtx);

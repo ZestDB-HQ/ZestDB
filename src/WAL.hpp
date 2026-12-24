@@ -19,18 +19,19 @@ namespace Zest {
     /// Write-ahead log of one shard.
     ///
     /// Each write appends the command that reproduces its effect (`s k "v"`, `setexat ...`, `d k`, or a `multi` of them) before it is
-    /// acknowledged; on startup the records of every shard are merged by sequence number and replayed. Once the
-    /// index and segments are flushed, the WAL is cleared.
+    /// acknowledged; on startup the records of every shard are merged by sequence number and replayed. A flush
+    /// moves the file away, syncs the index and segments, then deletes it (see ShardManager::flush()).
     ///
     /// The file starts with `ZWAL` and a version byte. Record format: `uint32 length`, `uint32 crc`, the command,
     /// `uint64 sequence`; the CRC-32 covers the length, the command and the sequence.
     class WAL {
     public:
         /// Opens (or creates) the WAL file in append mode.
-        WAL(Settings& set, const std::filesystem::path& walPath);
+        WAL(Settings& set, std::filesystem::path walPath);
 
-        /// Empties the file, if something was appended since the last clear (called after a successful flush).
-        void clear();
+        /// Moves the file to `target` and goes on with an empty one, if it holds records. The moved records are as safe as after
+        /// a sync(). @return false if they could not be synced or moved: they are then still in the current file.
+        bool moveTo(const std::filesystem::path& target);
 
         /// Appends one record. It is buffered: call sync() before acknowledging the write.
         /// @param seq  receives the record's sequence number, if not null.
@@ -43,6 +44,9 @@ namespace Zest {
 
         /// Reads every record of the file up to the first one that is cut by a crash or fails its checksum.
         std::vector<WalEntry> getCmds();
+        /// Adds the records of the file at `path` to `entries`, as getCmds() does. A missing file has none.
+        /// @return false if the reading stopped before the end of the file.
+        static bool read(const std::filesystem::path& path, std::vector<WalEntry>& entries);
 
         /// Makes the next sequence numbers start at `next` or above, so new records come after the replayed ones.
         static void advanceSequence(uint64_t next);
@@ -54,11 +58,13 @@ namespace Zest {
         std::fstream wal;
         std::filesystem::path WalPath;
         std::mutex mtx;
-        bool canClear;      // something was appended since the last clear
-        bool dirty = false; // records were appended since the last sync
+        bool hasRecords = false; // the file holds records
+        bool dirty = false;      // records were appended since the last sync
 
-        /// Writes the file header to the empty file and syncs it. @return false if the write failed.
-        bool writeHeader();
+        /// Opens the file, and writes its header if it is new.
+        void open();
+        /// sync(), for a caller that holds `mtx`.
+        bool syncLocked();
     };
 
 } // namespace Zest

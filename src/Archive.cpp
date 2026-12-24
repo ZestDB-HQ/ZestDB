@@ -106,6 +106,7 @@ namespace Zest {
             fs::path folder_to_zip;
             fs::path archivePath;
             std::vector<std::pair<fs::path, std::uintmax_t>> toCopy;
+            this->flush(); // while the commands go on, so that little is left to flush under the lock
             auto compactionLocks = this->shardManager->pauseCompaction();
             {
                 std::unique_lock<std::shared_mutex> lock(this->writeMtx);

@@ -525,6 +525,15 @@ namespace Zest {
         return { ResultType::Code::Success, reply.dump(), 1 };
     }
 
+    bool ZestDB::serveHttp() {
+        // httplib's IPv6 socket also accepts IPv4 clients (IPV6_V6ONLY off)
+        return this->srv->listen(dualStackAvailable() ? "::" : "0.0.0.0", this->settings.WebPort);
+    }
+
+    void ZestDB::waitForHttp() {
+        this->srv->wait_until_ready();
+    }
+
     void ZestDB::startReplicationLog() {
         if (this->replicationLog->active()) {
             return;

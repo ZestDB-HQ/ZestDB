@@ -277,10 +277,15 @@ namespace Zest {
             return this->ioCtx;
         }
 
-        /// The HTTP stats server, prepared by the constructor; main() makes it listen on `WebPort`.
+        /// The HTTP stats server, prepared by the constructor; main() runs it with serveHttp().
         httplib::Server& httpServer() {
             return *this->srv;
         }
+
+        /// Runs the HTTP stats server on `WebPort` until stop(). @return false if it cannot listen.
+        bool serveHttp();
+        /// Blocks until the HTTP server listens, or has failed to.
+        void waitForHttp();
 
         /// Every statistic in the Prometheus text format, served at `/metrics` by the HTTP server.
         std::string prometheusMetrics();

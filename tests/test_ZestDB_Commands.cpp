@@ -2642,3 +2642,27 @@ TEST_CASE("The server refuses to start rather than lose the writes it cannot rep
         REQUIRE(db.execCmd(std::format("g k{}", i)).response == value);
     }
 }
+
+TEST_CASE("delby refuses a limit it cannot read", "[commands]") {
+    TempDbDir tmp("zestdb_test_delby_limit", "", testPort());
+    ZestDB db;
+    REQUIRE(db.execCmd("multi\nset k1 \"v\"\nset k2 \"v\"").code == ResultType::Code::Success);
+    for (const char* cmd : { "delby sw k limit 1", "delby sw k lim", "delby sw k lim x", "delby sw k 1", "delby sw k lim 1 2" }) {
+        INFO(cmd);
+        REQUIRE(db.execCmd(cmd).code == ResultType::Code::InvalidLimit);
+    }
+    REQUIRE(db.execCmd("count").response == "2");
+    REQUIRE(db.execCmd("delby sw k LIM 1").affectedRows == 1);
+    REQUIRE(db.execCmd("delby sw k").affectedRows == 1);
+}
+
+TEST_CASE("A crash in the middle of a restore keeps the previous data", "[commands][restore]") {
+    TempDbDir tmp("zestdb_test_restore_crash", "", testPort());
+    {
+        ZestDB db;
+        REQUIRE(db.execCmd("s a \"1\"").code == ResultType::Code::Success);
+    }
+    fs::rename(tmp.dir / "db" / "shards", tmp.dir / "db" / ".restore-previous");
+    ZestDB db;
+    REQUIRE(db.get("a").response == "1");
+}

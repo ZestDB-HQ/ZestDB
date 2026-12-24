@@ -870,12 +870,7 @@ namespace Zest {
             std::string mode = toLowerStr(words[1]);
             std::string_view pattern = words[2];
             unsigned int limit = UINT_MAX;
-            bool limitOk = true;
-            for (size_t i = 3; i < words.size(); i++) {
-                if (toLowerStr(words[i]) == "lim" && i + 1 < words.size()) {
-                    limitOk = parseNumber(words[i + 1], limit);
-                }
-            }
+            const bool limitOk = words.size() == 3 || (words.size() == 5 && toLowerStr(words[3]) == "lim" && parseNumber(words[4], limit));
             auto [valid, validMode] = this->createValidationRule(mode, pattern);
             if (!limitOk) {
                 result.code = ResultType::Code::InvalidLimit;

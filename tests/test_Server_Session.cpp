@@ -1115,3 +1115,52 @@ TEST_CASE_METHOD(SessionFixture, "The failures of an unknown user name are not k
     }
     REQUIRE(db->authAllowed(name, "10.0.0.1")); // no entry: the memory it would take has no other bound than the attempts
 }
+
+TEST_CASE_METHOD(SessionFixture, "A client that does not read its replies stops being served, not remembered", "[session]") {
+    constexpr int BATCHES = 12;
+    REQUIRE(db->execCmd(std::format("s big \"{}\"", std::string(9000, 'x'))).code == ResultType::Code::Success);
+    Client c;
+    REQUIRE(login(c, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    std::string payload; // about 9 MB of replies
+    for (int i = 0; i < 1000; i++) {
+        payload += be32(5) + "g big";
+    }
+    payload += be32(6) + "incr n";
+    for (int i = 0; i < BATCHES; i++) {
+        asio::write(c.sock, asio::buffer(be32(static_cast<uint32_t>(payload.size())) + payload));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    REQUIRE(std::stoi(db->execCmd("g n").response) < BATCHES);
+
+    // Once it reads, it gets every reply
+    std::string buf(1 << 20, '\0');
+    for (std::ptrdiff_t lines = 0; lines < BATCHES * 2001;) { // two line breaks between two replies, one at the end of a batch
+        const size_t got = c.sock.read_some(asio::buffer(buf));
+        lines += std::count(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(got), '\n');
+    }
+    REQUIRE(db->execCmd("g n").response == std::to_string(BATCHES));
+}
+
+TEST_CASE_METHOD(SessionFixture, "A batch stops once its replies are too large", "[session]") {
+    REQUIRE(db->execCmd(std::format("s big \"{}\"", std::string(9900, 'x'))).code == ResultType::Code::Success);
+    Client c;
+    REQUIRE(login(c, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    std::string payload;
+    for (int i = 0; i < 8000; i++) { // 79 MB of replies
+        payload += be32(5) + "g big";
+    }
+    payload += be32(10) + "s last \"1\"";
+    asio::write(c.sock, asio::buffer(be32(static_cast<uint32_t>(payload.size())) + payload));
+    std::string reply;
+    std::string buf(1 << 20, '\0');
+    for (std::ptrdiff_t lines = 0; lines < 2 * 8000 + 1;) { // two line breaks between two replies, one at the end
+        const size_t got = c.sock.read_some(asio::buffer(buf));
+        reply.append(buf, 0, got);
+        lines += std::count(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(got), '\n');
+    }
+    REQUIRE(reply.size() < 70'000'000);
+    REQUIRE(Client::countOf(reply, "\"code\":") == 8001); // the clients wait for one reply per command
+    REQUIRE(reply.ends_with(ZestDB::responseToJson({ ResultType::Code::PayloadTooLarge }) + "\n"));
+    REQUIRE(c.send("exists big").find("true") != std::string::npos);
+    REQUIRE(db->execCmd("exists last").response == "false");
+}

@@ -291,6 +291,12 @@ namespace Zest {
         if (!fs::exists(this->settings.DbPath)) {
             fs::create_directories(this->settings.DbPath);
         }
+        // A crash between the two renames of a restore: the data is only there
+        const fs::path previous = this->settings.DbPath / ".restore-previous";
+        if (fs::exists(previous) && !fs::exists(this->settings.DbPath / "shards")) {
+            ZestLog(LogLevel::Warning, "A restore was interrupted, going back to the data before it");
+            fs::rename(previous, this->settings.DbPath / "shards");
+        }
     }
 
     ResultType ZestDB::loadScript(const std::string& name, const std::string& code) {
@@ -329,7 +335,8 @@ namespace Zest {
             ZestLog(LogLevel::Error, std::format("ZestDB::validateKey - The key is too long ! MaxKeySize : {}", this->settings.MaxKeySize));
             return false;
         }
-        return true;
+        // Only a script can send one: the WAL and the replicas would read another command back
+        return !key.empty() && key.find_first_of(" \t\r\n") == std::string_view::npos;
     }
 
     bool ZestDB::validateValue(std::string_view value) const {

@@ -122,7 +122,8 @@ namespace Zest {
     private:
         friend class ObserverHub;
 
-        /// Reads the 4-byte length of the next request (or closes the session while draining).
+        /// Reads the 4-byte length of the next request (or closes the session while draining). Waits first until the client
+        /// has read enough of the earlier replies (MAX_UNSENT).
         void do_read_size();
         /// Reads a request of `size` bytes, runs each of its commands, syncs the WAL once, then sends all the replies.
         void do_read_command(uint32_t size);
@@ -171,7 +172,9 @@ namespace Zest {
         static constexpr uint32_t MAX_PAYLOAD_SIZE = 64 * 1024 * 1024;
         // shortcut: bounded in events, not bytes; with values near SegSize a frame can reach several hundred MB
         static constexpr size_t MAX_EVENTS_PER_FRAME = 1024;
-        static constexpr size_t MAX_UNSENT = size_t{ 16 } * 1024 * 1024; // bytes waiting for a slow observer
+        static constexpr size_t MAX_UNSENT = size_t{ 16 } * 1024 * 1024; // bytes waiting for a client that does not read them
+        static constexpr size_t MAX_REPLY_SIZE = MAX_PAYLOAD_SIZE;       // past it, the rest of a batch is not run
+        static constexpr uint64_t MAX_REFUSALS = 1'000'000;              // replies to commands not run, before closing the connection
         static constexpr std::chrono::seconds HEARTBEAT_INTERVAL{ 1 };
         static constexpr size_t SNAPSHOT_CHUNK = size_t{ 1024 } * 1024;
 
@@ -216,6 +219,7 @@ namespace Zest {
         size_t unsent_ = 0;              // bytes of write_queue_
         bool closing_ = false;           // close once the queue is written
         bool waitingForRequest_ = false; // idle: waiting for the length of the next request
+        bool paused_ = false;            // no request is read until the queue gets shorter
         bool draining_ = false;          // the server is stopping
     };
 

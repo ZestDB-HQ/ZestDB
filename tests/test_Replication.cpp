@@ -312,3 +312,67 @@ TEST_CASE("Replication over TLS checks the primary's certificate", "[replication
     }
     fs::remove_all(root);
 }
+
+TEST_CASE("A replica keeps a write it could not store for later", "[replication][e2e]") {
+    const fs::path root = fs::temp_directory_path() / "zestdb_test_replica_full";
+    fs::remove_all(root);
+    const std::string replication = "  role: replica\n  primary: 127.0.0.1:29741\n  user: repl\n  password: p\n";
+    const std::string big(2000, 'v');
+    {
+        Node primary(root / "primary", 29741, "  historySize: 1000\n");
+        primary.start();
+        {
+            // Segments too small for the value: its write fails, as on a full disk
+            Node replica(root / "replica", 29743, replication, "SegSize: 1000\nMaxValueSize: 100\n");
+            replica.start();
+            REQUIRE(primary.db->execCmd("s a \"1\"").code == ResultType::Code::Success);
+            REQUIRE(replica.eventuallyHas("a", "1"));
+            REQUIRE(primary.db->execCmd("s big \"" + big + "\"").code == ResultType::Code::Success);
+            REQUIRE(primary.db->execCmd("s after \"1\"").code == ResultType::Code::Success);
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+        Node replica(root / "replica", 29743, replication);
+        replica.start();
+        CHECK(replica.eventuallyHas("after", "1"));
+        CHECK(replica.db->execCmd("g big").response == big);
+    }
+    fs::remove_all(root);
+}
+
+TEST_CASE("A full sync that is cut keeps the replica's old position and history together", "[replication][e2e]") {
+    const fs::path root = fs::temp_directory_path() / "zestdb_test_replica_cut";
+    fs::remove_all(root);
+    {
+        Node replica(root / "replica", 29745, "  role: replica\n  primary: 127.0.0.1:29747\n  user: repl\n  password: p\n");
+        fs::create_directories(replica.dir / "db");
+        std::ofstream(replica.dir / "db" / "replication.state") << "OLD 5000\n";
+
+        // A primary that starts a full sync of the history NEW, and dies before its end
+        asio::io_context ctx;
+        asio::ip::tcp::acceptor acceptor(ctx, { asio::ip::make_address("127.0.0.1"), 29747 });
+        const auto frame = [](asio::ip::tcp::socket& from) {
+            uint32_t size = 0;
+            asio::read(from, asio::buffer(&size, 4));
+            std::string bytes(ntohl(size), '\0');
+            asio::read(from, asio::buffer(bytes));
+            return bytes.substr(4);
+        };
+        const auto item = [](const std::string& text) {
+            const auto be32 = [](size_t n) {
+                const uint32_t v = htonl(static_cast<uint32_t>(n));
+                return std::string(reinterpret_cast<const char*>(&v), 4);
+            };
+            return be32(text.size() + 4) + be32(text.size()) + text;
+        };
+        replica.start();
+        for (int i = 0; i < 2; i++) {
+            asio::ip::tcp::socket link(ctx);
+            acceptor.accept(link);
+            frame(link);
+            asio::write(link, asio::buffer(std::string(R"({"affectedRows":0,"code":0,"response":""})") + "\n"));
+            CHECK(frame(link) == "replicate OLD 5000");
+            asio::write(link, asio::buffer(std::string(R"({"affectedRows":0,"code":0,"response":{"mode":"fullsync","historyId":"NEW","nextSeq":9}})") + "\n" + item("9 snapshot 1000")));
+        }
+    }
+    fs::remove_all(root);
+}

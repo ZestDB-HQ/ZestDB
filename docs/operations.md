@@ -61,7 +61,7 @@ docker run -it -p 7321:7321 -p 1237:1237 \
 - `lsaves` (admin role) lists the available archives, oldest first.
 - `restore <archive.zip>` (admin role) replaces the database with an archive of `ArchiveStoragePath`.
   - The archive is extracted first while the database keeps serving; commands are then blocked only while the shards are closed, swapped and reopened.
-  - If anything fails, the previous data is kept.
+  - If anything fails, the previous data is kept. If the server stops in the middle, the next start goes back to it.
   - The archive's WAL is not replayed (archives are taken right after a flush, so it is empty).
   - Only the data is restored: the scripts currently loaded are kept.
 

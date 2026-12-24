@@ -1555,3 +1555,19 @@ TEST_CASE_METHOD(ScriptFixture, "too many or too large arguments fail the call, 
     REQUIRE(db->execCmd(R"(call count "a" "b")").response == "2");
     REQUIRE(db->execCmd(R"(s big:1 "v")").code == ResultType::Code::Success);
 }
+
+TEST_CASE_METHOD(ScriptFixture, "a script cannot write a key that the WAL would read back as something else", "[scripts]") {
+    REQUIRE(load("raw", R"lua(
+        zest.register_function("raw", function(key) zest.set(key, "v") end)
+        zest.register_function("two", function() zest.set("a b", "v") end)
+        zest.register_function("line", function() zest.set("a\nd", "v") end)
+    )lua")
+                .code == ResultType::Code::Success);
+    for (const char* cmd : { "call two", "call line", "call raw \"\"", "call raw \"a\tb\"" }) {
+        INFO(cmd);
+        const ResultType r = db->execCmd(cmd);
+        REQUIRE(r.code == ResultType::Code::ScriptError);
+        REQUIRE(r.response.find("code 201") != std::string::npos);
+    }
+    REQUIRE(db->execCmd("count").response == "0");
+}

@@ -157,7 +157,6 @@ else()
     target_compile_options(zestcore PUBLIC
         -Wall -Wextra -Wpedantic -Wsign-conversion -Wshadow -Wunused -Wnon-virtual-dtor -Wno-deprecated-declarations
         $<$<BOOL:${ZESTDB_WARNINGS_AS_ERRORS}>:-Werror>
-        $<$<CONFIG:Release>:-O3>
         $<$<CONFIG:Debug>:-g3 -O0>)
     if(ZESTDB_SANITIZE)
         # The sanitizer instrumentation makes GCC report false positives inside std::regex
@@ -184,6 +183,10 @@ if(ZESTDB_BUILD_TESTS)
     file(GLOB ZEST_TESTS CONFIGURE_DEPENDS tests/test_*.cpp)
     add_executable(zestdb_tests ${ZEST_TESTS})
     target_link_libraries(zestdb_tests PRIVATE zestcore Catch2::Catch2WithMain)
+    if(NOT MSVC)
+        # The test files only: they compile 3 times faster, and the code they test stays optimized
+        target_compile_options(zestdb_tests PRIVATE $<$<CONFIG:Release>:-O0>)
+    endif()
     list(APPEND CMAKE_MODULE_PATH ${catch2_SOURCE_DIR}/extras)
     include(Catch)
     catch_discover_tests(zestdb_tests)

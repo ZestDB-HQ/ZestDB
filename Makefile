@@ -4,7 +4,15 @@ else
     BUILD_TYPE = Release
 endif
 
-BUILD_DIR = build/$(BUILD_TYPE)
+BUILD_ROOT = build
+# WSL reads and writes the Windows disks very slowly: from there, build in the Linux home instead
+ifneq ($(WSL_DISTRO_NAME),)
+ifneq ($(filter /mnt/%,$(CURDIR)),)
+    EMPTY =
+    BUILD_ROOT = $(HOME)/.cache/zestdb-build$(subst $(EMPTY) ,_,$(CURDIR))
+endif
+endif
+BUILD_DIR = $(BUILD_ROOT)/$(BUILD_TYPE)
 OUTPUT = bin/zestdb
 # A plain --parallel makes `make` start every file at once, and each compiler takes up to 1.5 GB
 JOBS ?= 6
@@ -17,10 +25,10 @@ $(BUILD_DIR)/CMakeCache.txt:
 
 tests: $(BUILD_DIR)/CMakeCache.txt
 	cmake --build $(BUILD_DIR) --parallel $(JOBS)
-	ctest --test-dir $(BUILD_DIR) --output-on-failure
+	ctest --test-dir $(BUILD_DIR) --parallel $(JOBS) --output-on-failure
 
 clean:
-	rm -rf build bin obj test_bin
+	rm -rf build $(BUILD_ROOT) bin obj test_bin
 
 run: all
 	./$(OUTPUT)

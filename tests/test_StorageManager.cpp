@@ -72,8 +72,27 @@ TEST_CASE_METHOD(StorageManagerFixture, "StorageManager removeUnusedSegments", "
     sm.append("a");
     sm.append("b");
     sm.flush();
-    std::vector<uint32_t> used = { 1 };
-    sm.removeUnusedSegments(used);
+    sm.removeUnusedSegments({ 1 });
+}
+
+TEST_CASE_METHOD(StorageManagerFixture, "StorageManager copies stored values and deletes their old segment", "[storagemanager][compaction]") {
+    StorageManager sm(settings);
+    const std::string value(200, 'z');
+    const auto entry = sm.append(value);
+    const auto copy = sm.copy(entry, false);
+    REQUIRE(copy.offset == entry.offset + entry.size);
+    REQUIRE(copy.size == entry.size);
+    REQUIRE(sm.read(copy) == value);
+
+    while (sm.copy(entry, false).segmentId != INVALID_SEGMENT_ID) {
+    }
+    REQUIRE(sm.currentSegmentId() == 1);
+    const auto moved = sm.copy(entry, true);
+    REQUIRE(moved.segmentId == 2);
+
+    sm.removeUnusedSegments({}, 2);
+    REQUIRE(sm.read(moved) == value);
+    REQUIRE(sm.read(entry).empty());
 }
 
 TEST_CASE_METHOD(StorageManagerFixture, "StorageManager flush", "[storagemanager]") {
@@ -129,8 +148,11 @@ TEST_CASE_METHOD(StorageManagerFixture, "StorageManager compresses values that s
 
 TEST_CASE_METHOD(StorageManagerFixture, "StorageManager stores short and incompressible values as is", "[storagemanager][compression]") {
     StorageManager sm(settings);
-    const std::string shortValue = "abc";
-    const std::string noisy = "q8#Lz!0vK@m2Xw$9";
+    const std::string shortValue(63, 'z');
+    std::string noisy;
+    for (int i = 0; i < 80; i++) {
+        noisy += static_cast<char>(' ' + i * 37 % 95); // 80 different characters
+    }
     auto e1 = sm.append(shortValue);
     auto e2 = sm.append(noisy);
     REQUIRE(e1.size == shortValue.size());

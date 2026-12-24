@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <format>
@@ -17,10 +18,25 @@
 
 namespace Zest {
 
-    /// Forces the data of the file at `path` from the OS cache to the disk.
-    /// std::fstream cannot do this itself, so the file is reopened with the system API:
+    /// Forces the data of an open file (a file descriptor, or a HANDLE on Windows) from the OS cache to the disk:
     /// `FlushFileBuffers` on Windows, `fsync` on macOS, `fdatasync` elsewhere (the data without the metadata, which is enough
-    /// to read it back). @return false if the file cannot be opened or the sync fails.
+    /// to read it back). `path` is for the error message. @return false if the sync fails.
+    inline bool sync_to_disk(std::intptr_t file, const std::filesystem::path& path) {
+#ifdef _WIN32
+        const bool ok = FlushFileBuffers(reinterpret_cast<HANDLE>(file)) != 0;
+#elif defined(__APPLE__)
+        const bool ok = ::fsync(static_cast<int>(file)) == 0;
+#else
+        const bool ok = ::fdatasync(static_cast<int>(file)) == 0;
+#endif
+        if (!ok) {
+            ZestLog(LogLevel::Error, std::format("sync_to_disk - sync failed for {}", path.string()));
+        }
+        return ok;
+    }
+
+    /// The same for the file at `path`, which is reopened: std::fstream does not give its descriptor.
+    /// @return false if the file cannot be opened or the sync fails.
     inline bool sync_to_disk(const std::filesystem::path& path) {
 #ifdef _WIN32
         HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -28,7 +44,7 @@ namespace Zest {
             ZestLog(LogLevel::Error, std::format("sync_to_disk - cannot open {} (error {})", path.string(), GetLastError()));
             return false;
         }
-        const bool ok = FlushFileBuffers(handle) != 0;
+        const bool ok = sync_to_disk(reinterpret_cast<std::intptr_t>(handle), path);
         CloseHandle(handle);
 #else
         const int fd = ::open(path.c_str(), O_RDONLY);
@@ -36,16 +52,9 @@ namespace Zest {
             ZestLog(LogLevel::Error, std::format("sync_to_disk - cannot open {}: {}", path.string(), std::strerror(errno)));
             return false;
         }
-#ifdef __APPLE__
-        const bool ok = ::fsync(fd) == 0;
-#else
-        const bool ok = ::fdatasync(fd) == 0;
-#endif
+        const bool ok = sync_to_disk(static_cast<std::intptr_t>(fd), path);
         ::close(fd);
 #endif
-        if (!ok) {
-            ZestLog(LogLevel::Error, std::format("sync_to_disk - sync failed for {}", path.string()));
-        }
         return ok;
     }
 

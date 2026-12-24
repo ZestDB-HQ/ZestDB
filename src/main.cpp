@@ -10,7 +10,6 @@
 
 #include "Logger.hpp"
 #include "ZestDB.hpp"
-#include "lib/httplib.hpp"
 
 /// Demo load started by `zestdb pop`: writes one million keys (`key_<i>` = `val_<i>`) and logs how long it took.
 void populate(Zest::ZestDB* db) {
@@ -27,7 +26,7 @@ void populate(Zest::ZestDB* db) {
 }
 
 static void stop(Zest::ZestDB& db) {
-    db.httpServer().wait_until_ready(); // it ignores a stop that comes before it listens
+    db.waitForHttp(); // the HTTP server ignores a stop that comes before it listens
     db.stop();
 }
 
@@ -94,8 +93,7 @@ static int run(int argc, char** argv) {
 
     std::thread ioThread([&db]() { db.ioContext().run(); });
 
-    // httplib's IPv6 socket also accepts IPv4 clients (IPV6_V6ONLY off)
-    if (!db.httpServer().listen(Zest::dualStackAvailable() ? "::" : "0.0.0.0", db.getSettings().WebPort)) {
+    if (!db.serveHttp()) {
         Zest::ZestLog(Zest::LogLevel::Error, std::format("HTTP server: cannot listen on port {}", db.getSettings().WebPort));
     }
 

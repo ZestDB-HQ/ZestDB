@@ -32,7 +32,8 @@ namespace Zest {
         /// With `returnOld`, `response` holds the value it replaced, empty if there was none.
         ResultType set(const std::string& key, const std::string& value, uint64_t expiresAt = 0, bool returnOld = false);
         /// Value of `key` without adding it to the cache, for the bulk reads, which would evict the keys read often.
-        ResultType peek(const std::string& key);
+        /// `readAt` receives where the value is stored, unless it came from the cache.
+        ResultType peek(const std::string& key, IndexEntry* readAt = nullptr);
         /// Appends a tombstone for `key`. KeyNotFound if it does not exist.
         /// With `expected`, deletes it only if its value equals it; ValueMismatch otherwise.
         /// With `returnOld`, `response` holds the deleted value.
@@ -60,7 +61,8 @@ namespace Zest {
         /// KeyNotFound if the key does not exist (it is never created). Used by setby, which must not touch the TTL.
         ResultType replace(const std::string& key, const std::string& value, uint64_t& expiresAt);
         /// Replaces the value of `key` only if it equals `expected`; ValueMismatch otherwise. The expiry date is kept and returned in `expiresAt`.
-        ResultType cas(const std::string& key, const std::string& expected, const std::string& value, uint64_t& expiresAt);
+        /// `readAt`: where peek() read `expected`; if the value is still there, it is not read again.
+        ResultType cas(const std::string& key, const std::string& expected, const std::string& value, uint64_t& expiresAt, const IndexEntry* readAt = nullptr);
 
         /// `"true"` or `"false"` as the response, from the index only (no value is read).
         ResultType exists(const std::string& key);
@@ -72,12 +74,17 @@ namespace Zest {
         using AddStats = void (PerfMonitoring::*)(bool isCacheMiss, double latency);
         std::vector<std::string> matchingKeys(const ValidationRule& valid, AddStats addStats = nullptr);
 
-        /// fsyncs the segments and the index. @return false if either failed.
+        /// fsyncs the segments and the index. The requests go on meanwhile: only the writes made before the call are sure to be
+        /// on disk. @return false if either failed.
         bool flushData();
-        /// flushData(), then clears the WAL, which the synced files now make useless. The WAL is kept if the flush failed.
-        void flush();
-        /// Compacts the index, then rewrites the values of mostly empty segments and deletes the segments nothing points to.
-        /// Takes `compactionMtx` and `readMtx` exclusively: the shard is blocked meanwhile.
+        /// flushData() in two steps, the first one without waiting for the disk. The writes made in between stay out of the INDEX
+        /// file as long as they fit in its buffer: their WAL records may not be written yet, and replaying the older ones over
+        /// them would mix two states of a key.
+        bool pushIndex();
+        bool syncData();
+        /// Moves the live values out of the mostly dead segments, rewrites the index, then deletes the segments nothing points to.
+        /// The requests go on meanwhile: `readMtx` is only taken to update the index and to delete the files, and never during an
+        /// fsync unless the new INDEX could not be written.
         void compact();
         /// Bytes written to the segments that no live key points to any more (overwritten, deleted or expired values).
         uint64_t deadBytes();
@@ -87,6 +94,10 @@ namespace Zest {
         uint64_t liveBytes();
         /// Bytes written to the segments, live or dead.
         uint64_t storedBytes();
+        /// Memory the index takes, in bytes.
+        uint64_t indexMemory();
+        /// See IndexManager::hasRoom().
+        bool hasRoom(const std::string& key);
         /// Number of keys in the LRU cache, and its capacity.
         size_t cacheEntries();
         unsigned int cacheCapacity();
@@ -122,7 +133,7 @@ namespace Zest {
         }
 
         /// Reads a value from the cache or the disk, and its expiry date; the caller holds `readMtx`.
-        ResultType readLocked(const std::string& key, uint64_t& expiresAt);
+        ResultType readLocked(const std::string& key, uint64_t& expiresAt, IndexEntry* readAt = nullptr);
         /// True if `key` exists, from the index only; the caller holds `readMtx`.
         bool existsLocked(const std::string& key);
         /// Writes a value to the segments, where nothing points to it until applyLocked(). The segment id of the entry is
@@ -155,10 +166,9 @@ namespace Zest {
         void boot();
         /// Warms the cache with up to `CacheSize` values on startup.
         void fillCache();
-        /// Drops the index entries that point past the end of their segment, left by a crash between the two writes.
-        void verifyIndexEntries();
-        /// Second half of compact(): relocates the values out of segments less than half full of live data, then deletes unused segments.
-        void compactSegments(std::vector<IndexEntry> entries);
+        /// First half of compact(): copies the live values of the segments before `current` that are less than half live to the
+        /// segment being written, then points the index to the copies. @return the segments before `current` that had live values.
+        std::unordered_set<uint32_t> moveLiveValues(uint32_t current, unsigned long segSize);
         /// Writes a value; the caller holds `readMtx` exclusively.
         ResultType writeLocked(const std::string& key, const std::string& value, uint64_t expiresAt);
 
@@ -167,7 +177,7 @@ namespace Zest {
         std::unique_ptr<StorageManager> storageManager;
         std::unique_ptr<LRUCache> cache;
 
-        std::shared_mutex readMtx;       // shared by reads, exclusive for writes, flushes and compaction
+        std::shared_mutex readMtx;       // shared by reads, exclusive for writes and the short steps of a compaction
         std::shared_mutex compactionMtx; // exclusive during compaction, shared while an archive copies the files
         std::mutex writeOrderMtx;
 

@@ -10,6 +10,10 @@ concurrency:
   group: ci-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
+# The 10 GB of caches GitHub allows per repository are shared by every job and pull request
+env:
+  CCACHE_MAXSIZE: 400M
+
 jobs:
   build:
 
@@ -23,6 +27,14 @@ jobs:
         path: build/Release/_deps
         key: deps-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
         restore-keys: deps-${{ runner.os }}-
+    - name: install ccache
+      run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ccache
+    - name: cache compiled files
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/ccache
+        key: ccache-build-${{ github.sha }}
+        restore-keys: ccache-build-
     - name: build
       run: make
     - name: run tests
@@ -91,6 +103,14 @@ jobs:
         path: build/${{ matrix.name }}/_deps
         key: deps-${{ matrix.name }}-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
         restore-keys: deps-${{ matrix.name }}-${{ runner.os }}-
+    - name: install ccache
+      run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ccache
+    - name: cache compiled files
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/ccache
+        key: ccache-${{ matrix.name }}-${{ github.sha }}
+        restore-keys: ccache-${{ matrix.name }}-
     - name: allow ThreadSanitizer's memory layout
       run: sudo sysctl vm.mmap_rnd_bits=28
     - name: configure
@@ -116,6 +136,14 @@ jobs:
         path: build/coverage/_deps
         key: deps-coverage-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
         restore-keys: deps-coverage-${{ runner.os }}-
+    - name: install ccache
+      run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ccache
+    - name: cache compiled files
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/ccache
+        key: ccache-coverage-${{ github.sha }}
+        restore-keys: ccache-coverage-
     - name: install gcovr
       run: pip install gcovr
     - name: configure

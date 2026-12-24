@@ -3,6 +3,7 @@
 #include <fstream>
 
 #include "ZestDB.hpp"
+#include "testPort.hpp"
 
 using namespace Zest;
 namespace fs = std::filesystem;
@@ -30,8 +31,8 @@ public:
         cfg << "isDebug: false\n";
         cfg << "readOnly: false\n";
         cfg << "jsonOnly: false\n";
-        cfg << "DBPort: 29401\n";
-        cfg << "WebPort: 29402\n";
+        cfg << "DBPort: " << testPort() << "\n";
+        cfg << "WebPort: " << testPort() + 1 << "\n";
         cfg << "useSSL: false\n";
         cfg << "ArchiveStoragePath: " << (testDir / "archive").string() << "\n";
         cfg << "ArchiveCreationDelay: 3600\n";

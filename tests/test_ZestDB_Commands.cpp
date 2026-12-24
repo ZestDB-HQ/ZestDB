@@ -17,6 +17,7 @@
 #include "ZestDB.hpp"
 #include "lib/httplib.hpp"
 #include "lib/json.hpp"
+#include "testPort.hpp"
 
 using namespace Zest;
 namespace fs = std::filesystem;
@@ -44,8 +45,8 @@ public:
         cfg << "isDebug: false\n";
         cfg << "readOnly: false\n";
         cfg << "jsonOnly: false\n";
-        cfg << "DBPort: 29501\n";
-        cfg << "WebPort: 29502\n";
+        cfg << "DBPort: " << testPort() << "\n";
+        cfg << "WebPort: " << testPort() + 1 << "\n";
         cfg << "useSSL: false\n";
         cfg << "NetworkValidation: .*\n";
         cfg << "ArchiveStoragePath: " << (testDir / "archive").string() << "\n";
@@ -510,6 +511,9 @@ TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd set keeps trailing spaces but not th
 
 TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd scfg refuses negative numbers and zero intervals", "[commands]") {
     REQUIRE(db->execCmd("scfg cachesize -1").code == ResultType::Code::InvalidConfigValue);
+    REQUIRE(db->execCmd("scfg cachememory 0").code == ResultType::Code::InvalidConfigValue);
+    REQUIRE(db->execCmd("scfg cachememory -1").code == ResultType::Code::InvalidConfigValue);
+    REQUIRE(db->execCmd("scfg cachememory 18446744073709551615").code == ResultType::Code::InvalidConfigValue);
     REQUIRE(db->execCmd("scfg segsize -1").code == ResultType::Code::InvalidConfigValue);
     REQUIRE(db->execCmd("scfg flushinterval 0").code == ResultType::Code::InvalidConfigValue);
     REQUIRE(db->execCmd("scfg archivecreationdelay 0").code == ResultType::Code::InvalidConfigValue);
@@ -1036,7 +1040,7 @@ TEST_CASE_METHOD(ZestDBCmdFixture, "A user limited to a prefix reaches no other 
 }
 
 TEST_CASE("The setby and delby of a limited user are replayed within its prefix", "[commands][prefix]") {
-    TempDbDir tmp("zestdb_test_prefix_wal", "", 29569);
+    TempDbDir tmp("zestdb_test_prefix_wal", "", testPort());
     const fs::path crashed = tmp.dir / "crashed";
     {
         ZestDB db;
@@ -1054,7 +1058,7 @@ TEST_CASE("The setby and delby of a limited user are replayed within its prefix"
 }
 
 TEST_CASE("The audit log holds every admin command, without any password", "[commands][audit]") {
-    TempDbDir tmp("zestdb_test_audit", "AuditLogPath: logs/audit.log\nusers:\n  - user: root\n    role: admin\n    password: r\n", 29569);
+    TempDbDir tmp("zestdb_test_audit", "AuditLogPath: logs/audit.log\nusers:\n  - user: root\n    role: admin\n    password: r\n", testPort());
     const fs::path file = tmp.dir / "logs" / "audit.log";
     const auto lines = [&] {
         std::ifstream in(file);
@@ -1128,13 +1132,13 @@ TEST_CASE("The audit log holds every admin command, without any password", "[com
     fs::rename(file, tmp.dir / "logs" / "audit.log.1");
     run("gcfg");
     REQUIRE(lines().size() == 1);
-    tmp.writeConfig(std::format("DbPath: {}\nMaxKeySize: 255\nDBPort: 29569\nWebPort: 29570\nAutoArchiveSaving: false\n", (tmp.dir / "db").string()));
+    tmp.writeConfig(std::format("DbPath: {}\nMaxKeySize: 255\nDBPort: {}\nWebPort: {}\nAutoArchiveSaving: false\n", (tmp.dir / "db").string(), testPort(), testPort() + 1));
     REQUIRE(run("reload") == ResultType::Code::ConfigNotReloadable);
     REQUIRE(lines().size() == 2);
 }
 
 TEST_CASE("slowlog keeps the latest commands above the threshold", "[commands][slowlog]") {
-    TempDbDir tmp("zestdb_test_slowlog", "SlowLogThreshold: 5\n", 29569);
+    TempDbDir tmp("zestdb_test_slowlog", "SlowLogThreshold: 5\n", testPort());
     ZestDB db;
     const auto list = [&] { return nlohmann::ordered_json::parse(db.execCmd("slowlog").response); };
     REQUIRE(list().empty());
@@ -1169,7 +1173,7 @@ TEST_CASE("slowlog keeps the latest commands above the threshold", "[commands][s
     REQUIRE(db.execCmd("slowlog", Role::Write).code == ResultType::Code::PermissionDenied);
 
     // A reload changes the threshold; 0 turns it off
-    tmp.writeConfig(std::format("DbPath: {}\nMaxKeySize: 255\nDBPort: 29569\nWebPort: 29570\nArchiveStoragePath: {}\nAutoArchiveSaving: false\nSlowLogThreshold: 0\n", (tmp.dir / "db").string(), (tmp.dir / "archive").string()));
+    tmp.writeConfig(std::format("DbPath: {}\nMaxKeySize: 255\nDBPort: {}\nWebPort: {}\nArchiveStoragePath: {}\nAutoArchiveSaving: false\nSlowLogThreshold: 0\n", (tmp.dir / "db").string(), testPort(), testPort() + 1, (tmp.dir / "archive").string()));
     REQUIRE(db.execCmd("reload").code == ResultType::Code::Success);
     db.execCmd("slowlog clear");
     db.execCmd(R"(call busy "4000000")");
@@ -1178,11 +1182,11 @@ TEST_CASE("slowlog keeps the latest commands above the threshold", "[commands][s
 
 TEST_CASE("The probes /health and /ready tell a lost replica from a stopped server", "[commands][health]") {
     const auto probe = [](const std::string& name, const std::string& config) {
-        TempDbDir tmp(name, config, 29569);
+        TempDbDir tmp(name, config, testPort());
         ZestDB db;
-        std::thread http([&db] { db.httpServer().listen("127.0.0.1", 29570); });
+        std::thread http([&db] { db.httpServer().listen("127.0.0.1", testPort() + 1); });
         db.httpServer().wait_until_ready();
-        httplib::Client client("127.0.0.1", 29570);
+        httplib::Client client("127.0.0.1", testPort() + 1);
         const auto health = client.Get("/health");
         const auto ready = client.Get("/ready");
         db.httpServer().stop();
@@ -1198,7 +1202,7 @@ TEST_CASE("The probes /health and /ready tell a lost replica from a stopped serv
 }
 
 TEST_CASE("The server refuses to start without the audit log it was asked for", "[commands][audit]") {
-    TempDbDir tmp("zestdb_test_audit_bad", "AuditLogPath: logs\n", 29569);
+    TempDbDir tmp("zestdb_test_audit_bad", "AuditLogPath: logs\n", testPort());
     fs::create_directories(tmp.dir / "logs");
     REQUIRE_THROWS(ZestDB());
 }
@@ -1206,7 +1210,7 @@ TEST_CASE("The server refuses to start without the audit log it was asked for", 
 TEST_CASE("Rewriting config.yaml keeps the strings that need quotes", "[commands][config]") {
     for (const std::string value : { "[0-9:]+", "10.0.0.1 #x", "a: b", "app:", "-x", "- x", "*", "&a", "!t", "%d", "@h", "{a}", "x\\\\.y \\\"q\\\"", "null", "12", "'q'" }) {
         INFO(value);
-        TempDbDir tmp("zestdb_test_config_quotes", "users:\n  - user: root\n    role: admin\n    password: r\n    note: \"" + value + "\"\nreplication:\n  allowedReplicas: '[0-9:]+'\nother: \"" + value + "\"\n", 29569);
+        TempDbDir tmp("zestdb_test_config_quotes", "users:\n  - user: root\n    role: admin\n    password: r\n    note: \"" + value + "\"\nreplication:\n  allowedReplicas: '[0-9:]+'\nother: \"" + value + "\"\n", testPort());
         const auto read = [&] {
             std::ifstream in(tmp.dir / "config.yaml");
             return std::string(std::istreambuf_iterator<char>(in), {});
@@ -1228,7 +1232,7 @@ TEST_CASE("Rewriting config.yaml keeps the strings that need quotes", "[commands
 TEST_CASE("keyPrefix is read from config.yaml and kept by the user commands", "[commands][prefix]") {
     const std::string users = "users:\n  - user: root\n    role: admin\n    password: r\n  - user: tenant\n    password: t\n    keyPrefix: 'app1:'\n";
     {
-        TempDbDir tmp("zestdb_test_prefix_config", users, 29569);
+        TempDbDir tmp("zestdb_test_prefix_config", users, testPort());
         const auto rights = [](ZestDB& db) { return db.rightsOf("tenant", sha256(sha256("tenantt"))); };
         ZestDB db;
         REQUIRE(rights(db)->keyPrefix == "app1:");
@@ -1273,7 +1277,7 @@ TEST_CASE("keyPrefix is read from config.yaml and kept by the user commands", "[
     }
     for (const char* bad : { "keyPrefix: ''", "keyPrefix: 'a b'", "keyPrefix: 12", "keyPrefix:", "role: admin\n    keyPrefix: 'a:'", "role: replica\n    keyPrefix: 'a:'" }) {
         INFO(bad);
-        TempDbDir tmp("zestdb_test_prefix_bad", std::format("users:\n  - user: t\n    password: t\n    {}\n", bad), 29569);
+        TempDbDir tmp("zestdb_test_prefix_bad", std::format("users:\n  - user: t\n    password: t\n    {}\n", bad), testPort());
         REQUIRE_THROWS(ZestDB());
     }
 }
@@ -1315,7 +1319,7 @@ TEST_CASE_METHOD(ZestDBCmdFixture, "Concurrent multi transfers keep the total", 
 
 TEST_CASE("A crash keeps the whole of a multi, or nothing of it", "[commands][multi]") {
     constexpr int KEYS = 40;
-    TempDbDir tmp("zestdb_test_multi_crash", "", 29569);
+    TempDbDir tmp("zestdb_test_multi_crash", "", testPort());
     const fs::path live = tmp.dir / "db";
     const fs::path crashed = tmp.dir / "crashed";
     {
@@ -1511,7 +1515,7 @@ TEST_CASE_METHOD(ZestDBCmdFixture, "Concurrent getdel hands each key to exactly 
 }
 
 TEST_CASE("ZestDB replays setnx with a TTL, delif, getdel and getset from the WAL", "[commands][setnx][delif][getdel][getset]") {
-    TempDbDir tmp("zestdb_test_lock_wal", "", 29569);
+    TempDbDir tmp("zestdb_test_lock_wal", "", testPort());
     const fs::path crashed = tmp.dir / "crashed";
     {
         ZestDB db;
@@ -1540,7 +1544,7 @@ TEST_CASE("ZestDB replays setnx with a TTL, delif, getdel and getset from the WA
 }
 
 TEST_CASE("ZestDB journals a successful setnx as a set, and nothing when the key exists", "[commands][setnx]") {
-    TempDbDir tmp("zestdb_test_setnx_wal", "", 29569);
+    TempDbDir tmp("zestdb_test_setnx_wal", "", testPort());
     ZestDB db;
     db.execCmd(R"(setnx k "first")");
     db.execCmd(R"(setnx k "second")");
@@ -2079,7 +2083,7 @@ TEST_CASE("ZestDB exposes its statistics as Prometheus metrics", "[commands][met
     }
 
     for (const char* name : { "zestdb_requests_total", "zestdb_cache_misses_total", "zestdb_request_latency_avg_seconds", "zestdb_cache_miss_ratio", "zestdb_request_duration_seconds", "zestdb_keys", "zestdb_live_bytes", "zestdb_stored_bytes",
-                              "zestdb_cache_entries", "zestdb_cache_capacity", "zestdb_compactions_total", "zestdb_connections" }) {
+                              "zestdb_index_bytes", "zestdb_cache_entries", "zestdb_cache_capacity", "zestdb_compactions_total", "zestdb_connections" }) {
         INFO(name);
         REQUIRE(typed.contains(name));
     }
@@ -2124,8 +2128,70 @@ TEST_CASE("ZestDB resolves each user's limits against the top-level ones", "[com
     }
 }
 
+TEST_CASE("CacheMemory is read with its unit and written back by scfg", "[commands]") {
+    TempDbDir tmp("zestdb_test_cache_memory", "CacheMemory: 64MB\n", 29599);
+    {
+        ZestDB db;
+        REQUIRE(db.getSettings().CacheMemory == 64ULL * 1024 * 1024);
+        REQUIRE(db.execCmd("scfg cachememory 5000000000", Role::Admin).code == ResultType::Code::Success);
+    }
+    ZestDB db;
+    REQUIRE(db.getSettings().CacheMemory == 5'000'000'000);
+}
+
+TEST_CASE("New keys are refused once the index reaches IndexMemory", "[commands]") {
+    TempDbDir tmp("zestdb_test_index_memory", "IndexMemory: 256KB\nfsyncOnWrite: false\n", 29601);
+    const auto put = [](ZestDB& db, const std::string& key) { return db.execCmd("set " + key + " \"v\"").code; };
+    std::vector<std::string> stored;
+    std::string refused;
+    {
+        ZestDB db;
+        for (int i = 0; i < 40000; i++) {
+            const std::string key = "user:" + std::to_string(i);
+            const ResultType::Code code = put(db, key);
+            if (code == ResultType::Code::Success) {
+                stored.push_back(key);
+            } else {
+                REQUIRE(code == ResultType::Code::IndexFull);
+                refused = key;
+            }
+        }
+        REQUIRE(stored.size() > 5000);
+        REQUIRE(stored.size() < 25000);
+
+        // Only what adds a key is refused
+        REQUIRE(put(db, refused) == ResultType::Code::IndexFull);
+        REQUIRE(db.execCmd("setnx " + refused + " \"v\"").code == ResultType::Code::IndexFull);
+        REQUIRE(db.execCmd("incr " + refused).code == ResultType::Code::IndexFull);
+        REQUIRE(db.execCmd("multi\nset " + stored[0] + " \"changed\"\nset " + refused + " \"v\"").code == ResultType::Code::IndexFull);
+        REQUIRE(db.get(stored[0]).response == "v");
+        REQUIRE(put(db, stored[1]) == ResultType::Code::Success);
+        REQUIRE(db.execCmd("expire " + stored[1] + " 1000").code == ResultType::Code::Success);
+        REQUIRE(db.execCmd("setby sw user:1 \"w\"").code == ResultType::Code::Success);
+    }
+    // Every key comes back, whatever the limit
+    ZestDB db;
+    REQUIRE(db.execCmd("count").affectedRows == static_cast<long long>(stored.size()));
+
+    // The room of the deleted keys is usable at once
+    for (size_t i = 0; i < stored.size(); i += 2) {
+        db.execCmd("del " + stored[i]);
+    }
+    size_t added = 0;
+    for (size_t i = 0; i < stored.size() / 3; i++) {
+        added += put(db, "order:" + std::to_string(i)) == ResultType::Code::Success ? 1U : 0U;
+    }
+    REQUIRE(added == stored.size() / 3);
+
+    REQUIRE(db.execCmd("scfg indexmemory 1", Role::Admin).code == ResultType::Code::Success);
+    REQUIRE(db.execCmd("scfg indexmemory 0", Role::Admin).code == ResultType::Code::Success);
+    REQUIRE(put(db, refused) == ResultType::Code::Success);
+    REQUIRE(db.execCmd("reload", Role::Admin).code == ResultType::Code::Success); // reads the 0 written by scfg
+    REQUIRE(db.getSettings().IndexMemory == 0);
+}
+
 TEST_CASE("ZestDB refuses an invalid limit in config.yaml", "[commands][ratelimit]") {
-    for (const char* bad : { "rateLimit: 0\n", "rateLimit: fast\n", "burst: 0.5\n", "bandwidthLimit: 10XB\n", "bandwidthLimit: MB\n", "bandwidthLimit: -5\n" }) {
+    for (const char* bad : { "rateLimit: 0\n", "rateLimit: fast\n", "burst: 0.5\n", "bandwidthLimit: 10XB\n", "bandwidthLimit: MB\n", "bandwidthLimit: -5\n", "CacheMemory: 0\n", "CacheMemory: 10XB\n", "IndexMemory: -1\n" }) {
         INFO(bad);
         TempDbDir tmp("zestdb_test_limits_invalid", bad, 29595);
         REQUIRE_THROWS(ZestDB());
@@ -2152,7 +2218,7 @@ TEST_CASE("ZestDB reload updates the limits without resetting the buckets", "[co
 }
 
 TEST_CASE("ZestDB info reports the keys, the size on disk, the cache hit ratio and the last archive", "[commands][info]") {
-    TempDbDir tmp("zestdb_test_info", "", 29599);
+    TempDbDir tmp("zestdb_test_info", "", 29623);
     ZestDB db;
 
     auto info = nlohmann::json::parse(db.execCmd("info", Role::Read).response);
@@ -2182,7 +2248,7 @@ TEST_CASE("ZestDB info reports the keys, the size on disk, the cache hit ratio a
 }
 
 TEST_CASE("ZestDB manages users at runtime and saves them in config.yaml", "[commands][users]") {
-    TempDbDir tmp("zestdb_test_users", "users:\n  - user: root\n    role: admin\n    password: r\n  - user: bob\n    password: b\n    rateLimit: 50\n", 29601);
+    TempDbDir tmp("zestdb_test_users", "users:\n  - user: root\n    role: admin\n    password: r\n  - user: bob\n    password: b\n    rateLimit: 50\n", 29625);
     {
         ZestDB db;
         REQUIRE(db.execCmd(R"(user add carol "c4rol")", Role::Admin).code == ResultType::Code::Success);
@@ -2407,7 +2473,7 @@ TEST_CASE("ZestDB keeps its writes for the replicas once the replication log is 
 }
 
 TEST_CASE("The eq mode matches one exact key", "[commands]") {
-    TempDbDir tmp("zestdb_test_eq", "", 29617);
+    TempDbDir tmp("zestdb_test_eq", "", 29627);
     ZestDB db;
     for (const char* cmd : { R"(s user:1 "a")", R"(s user:12 "b")", R"(s xuser:1 "c")" }) {
         REQUIRE(db.execCmd(cmd).code == ResultType::Code::Success);
@@ -2419,7 +2485,7 @@ TEST_CASE("The eq mode matches one exact key", "[commands]") {
 }
 
 TEST_CASE("ZestDB turns the replication log into the events an observer asked for", "[commands][observe]") {
-    TempDbDir tmp("zestdb_test_observe", "", 29617);
+    TempDbDir tmp("zestdb_test_observe", "", 29629);
     ZestDB db;
     auto observer = [&db](const std::string& cmd) {
         Observer o;
@@ -2493,8 +2559,13 @@ TEST_CASE("ZestDB refuses a replica outside allowedReplicas, and replication fro
         REQUIRE(db.replicationHandshake("10.0.3.4", "-", 0).code == ResultType::Code::Success);
     }
     SECTION("a replica serves no replica") {
-        TempDbDir tmp("zestdb_test_repl_notprimary", "replication:\n  role: replica\n  primary: \"10.0.0.1:7321\"\n  user: repl\n  password: p\n", 29621);
-        ZestDB db;
-        REQUIRE(db.replicationHandshake("127.0.0.1", "-", 0).code == ResultType::Code::NotPrimary);
+        TempDbDir tmp("zestdb_test_repl_notprimary", "replication:\n  role: replica\n  primary: \"192.0.2.1:7321\"\n  user: repl\n  password: p\n", 29621);
+        const auto start = std::chrono::steady_clock::now();
+        {
+            ZestDB db;
+            REQUIRE(db.replicationHandshake("127.0.0.1", "-", 0).code == ResultType::Code::NotPrimary);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+        REQUIRE(std::chrono::steady_clock::now() - start < std::chrono::seconds(4)); // the connection in progress does not hold the stop
     }
 }

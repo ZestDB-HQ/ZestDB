@@ -25,9 +25,6 @@ namespace httplib {
     class Server;
 }
 
-// Fixed at compile time: the shard of a key depends on it, so changing it makes an existing database unreadable
-#define NUM_SHARDS 32
-
 namespace Zest {
 
     /// A write as the observers see it: a key got a value, or was deleted.
@@ -105,7 +102,7 @@ namespace Zest {
         ResultType jset(const std::string& key, std::string_view pointer, const std::string* value);
         /// Stores `value` (expiry date in ms, 0 for none), with validation, triggers and WAL.
         /// With `returnOld`, `response` holds the value it replaced, empty if there was none.
-        ResultType set(const std::string& key, const std::string& value, uint64_t expiresAt = 0, bool returnOld = false);
+        ResultType set(const std::string& key, std::string value, uint64_t expiresAt = 0, bool returnOld = false);
         /// Deletes `key`, with the `del` triggers and WAL. With `expected`, only if its value equals it; ValueMismatch otherwise.
         /// With `returnOld`, `response` holds the deleted value.
         ResultType del(const std::string& key, const std::string* expected = nullptr, bool returnOld = false);
@@ -130,9 +127,10 @@ namespace Zest {
         /// Adds `delta` to an integer value (a missing key counts as 0); the new value is the response. Runs the `after` triggers only.
         ResultType incr(const std::string& key, int64_t delta);
         /// Stores `value` (expiry date in ms, 0 for none) only if `key` does not exist; KeyExists otherwise.
-        ResultType setnx(const std::string& key, const std::string& value, uint64_t expiresAt = 0);
+        ResultType setnx(const std::string& key, std::string value, uint64_t expiresAt = 0);
         /// Replaces the value only if it equals `expected`; ValueMismatch otherwise. The expiry date is kept.
-        ResultType cas(const std::string& key, const std::string& expected, const std::string& value);
+        /// `readAt`: see Shard::cas().
+        ResultType cas(const std::string& key, const std::string& expected, std::string value, const IndexEntry* readAt = nullptr);
 
         /// Replaces the data with an archive of ArchiveStoragePath (a file name, not a path). The archive is extracted
         /// first; commands are blocked only while the shards are swapped. The previous data is kept if anything fails.
@@ -279,10 +277,15 @@ namespace Zest {
             return this->ioCtx;
         }
 
-        /// The HTTP stats server, prepared by the constructor; main() makes it listen on `WebPort`.
+        /// The HTTP stats server, prepared by the constructor; main() runs it with serveHttp().
         httplib::Server& httpServer() {
             return *this->srv;
         }
+
+        /// Runs the HTTP stats server on `WebPort` until stop(). @return false if it cannot listen.
+        bool serveHttp();
+        /// Blocks until the HTTP server listens, or has failed to.
+        void waitForHttp();
 
         /// Every statistic in the Prometheus text format, served at `/metrics` by the HTTP server.
         std::string prometheusMetrics();
@@ -400,11 +403,9 @@ namespace Zest {
         /// delBy with an explicit choice, like setBy.
         ResultType delBy(ValidationRule& valid, bool perRow);
         /// One row of setBy when triggers are loaded: set() for an existing key, keeping its expiry date (also logged).
-        ResultType replace(const std::string& key, const std::string& value);
+        ResultType replace(const std::string& key, std::string value);
         /// incr that also returns the key's expiry date, needed to log the new value with it.
         ResultType incrBy(const std::string& key, int64_t delta, uint64_t& expiresAt);
-        /// cas that also returns the key's expiry date, needed to log the new value with it.
-        ResultType casBy(const std::string& key, const std::string& expected, const std::string& value, uint64_t& expiresAt);
         /// Checks a write: read-only mode, key and value sizes, empty value, jsonOnly. Most checks are skipped during the
         /// WAL replay, so a stricter configuration does not drop data that was accepted before.
         ResultType checkWrite(const std::string& key, const std::string& value) const;
@@ -416,9 +417,9 @@ namespace Zest {
         bool validateKey(std::string_view key) const;
         bool validateValue(std::string_view value) const;
         bool isJsonValid(std::string_view value) const;
-        /// Flushes every shard under `writeMtx`.
+        /// Flushes every shard while the commands go on, under `writeMtx` in shared mode.
         void flush();
-        /// Flushes every shard; the caller holds `writeMtx` exclusively.
+        /// Flushes every shard; the caller holds `writeMtx`.
         void flushLocked();
         /// Replays the WAL left by the previous run, with the checks and triggers off, then flushes.
         void replayWAL();
@@ -491,7 +492,6 @@ namespace Zest {
         std::atomic<bool> replaying; // the WAL is being replayed: no new WAL records, no checks, no triggers
 
         std::shared_mutex writeMtx;
-        std::atomic<bool> isFlushing;
 
         std::mutex flushThreadMtx;
         std::mutex saveThreadMtx;

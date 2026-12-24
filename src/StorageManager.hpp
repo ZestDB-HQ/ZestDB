@@ -5,7 +5,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
-#include <vector>
+#include <unordered_set>
 
 #include "DataSegment.hpp"
 #include "IndexManager.hpp"
@@ -29,14 +29,19 @@ namespace Zest {
         /// not exist, the read fails, the bytes do not match `entry.valueCrc` or the decompression fails.
         std::string read(const IndexEntry& entry);
 
+        /// Appends the stored bytes of `entry` again, as they are, to the current segment. It only opens a new segment if
+        /// `mayOpen`: that changes the list of segments, which the reads use without `mtx`.
+        /// @return the location like append(), or `INVALID_SEGMENT_ID` if the value cannot be read or does not fit.
+        IndexEntry copy(const IndexEntry& entry, bool mayOpen);
+
         /// True if `entry` points inside the written part of an existing segment (used to drop index entries left by a crash).
         bool contains(const IndexEntry& entry) const;
 
-        /// Closes and deletes every segment whose id is not in `usedSegmentIds` (called by compaction).
-        void removeUnusedSegments(const std::vector<uint32_t>& usedSegmentIds);
+        /// Closes and deletes every segment before `end` whose id is not in `used` (called by compaction).
+        void removeUnusedSegments(const std::unordered_set<uint32_t>& used, uint32_t end = INVALID_SEGMENT_ID);
 
-        /// fsyncs every segment that was written to. @return false if one of them failed.
-        bool flush();
+        /// fsyncs every segment that was written to, or only those of `ids`. @return false if one of them failed.
+        bool flush(const std::unordered_set<uint32_t>* ids = nullptr);
 
         /// Bytes written to all the segments, live or dead.
         uint64_t totalBytes();
@@ -48,13 +53,16 @@ namespace Zest {
         /// Loads the existing segments and finds the latest one.
         void boot();
 
-        /// Writes the already compressed bytes to the current segment, opening a new one when they do not fit.
-        IndexEntry appendStored(const std::string& value);
+        /// Writes the already compressed bytes to the current segment, opening a new one when they do not fit, if `mayOpen`.
+        IndexEntry appendStored(const std::string& value, bool mayOpen);
+
+        /// The bytes at `entry`'s location, or an empty string if they cannot be read or do not match `entry.valueCrc`.
+        std::string readStored(const IndexEntry& entry);
 
         /// Writes to `seg` and turns the offset it returns into a location.
         IndexEntry appendToSegment(DataSegment* seg, const std::string& value);
 
-        std::unordered_map<uint32_t, std::unique_ptr<DataSegment>> segments;
+        std::unordered_map<uint32_t, std::shared_ptr<DataSegment>> segments; // shared with a flush, which goes on if one is removed
         std::atomic<uint32_t> latestSegmentId;
         std::mutex mtx; // guards the segment map against append and compaction
         Settings& settings;

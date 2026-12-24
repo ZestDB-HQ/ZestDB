@@ -176,13 +176,14 @@ namespace Zest {
                 });
             },
             LINK_TIMEOUT);
-        asio::ip::tcp::socket socket(this->io);
-        this->wait([&](auto handler) { asio::async_connect(socket, endpoints, [handler](std::error_code ec, const auto&) mutable { handler(ec, 0); }); }, LINK_TIMEOUT);
+        // Kept in `stream` from the start: closeLink() must be able to end the attempt, or stop() waits for the system to give up
+        auto& connecting = std::get<asio::ip::tcp::socket>(this->stream.emplace(std::in_place_type<asio::ip::tcp::socket>, this->io));
+        this->wait([&](auto handler) { asio::async_connect(connecting, endpoints, [handler](std::error_code ec, const auto&) mutable { handler(ec, 0); }); }, LINK_TIMEOUT);
         this->pending.clear();
         if (!this->useSSL) {
-            this->stream.emplace(std::move(socket));
             return;
         }
+        asio::ip::tcp::socket socket = std::move(connecting);
         this->stream.emplace(std::in_place_type<asio::ssl::stream<asio::ip::tcp::socket>>, std::move(socket), this->sslContext);
         auto& tls = std::get<asio::ssl::stream<asio::ip::tcp::socket>>(*this->stream);
         if (!this->config.primaryCA.empty()) {

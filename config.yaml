@@ -3,6 +3,8 @@ SegSize: 67108864 # Max data segment size
 MaxKeySize: 255 # Max key length
 MaxValueSize: 100000 # Max value length
 CacheSize: 2000 # Max number of values in the cache for each shard
+CacheMemory: 256MB # Max memory of the cache, for all the shards
+IndexMemory: 0 # Max memory of the keys, for all the shards (such as 1GB); new keys are refused past it, 0 for no limit
 CompactingInterval: 300 # Maximum time in seconds between two compactions of a shard (earlier once half of its data is dead)
 FlushInterval: 10 # The amount of time in seconds between each sync on the disk
 

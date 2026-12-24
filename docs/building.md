@@ -33,6 +33,8 @@ cmake --build build/Release --parallel 6
 
 `make` compiles 6 files at a time, each taking up to 1.5 GB of memory: set another number with `make JOBS=12`. When [ccache](https://ccache.dev) is installed, CMake uses it (except with MSVC), so a file that did not change is not compiled again after a `make clean` or a branch switch. If you install it later, configure again: `cmake -S . -B build/Release`.
 
+In WSL, when the project is on a Windows disk (`/mnt/c/...`), `make` builds in `~/.cache/zestdb-build/<path of the project>/Release` instead of `build/Release`: the Windows disks are slow there, and a full build takes about 3 minutes instead of 13. `bin/zestdb` stays in the project, `make clean` removes both folders, and `make BUILD_DIR=build/Release` keeps the build in the project.
+
 Debug build:
 ```bash
 make DEBUG=1
@@ -82,7 +84,7 @@ The project ships a test suite built with Catch2, covering every subsystem:
 ```bash
 make tests
 ```
-All the C++ test files are compiled into a single executable, `build/Release/zestdb_tests` (`build/Debug/` with `DEBUG=1`), and `make tests` runs each test case through `ctest`. To run a subset directly, use Catch2 tags or names:
+All the C++ test files are compiled into a single executable, `build/Release/zestdb_tests` (`build/Debug/` with `DEBUG=1`, or the folder above in WSL), and `make tests` runs each test case in its own process through `ctest`, `JOBS` (6) at a time. A new test that starts a server therefore needs a port no other test uses: take `testPort()`, from `tests/testPort.hpp`. To run a subset directly, use Catch2 tags or names:
 ```bash
 ./build/Release/zestdb_tests "[shard]"
 ```
@@ -138,6 +140,7 @@ In CI, the summary is shown on the run's page and the HTML report is attached as
   - `format`, `clang-tidy`, `sanitize-asan`, `sanitize-tsan` and `coverage` run the [code quality checks](#code-quality-checks).
   - The job `docker` then checks that the image builds.
   - A new push to a pull request cancels the run of its previous commit.
+  - The Linux builds keep their ccache between the pushes of a pull request, so only its first run compiles everything.
 - `docs.yml` runs when the documentation changes: it builds [the site](#documentation-site) on a pull request, and publishes it from `main`. It needs *Settings > Pages > Source* set to *GitHub Actions*.
 - `docker.yml` runs on each push to `main` or `dev` (a merged pull request), builds the image and pushes it to Docker Hub:
   - from `main`: `latest` and `sha-<commit>`;
@@ -217,5 +220,5 @@ The branch must be up to date with its target, and only merge commits are allowe
 │   └── lib/                      # vendored third-party headers
 ├── tests/                        # Catch2 tests, and shutdown.sh for the real server
 ├── examples/                     # Lua scripts, Python scripts (recipes, transactions, observe), Docker Compose examples (app, full, monitoring, replication, tls)
-└── benchmark/                    # Python benchmark scripts and results
+└── benchmark/                    # Python benchmark scripts
 ```

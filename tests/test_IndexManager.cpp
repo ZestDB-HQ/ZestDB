@@ -158,7 +158,8 @@ TEST_CASE_METHOD(IndexManagerFixture, "IndexManager compact removes tombstones",
     IndexEntry tomb = makeEntry("a", 1, 0);
     tomb.isTombstone = true;
     im.update("a", tomb);
-    auto result = im.compact();
+    REQUIRE(im.compact() == std::unordered_set<uint32_t>{ 1 });
+    auto result = im.getAll();
     REQUIRE(result.size() == 1);
     REQUIRE(result[0].key == "b");
 }
@@ -169,14 +170,75 @@ TEST_CASE_METHOD(IndexManagerFixture, "IndexManager compact all tombstoned", "[i
     IndexEntry tomb = makeEntry("a", 1, 0);
     tomb.isTombstone = true;
     im.update("a", tomb);
-    auto result = im.compact();
-    REQUIRE(result.empty());
+    REQUIRE(im.compact() == std::unordered_set<uint32_t>{});
+    REQUIRE(im.getAll().empty());
+}
+
+TEST_CASE_METHOD(IndexManagerFixture, "IndexManager keeps the changes made during a compaction", "[indexmanager][compaction]") {
+    const bool flushed = GENERATE(false, true);
+    const auto check = [](IndexManager& im) {
+        REQUIRE(im.size() == 4);
+        REQUIRE(im.search("added").segmentId == 2);
+        REQUIRE(im.search("after").segmentId == 2);
+        REQUIRE(im.search("kept").segmentId == 1);
+        REQUIRE(im.search("overwritten").offset == 10);
+    };
+    {
+        IndexManager im(settings);
+        for (const char* key : { "deleted", "kept", "overwritten" }) {
+            im.insert(makeEntry(key, 1, 0));
+        }
+        const auto used = im.compact([&](const std::unordered_set<uint32_t>&) {
+            im.insert(makeEntry("added", 2, 0));
+            im.insert(makeEntry("overwritten", 2, 5));
+            IndexEntry tombstone = makeEntry("deleted", 1, 0);
+            tombstone.isTombstone = true;
+            im.update("deleted", tombstone);
+            const bool ok = !flushed || im.flush();
+            im.insert(makeEntry("overwritten", 2, 10));
+            return ok;
+        });
+        REQUIRE(used == std::unordered_set<uint32_t>{ 1 });
+        im.insert(makeEntry("after", 2, 20));
+        check(im);
+    }
+    IndexManager reloaded(settings);
+    check(reloaded);
+}
+
+TEST_CASE_METHOD(IndexManagerFixture, "IndexManager keeps the current INDEX when a compaction fails", "[indexmanager][compaction]") {
+    {
+        IndexManager im(settings);
+        im.insert(makeEntry("a", 1, 0));
+        REQUIRE_FALSE(im.compact([&im](const std::unordered_set<uint32_t>&) {
+            im.insert(makeEntry("b", 1, 5));
+            return false;
+        }));
+        REQUIRE_FALSE(fs::exists(testDir / "INDEX.tmp"));
+        im.insert(makeEntry("c", 1, 9));
+    }
+    IndexManager reloaded(settings);
+    REQUIRE(reloaded.size() == 3);
 }
 
 TEST_CASE_METHOD(IndexManagerFixture, "IndexManager flush with changes", "[indexmanager]") {
     IndexManager im(settings);
     im.insert(makeEntry("a", 1, 0));
     REQUIRE_NOTHROW(im.flush());
+}
+
+TEST_CASE_METHOD(IndexManagerFixture, "IndexManager sync leaves the records that were not pushed", "[indexmanager]") {
+    IndexManager im(settings);
+    const auto size = [this] { return fs::file_size(settings.IndexPath); };
+    const auto empty = size();
+    im.insert({ "a", 0, 1, 10, false });
+    REQUIRE(im.push());
+    im.insert({ "b", 10, 1, 10, false });
+    REQUIRE(im.sync());
+    const auto one = size() - empty;
+    REQUIRE(one > 0);
+    REQUIRE(im.flush());
+    REQUIRE(size() - empty == 2 * one);
 }
 
 TEST_CASE_METHOD(IndexManagerFixture, "IndexManager flush without changes", "[indexmanager]") {

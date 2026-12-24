@@ -14,7 +14,9 @@ Configuration is provided through `config.yaml` in the working directory. The fi
 | `SegSize` | 128000 | Maximum size of a data segment (bytes). |
 | `MaxKeySize` | 64 | Maximum key length. |
 | `MaxValueSize` | 10000 | Maximum value length. |
-| `CacheSize` | 1000 | LRU cache capacity per shard. |
+| `CacheSize` | 1000 | Maximum number of values in the LRU cache of each shard; `0` turns the cache off. |
+| `CacheMemory` | 256MB | Approximate maximum memory of the cache, shared equally between the 32 shards: a byte count, or a number with a `KB`, `MB` or `GB` suffix. The first of the two limits reached applies. A value larger than its shard's share (8 MB by default) is not cached. |
+| `IndexMemory` | 0 | Approximate maximum memory of the keys, written like `CacheMemory`; `0` sets no limit. Past it, new keys are refused (see [memory](#memory)). |
 | `CompactingInterval` | 3600 | Maximum seconds between two compactions of a shard. A shard is compacted earlier, as soon as half of its stored data is dead (overwritten or deleted); the interval bounds how long expired keys stay on disk. |
 | `FlushInterval` | 120 | Seconds between disk syncs. |
 | `DBPort` | 7321 | TCP data server port. Both servers listen on IPv6 and IPv4, or on IPv4 only where IPv6 is disabled (some containers). |
@@ -42,9 +44,22 @@ Configuration is provided through `config.yaml` in the working directory. The fi
 | `users` | empty | List of `{user, role, tokenHash}` entries (see below). |
 | `replication` | primary | Whether this instance is a primary or a replica, and how it replicates (see [replication](#replication)). |
 
-The server refuses to start when `MaxValueSize` is not smaller than `SegSize`, when an interval, a timeout or `MaxConnections` is `0`, when `DBPort` equals `WebPort`, when `useSSL` is set without `SSLCertPath` and `SSLKeyPath`, when a role is unknown, or when a rate limit is not positive (`burst` must be at least 1). A `MaxKeySize` above 256 is lowered to 256.
+The server refuses to start when `MaxValueSize` is not smaller than `SegSize`, when an interval, a timeout or `MaxConnections` is `0`, when `DBPort` equals `WebPort`, when `useSSL` is set without `SSLCertPath` and `SSLKeyPath`, when a role is unknown, or when a rate limit or `CacheMemory` is not positive (`burst` must be at least 1). A `MaxKeySize` above 256 is lowered to 256.
 
 The provided `config.yaml` contains a development account (`bob`/`bob`, admin) and only accepts local connections: replace the account before widening `NetworkValidation`.
+
+## Memory
+
+Every key stays in memory, whatever the size of its value: about 25 bytes for a short key like `user:123456`, more for a long one. Without a limit, the system may kill the server once there are too many keys.
+
+`IndexMemory` limits this memory. Each of the 32 shards gets an equal part of it, and once a shard has used its own:
+
+- A write that would add a key is refused with the code `506`. Near the limit, some new keys still fit in the pages already allocated.
+- Writes to existing keys, `incr` and `setby` included, and deletes keep working.
+- The room of the deleted keys is used again at once. That of expired keys comes back at the next compaction (`CompactingInterval`).
+- Nothing already stored is lost: a restart, a `restore` and the writes a replica receives ignore the limit.
+
+The server also needs `CacheMemory`, about 20 MB of its own and, once a replica or an `observe` has connected, the last `historySize` writes with their values. Keep the total under the memory of the machine or the container. The metric `zestdb_index_bytes` shows how much the keys take.
 
 ## Users and roles
 

@@ -4,10 +4,13 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #include "KeyTree.hpp"
@@ -51,7 +54,8 @@ namespace Zest {
     class IndexManager {
     public:
         /// Opens (or creates) the INDEX file, loads it into memory, then compacts it.
-        IndexManager(Settings& set);
+        /// @param isStored  tells whether the value of an entry is in its segment: the records that point to a missing one are ignored.
+        IndexManager(Settings& set, const std::function<bool(const IndexEntry&)>& isStored = {});
         ~IndexManager();
 
         /// Location of `key`, or an entry with `INVALID_SEGMENT_ID` if the key does not exist or has expired.
@@ -75,18 +79,37 @@ namespace Zest {
         /// The first `rule.limit` live keys that match `rule`, in order.
         std::vector<std::string> keys(const ValidationRule& rule = {});
 
-        /// Rewrites the INDEX file with one record per live key, through `INDEX.tmp` and a rename, and drops expired keys from memory.
-        /// If the new file cannot be written, the current one is kept.
-        /// @return the live entries, which tell the shard which segments are still used.
-        std::vector<IndexEntry> compact();
+        /// Calls `visit` with the live entries in key order, a page at a time. The index is only locked while a page is read,
+        /// so a key that changes meanwhile comes with its old location or the new one.
+        void forEachPage(const std::function<void(std::vector<IndexEntry>&)>& visit);
 
-        /// fsyncs the INDEX file if records were appended since the last flush. @return false if the sync failed.
+        /// Rewrites the INDEX file with one record per live key, through `INDEX.tmp` and a rename, and drops expired keys from memory.
+        /// The other calls go on meanwhile: what they change is added to the new file before the rename.
+        /// @param syncValues  called before the new file is synced, with the segments it points to: their values must be on disk first.
+        /// @return these segments, or nothing if the new file could not be written: the current one is then kept.
+        std::optional<std::unordered_set<uint32_t>> compact(const std::function<bool(const std::unordered_set<uint32_t>&)>& syncValues = {});
+
+        /// push(), then sync(). @return false if either failed.
         bool flush();
+        /// Writes the buffered records to the INDEX file, without waiting for the disk. @return false if the write failed.
+        bool push();
+        /// fsyncs the INDEX file, for the records pushed since the last sync. The other calls go on meanwhile.
+        /// @return false if the sync failed.
+        bool sync();
 
         /// Bytes of segment data the index points to. Expired keys count until the next compaction drops them.
         uint64_t liveBytes() const {
             return this->liveSize.load();
         }
+
+        /// Memory the keys take, in bytes.
+        uint64_t memory() const {
+            return this->treeMemory.load();
+        }
+
+        /// True if `key` can be inserted within `IndexMemory`: always for a key that exists. Near the limit, it may first
+        /// rebuild the tree to take back the memory of the deleted keys.
+        bool hasRoom(const std::string& key);
 
         /// Number of keys in memory, without scanning them: expired keys count until the next compaction drops them.
         size_t size();
@@ -95,19 +118,32 @@ namespace Zest {
         std::filesystem::path indexPath;
         std::fstream index;
         std::mutex mtx;
+        std::mutex fileMtx; // taken before `mtx`: held by a whole sync(), and by compact() while it replaces the file
         Settings& settings;
 
         KeyTree memoryTree;
 
-        bool canFlush;                      // records were appended since the last fsync
-        std::atomic<uint64_t> liveSize = 0; // sum of the sizes in memoryTree, changed under `mtx`
+        bool canPush = false;                 // records were appended since the last push()
+        bool canSync = false;                 // records were pushed since the last fsync
+        std::atomic<uint64_t> liveSize = 0;   // sum of the sizes in memoryTree, changed under `mtx`
+        std::atomic<uint64_t> treeMemory = 0; // memoryTree.memory(), changed under `mtx`
+
+        /// What append() wrote since compact() started to write the new file.
+        struct Changes {
+            std::string records;
+            size_t pushed = 0; // how many of these bytes push() has written
+            size_t synced = 0; // how many of these bytes sync() has synced: the WAL may have forgotten them
+        };
+
+        std::optional<Changes> changes; // set while compact() writes the new file
 
         /// Replays the INDEX file into memory. A record whose checksum fails is skipped up to the next valid one,
-        /// and an unreadable tail (a record cut by a crash) is truncated.
-        void loadIndexIntoMemory();
+        /// and an unreadable tail (a record cut by a crash) is truncated. A crash can also keep a record but not its value:
+        /// the key then keeps its previous record.
+        void loadIndexIntoMemory(const std::function<bool(const IndexEntry&)>& isStored);
 
-        /// Sets `liveSize` from memoryTree; the caller holds `mtx`.
-        void recomputeLiveSize();
+        /// Sets `liveSize` and `treeMemory` from memoryTree; the caller holds `mtx`.
+        void recomputeSizes();
 
         /// Appends a record to the INDEX file; the caller holds `mtx`.
         void append(const IndexEntry& entry);

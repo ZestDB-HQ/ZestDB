@@ -13,3 +13,4 @@ __pycache__/
 ZestFile*
 coverage/
 site/
+benchmark/results/

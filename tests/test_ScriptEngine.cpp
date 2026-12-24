@@ -13,6 +13,7 @@
 #include "ScriptEngine.hpp"
 #include "ZestDB.hpp"
 #include "lib/json.hpp"
+#include "testPort.hpp"
 
 using namespace Zest;
 namespace fs = std::filesystem;
@@ -39,8 +40,8 @@ public:
         cfg << "isDebug: false\n";
         cfg << "readOnly: false\n";
         cfg << "jsonOnly: false\n";
-        cfg << "DBPort: 29541\n";
-        cfg << "WebPort: 29542\n";
+        cfg << "DBPort: " << testPort() << "\n";
+        cfg << "WebPort: " << testPort() + 1 << "\n";
         cfg << "useSSL: false\n";
         cfg << "NetworkValidation: .*\n";
         cfg << "ArchiveStoragePath: " << (testDir / "archive").string() << "\n";

@@ -109,7 +109,7 @@ namespace Zest {
             this->flush(); // while the commands go on, so that little is left to flush under the lock
             auto compactionLocks = this->shardManager->pauseCompaction();
             {
-                std::unique_lock<std::shared_mutex> lock(this->writeMtx);
+                const std::unique_lock<std::shared_mutex> lock = this->lockAlone();
                 this->flushLocked();
                 // No write runs meanwhile: the archive holds exactly the writes numbered before this one
                 if (seq) {
@@ -129,7 +129,10 @@ namespace Zest {
                 const fs::path archiveDir = fs::weakly_canonical(archivePath);
                 // Only the database: DbPath may be the server's folder, with its config.yaml and its TLS key
                 for (const char* part : { "shards", "scripts" }) {
-                    for (auto it = fs::recursive_directory_iterator(folder_to_zip / part, ec); it != fs::recursive_directory_iterator(); ++it) {
+                    if (!fs::exists(folder_to_zip / part)) {
+                        continue;
+                    }
+                    for (auto it = fs::recursive_directory_iterator(folder_to_zip / part); it != fs::recursive_directory_iterator(); ++it) {
                         if (it->is_directory() && fs::weakly_canonical(it->path()) == archiveDir) {
                             it.disable_recursion_pending();
                             continue;
@@ -301,7 +304,7 @@ namespace Zest {
 
             bool restored = false;
             {
-                std::unique_lock<std::shared_mutex> lock(this->writeMtx);
+                const std::unique_lock<std::shared_mutex> lock = this->lockAlone();
                 this->shardManager.reset();
                 restored = swapShards(dbPath / "shards", staging / "shards", previous);
                 try {

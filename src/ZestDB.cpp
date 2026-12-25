@@ -115,22 +115,22 @@ namespace Zest {
             unsigned int delay = 0;
             std::optional<fs::file_time_type> most_recent_time;
 
-            if (!fs::exists(archiveDir) || !fs::is_directory(archiveDir)) {
-                ZestLog(LogLevel::Warning, "Archive storage path does not exist or is not a directory.");
+            try {
                 fs::create_directories(archiveDir);
-            }
-
-            for (const auto& entry : fs::directory_iterator(archiveDir)) {
-                if (entry.is_regular_file() && entry.path().extension() == ".zip") {
-                    try {
-                        auto current_time = fs::last_write_time(entry.path());
-                        if (!most_recent_time.has_value() || current_time > *most_recent_time) {
-                            most_recent_time = current_time;
+                for (const auto& entry : fs::directory_iterator(archiveDir)) {
+                    if (entry.is_regular_file() && entry.path().extension() == ".zip") {
+                        try {
+                            auto current_time = fs::last_write_time(entry.path());
+                            if (!most_recent_time.has_value() || current_time > *most_recent_time) {
+                                most_recent_time = current_time;
+                            }
+                        } catch (const fs::filesystem_error&) {
+                            ZestLog(LogLevel::Warning, "Failed to get last write time for file: " + entry.path().string());
                         }
-                    } catch (const fs::filesystem_error&) {
-                        ZestLog(LogLevel::Warning, "Failed to get last write time for file: " + entry.path().string());
                     }
                 }
+            } catch (const fs::filesystem_error& e) { // the server works without archives
+                ZestLog(LogLevel::Error, std::format("The archive folder cannot be used: {}", e.what()));
             }
 
             // After a restart, wait only for what is left of the delay since the most recent archive
@@ -176,6 +176,7 @@ namespace Zest {
             ZestLog(LogLevel::Info, "Server mode: Plain");
         }
 
+        this->srv->set_payload_max_length(1024); // no request needs a body, and anyone may send one: no password here
         this->srv->set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
             if (this->isAddressAllowed(clientAddress(req.remote_addr))) {
                 return httplib::Server::HandlerResponse::Unhandled;
@@ -390,7 +391,8 @@ namespace Zest {
         if (!path || (!value && path->empty())) {
             return { ResultType::Code::InvalidPointer };
         }
-        if (value && !json::accept(*value)) {
+        // The parser accepts a BOM, but only at the start of a document
+        if (value && (value->starts_with("\xEF\xBB\xBF") || !json::accept(*value))) {
             return { ResultType::Code::JsonOnly };
         }
         if (const ResultType::Code code = this->checkKey(key); code != ResultType::Code::Success) {
@@ -513,12 +515,15 @@ namespace Zest {
     }
 
     ResultType ZestDB::replicationHandshake(const std::string& remoteIp, const std::string& knownHistoryId, uint64_t fromSeq, bool* streamOut) {
-        if (this->settings.replication.replica) {
-            return { ResultType::Code::NotPrimary };
-        }
-        if (!std::regex_match(remoteIp, this->settings.AllowedReplicas)) {
-            ZestLog(LogLevel::Warning, std::format("Replication: {} is not in allowedReplicas", remoteIp));
-            return { ResultType::Code::ReplicaNotAllowed };
+        {
+            std::shared_lock<std::shared_mutex> lock(this->writeMtx); // a `reload` replaces the settings
+            if (this->settings.replication.replica) {
+                return { ResultType::Code::NotPrimary };
+            }
+            if (!std::regex_match(remoteIp, this->settings.AllowedReplicas)) {
+                ZestLog(LogLevel::Warning, std::format("Replication: {} is not in allowedReplicas", remoteIp));
+                return { ResultType::Code::ReplicaNotAllowed };
+            }
         }
         this->startReplicationLog();
         std::vector<ReplicationEvent> none;
@@ -937,7 +942,13 @@ namespace Zest {
         return this->shardManager->syncWAL();
     }
 
+    std::unique_lock<std::shared_mutex> ZestDB::lockAlone() {
+        std::lock_guard<std::mutex> turn(this->flushTurn);
+        return std::unique_lock<std::shared_mutex>(this->writeMtx);
+    }
+
     void ZestDB::flush() {
+        std::lock_guard<std::mutex> turn(this->flushTurn);
         std::shared_lock<std::shared_mutex> lock(this->writeMtx);
         this->flushLocked();
     }

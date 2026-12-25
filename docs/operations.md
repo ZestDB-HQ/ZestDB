@@ -24,6 +24,10 @@ After a crash, the server needs free disk space to replay the WAL. If the disk i
 
 If the disk fills up while the server runs, the writes cannot be confirmed: the server closes the connections, new ones included. Once there is space again, clients can reconnect without a restart.
 
+### Going back to an older version
+
+Stop the server gracefully first, then check that the folder `shards/flushing/` of `DbPath` is gone. After a crash, it can hold confirmed writes, and the versions from before 24 December 2026 ignore it. If it is still there, start the current version again and stop it gracefully: it replays these writes.
+
 ## Connections
 
 `clients` (admin role) lists the open connections, and `clients kill <id>` closes one:
@@ -150,7 +154,7 @@ With `useSSL`, set `scheme: HTTPS` in Kubernetes; the Compose line only works wi
 
 ## Prometheus metrics
 
-The same HTTP server serves every statistic at `/metrics`, in the Prometheus text format (same TLS and allow-list as `/`). Grafana reads them through Prometheus, added as a data source.
+The same HTTP server serves every statistic at `/metrics`, in the Prometheus text format (same TLS and allow-list as `/`). It asks for no password: every address that `NetworkValidation` accepts can read them, including the names of the users with a rate limit. Grafana reads them through Prometheus, added as a data source.
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |

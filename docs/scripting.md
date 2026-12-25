@@ -57,13 +57,13 @@ While a file is being loaded, it may only call `register_function` and `register
 | `zest.register_function(name, fn)` | Registers `fn` for `call name ...`. The arguments arrive as strings. The first return value becomes the response, converted with `tostring`; `nil` or no value gives an empty response. |
 | `zest.register_trigger{ name, phase, event, mode, pattern, fn }` | `phase`: `"before"` or `"after"`. `event`: `"set"` or `"del"`. `mode` and `pattern` go together and are optional; without them the trigger applies to every key. |
 | `zest.get(key)` | The value, or `nil` |
-| `zest.set(key, value [, ttl])` | Nothing; `ttl` is a positive number of seconds |
+| `zest.set(key, value [, ttl])` | Nothing; `ttl` is a number of seconds, from 1 to 4294967295 |
 | `zest.del(key)` | `true` if the key existed |
 | `zest.exists(key)` | `true` / `false` |
 | `zest.ttl(key)` | Seconds left, `-1` without a TTL, `-2` if the key does not exist |
-| `zest.expire(key, seconds)` / `zest.persist(key)` | `true` if the key exists |
+| `zest.expire(key, seconds)` / `zest.persist(key)` | `true` if the key exists; `seconds` as the `ttl` of `zest.set` |
 | `zest.incr(key [, n])` | The new value (a missing key counts as 0) |
-| `zest.setnx(key, value [, ttl])` | `true` if the key was created; `ttl` is a positive number of seconds |
+| `zest.setnx(key, value [, ttl])` | `true` if the key was created; `ttl` as in `zest.set` |
 | `zest.cas(key, expected, value)` | `true` if the value was replaced |
 | `zest.delif(key, expected)` | `true` if the key held `expected` and was deleted |
 | `zest.jget(key, pointer)` | The JSON text at a [JSON Pointer](commands.md#json-fields), or `nil` if the key or the field does not exist |

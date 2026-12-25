@@ -637,8 +637,8 @@ namespace Zest {
             if (!ttl) {
                 return 0;
             }
-            if (*ttl <= 0) {
-                throw std::runtime_error(std::format("zest.{}: the ttl must be a positive number of seconds", what));
+            if (*ttl <= 0 || *ttl > UINT32_MAX) { // as in `setex`: a larger one could overflow the date
+                throw std::runtime_error(std::format("zest.{}: the ttl must be a positive number of seconds, up to {}", what, UINT32_MAX));
             }
             return nowMs() + static_cast<uint64_t>(*ttl) * 1000;
         };
@@ -765,12 +765,9 @@ namespace Zest {
             return std::stoll(r.response);
         });
 
-        zest.set_function("expire", [this, requireRun](const std::string& key, int64_t seconds) {
+        zest.set_function("expire", [this, requireRun, expiryOf](const std::string& key, int64_t seconds) {
             requireRun("expire");
-            if (seconds <= 0) {
-                throw std::runtime_error("zest.expire: seconds must be positive");
-            }
-            ResultType r = this->db.setTTL(key, nowMs() + static_cast<uint64_t>(seconds) * 1000);
+            ResultType r = this->db.setTTL(key, expiryOf("expire", seconds));
             if (r.code != ResultType::Code::Success && r.code != ResultType::Code::KeyNotFound) {
                 fail(r);
             }

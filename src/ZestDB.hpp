@@ -324,6 +324,7 @@ namespace Zest {
             Handler handler;
             Access access;
             Locking locking;
+            size_t maxWords = 0; // its name included, 0 if the handler checks them itself
         };
 
         /// The JSON object that the audit and slow logs keep for a command, without the passwords and the code of the scripts.
@@ -417,6 +418,9 @@ namespace Zest {
         bool validateKey(std::string_view key) const;
         bool validateValue(std::string_view value) const;
         bool isJsonValid(std::string_view value) const;
+        /// Takes `writeMtx` for the caller alone, once no flush runs: asked for during one, the lock would also keep the other
+        /// commands waiting on Windows.
+        std::unique_lock<std::shared_mutex> lockAlone();
         /// Flushes every shard while the commands go on, under `writeMtx` in shared mode.
         void flush();
         /// Flushes every shard; the caller holds `writeMtx`.
@@ -492,6 +496,7 @@ namespace Zest {
         std::atomic<bool> replaying; // the WAL is being replayed: no new WAL records, no checks, no triggers
 
         std::shared_mutex writeMtx;
+        std::mutex flushTurn; // held during a flush, always taken before writeMtx
 
         std::mutex flushThreadMtx;
         std::mutex saveThreadMtx;

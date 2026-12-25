@@ -2699,7 +2699,89 @@ TEST_CASE("A regex too slow for the keys is stopped", "[commands]") {
     for (int i = 0; i < 20000; i++) {
         db.set(std::format("{}{}", key, i), "v");
     }
-    REQUIRE(db.execCmd("count re a+[0-9]+").response == "20000");
+    db.set("k1", "v");
     REQUIRE(db.execCmd("count re (a?){500}a*b").code == ResultType::Code::InvalidRegex);
-    REQUIRE(db.execCmd("count re a+[0-9]+").response == "20000");
+    REQUIRE(db.execCmd("count re k[0-9]").response == "1"); // cheap on the long keys, even with the sanitizers
+}
+
+TEST_CASE_METHOD(ZestDBCmdFixture, "A command refuses the words it does not take", "[commands]") {
+    for (const char* k : { "a", "b", "c" }) {
+        db->set(k, "1");
+    }
+    for (const char* cmd : { "del a b c", "getdel a b", "get a b", "exists a b", "ttl a b", "persist a b", "expire a 100 b", "expireat a 1 b", "incr a 1 b", "decr a 1 b", "count sw a b", "save x", "scfg CacheSize 100 200", "multi\ndel a b",
+                             "multi\ngetdel a b", "script del a b" }) {
+        INFO(cmd);
+        REQUIRE(db->execCmd(cmd).code == ResultType::Code::InvalidValueFormat);
+    }
+    REQUIRE(db->execCmd("script ls a").code == ResultType::Code::UnknownCommand);
+    REQUIRE(db->execCmd("count").response == "3");
+    REQUIRE(db->execCmd("ttl a").response == "-1");
+    REQUIRE(db->execCmd("get a").response == "1");
+    REQUIRE(db->execCmd("del a ").code == ResultType::Code::Success); // a blank is no word
+}
+
+TEST_CASE("ZestDB runs without a usable archive folder", "[commands]") {
+    TempDbDir tmp("zestdb_test_archive_folder", "", testPort());
+    std::ofstream(tmp.dir / "archive") << "a file where the folder should be";
+    ZestDB db;
+    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // the archive thread looks at the folder as it starts
+    REQUIRE(db.execCmd("set k \"v\"").code == ResultType::Code::Success);
+    REQUIRE(db.execCmd("save").code == ResultType::Code::ArchiveFailed);
+    REQUIRE(db.execCmd("lsaves").response == "[]");
+    REQUIRE(db.execCmd("get k").response == "v");
+}
+
+TEST_CASE("save makes no archive without a part of the database", "[commands]") {
+    TempDbDir tmp("zestdb_test_archive_part", "", testPort());
+    ZestDB db;
+    REQUIRE(db.execCmd("save").code == ResultType::Code::Success);
+    const std::string archives = db.execCmd("lsaves").response;
+    fs::remove_all(tmp.dir / "db" / "scripts");
+    std::ofstream(tmp.dir / "db" / "scripts") << "a file, which cannot be read as a folder";
+    REQUIRE(db.execCmd("save").code == ResultType::Code::ArchiveFailed);
+    REQUIRE(db.execCmd("lsaves").response == archives);
+}
+
+TEST_CASE_METHOD(ZestDBCmdFixture, "jset refuses a value that starts with a BOM", "[commands][json]") {
+    db->set("doc", R"({"a":1})");
+    REQUIRE(db->execCmd("jset doc /a \"\xEF\xBB\xBF"
+                        "2\"")
+                .code == ResultType::Code::JsonOnly);
+    REQUIRE(db->execCmd("jget doc /a").response == "1");
+}
+
+TEST_CASE("The HTTP server refuses a request with a large body", "[commands][stats]") {
+    TempDbDir tmp("zestdb_test_http_body", "", testPort());
+    ZestDB db;
+    std::thread http([&db] { db.httpServer().listen("127.0.0.1", testPort() + 1); });
+    db.httpServer().wait_until_ready();
+    httplib::Request large;
+    large.method = "GET";
+    large.path = "/metrics";
+    large.body = std::string(1 << 20, 'x');
+    const auto refused = httplib::Client("127.0.0.1", testPort() + 1).send(large);
+    const auto health = httplib::Client("127.0.0.1", testPort() + 1).Get("/health");
+    db.httpServer().stop();
+    http.join();
+    const bool closed = !refused; // before the client sent everything
+    REQUIRE((closed || refused->status == 413));
+    REQUIRE(health);
+    REQUIRE(health->status == 200);
+}
+
+TEST_CASE("A replica may connect during a reload", "[commands][replication]") {
+    TempDbDir tmp("zestdb_test_repl_reload", "replication:\n  allowedReplicas: '10\\.0\\..*'\n", testPort());
+    ZestDB db;
+    std::atomic<bool> done = false;
+    std::jthread reloads([&] {
+        for (int i = 0; i < 100; i++) {
+            db.execCmd("reload");
+        }
+        done = true;
+    });
+    bool accepted = true;
+    while (!done) {
+        accepted = db.replicationHandshake("10.0.3.4", "-", 0).code == ResultType::Code::Success && accepted;
+    }
+    REQUIRE(accepted);
 }

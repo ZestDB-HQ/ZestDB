@@ -31,7 +31,8 @@ namespace Zest {
             return false;
         }
         auto it = std::ranges::lower_bound(this->events, from, {}, &ReplicationEvent::seq);
-        for (; it != this->events.end() && max > 0; ++it, --max) {
+        for (size_t size = 0; it != this->events.end() && max > 0 && size < MAX_BATCH_BYTES; ++it, --max) {
+            size += it->cmd.size();
             out.push_back(*it);
         }
         return true;

@@ -343,14 +343,14 @@ namespace Zest {
 
     const std::unordered_map<std::string_view, ZestDB::CommandSpec>& ZestDB::commandTable() {
         static const std::unordered_map<std::string_view, CommandSpec> table = {
-            { "g", { &ZestDB::cmdGet, Access::Read, Locking::Shared } },
+            { "g", { &ZestDB::cmdGet, Access::Read, Locking::Shared, 2 } },
             { "s", { &ZestDB::cmdSet, Access::Write, Locking::Shared } },
             { "setex", { &ZestDB::cmdSetex, Access::Write, Locking::Shared } },
             { "setexat", { &ZestDB::cmdSetex, Access::Write, Locking::Shared } },
-            { "expire", { &ZestDB::cmdExpire, Access::Write, Locking::Shared } },
-            { "expireat", { &ZestDB::cmdExpire, Access::Write, Locking::Shared } },
-            { "persist", { &ZestDB::cmdPersist, Access::Write, Locking::Shared } },
-            { "ttl", { &ZestDB::cmdTtl, Access::Read, Locking::Shared } },
+            { "expire", { &ZestDB::cmdExpire, Access::Write, Locking::Shared, 3 } },
+            { "expireat", { &ZestDB::cmdExpire, Access::Write, Locking::Shared, 3 } },
+            { "persist", { &ZestDB::cmdPersist, Access::Write, Locking::Shared, 2 } },
+            { "ttl", { &ZestDB::cmdTtl, Access::Read, Locking::Shared, 2 } },
             { "setnx", { &ZestDB::cmdSetnx, Access::Write, Locking::Shared } },
             { "cas", { &ZestDB::cmdCas, Access::Write, Locking::Shared } },
             { "delif", { &ZestDB::cmdDelif, Access::Write, Locking::Shared } },
@@ -359,29 +359,29 @@ namespace Zest {
             { "jset", { &ZestDB::cmdJson, Access::Write, Locking::Shared } },
             { "jdel", { &ZestDB::cmdJson, Access::Write, Locking::Shared } },
             { "check", { &ZestDB::cmdCheck, Access::Read, Locking::Shared } },
-            { "getdel", { &ZestDB::cmdDel, Access::Write, Locking::Shared } },
+            { "getdel", { &ZestDB::cmdDel, Access::Write, Locking::Shared, 2 } },
             { "getset", { &ZestDB::cmdSet, Access::Write, Locking::Shared } },
-            { "incr", { &ZestDB::cmdIncr, Access::Write, Locking::Shared } },
-            { "decr", { &ZestDB::cmdIncr, Access::Write, Locking::Shared } },
-            { "d", { &ZestDB::cmdDel, Access::Write, Locking::Shared } },
+            { "incr", { &ZestDB::cmdIncr, Access::Write, Locking::Shared, 3 } },
+            { "decr", { &ZestDB::cmdIncr, Access::Write, Locking::Shared, 3 } },
+            { "d", { &ZestDB::cmdDel, Access::Write, Locking::Shared, 2 } },
             { "gb", { &ZestDB::cmdGetBy, Access::Read, Locking::Shared } },
             { "sb", { &ZestDB::cmdSetBy, Access::Write, Locking::Shared } },
             { "db", { &ZestDB::cmdDelBy, Access::Write, Locking::Shared } },
-            { "exists", { &ZestDB::cmdExists, Access::Read, Locking::Shared } },
-            { "count", { &ZestDB::cmdCount, Access::Read, Locking::Shared } },
+            { "exists", { &ZestDB::cmdExists, Access::Read, Locking::Shared, 2 } },
+            { "count", { &ZestDB::cmdCount, Access::Read, Locking::Shared, 3 } },
             { "keys", { &ZestDB::cmdKeys, Access::Read, Locking::Shared } },
             { "h", { &ZestDB::cmdHelp, Access::Read, Locking::Shared } },
-            { "info", { &ZestDB::cmdInfo, Access::Read, Locking::Shared } },
+            { "info", { &ZestDB::cmdInfo, Access::Read, Locking::Shared, 1 } },
             { "user", { &ZestDB::cmdUser, Access::Admin, Locking::Exclusive } },
             { "slowlog", { &ZestDB::cmdSlowlog, Access::Admin, Locking::Shared } },
             { "clients", { &ZestDB::cmdClients, Access::Admin, Locking::Shared } },
-            { "f", { &ZestDB::cmdFlush, Access::Admin, Locking::None } },
-            { "r", { &ZestDB::cmdReload, Access::Admin, Locking::Exclusive } },
-            { "scfg", { &ZestDB::cmdSetConfig, Access::Admin, Locking::Exclusive } },
-            { "gcfg", { &ZestDB::cmdGetConfig, Access::Admin, Locking::Shared } },
-            { "restore", { &ZestDB::cmdRestore, Access::Admin, Locking::None } },
-            { "save", { &ZestDB::cmdSave, Access::Admin, Locking::None } },
-            { "lsaves", { &ZestDB::cmdListSaves, Access::Admin, Locking::Shared } },
+            { "f", { &ZestDB::cmdFlush, Access::Admin, Locking::None, 1 } },
+            { "r", { &ZestDB::cmdReload, Access::Admin, Locking::Exclusive, 1 } },
+            { "scfg", { &ZestDB::cmdSetConfig, Access::Admin, Locking::Exclusive, 3 } },
+            { "gcfg", { &ZestDB::cmdGetConfig, Access::Admin, Locking::Shared, 1 } },
+            { "restore", { &ZestDB::cmdRestore, Access::Admin, Locking::None, 2 } },
+            { "save", { &ZestDB::cmdSave, Access::Admin, Locking::None, 1 } },
+            { "lsaves", { &ZestDB::cmdListSaves, Access::Admin, Locking::Shared, 1 } },
             { "script", { &ZestDB::cmdScript, Access::Admin, Locking::Shared } },
             { "call", { &ZestDB::cmdCall, Access::Write, Locking::Shared } },
         };
@@ -470,11 +470,11 @@ namespace Zest {
         }
 
         // `reload` and `scfg` replace the settings: no other command may run meanwhile. `flush`, `save` and `restore`
-        // take writeMtx themselves, exclusively, so they must not hold it already. Every other command shares it.
+        // take writeMtx themselves, so they must not hold it already. Every other command shares it.
         std::shared_lock<std::shared_mutex> sharedLock(this->writeMtx, std::defer_lock);
-        std::unique_lock<std::shared_mutex> uniqueLock(this->writeMtx, std::defer_lock);
+        std::unique_lock<std::shared_mutex> uniqueLock;
         if (spec.locking == Locking::Exclusive) {
-            uniqueLock.lock();
+            uniqueLock = this->lockAlone();
         } else if (spec.locking == Locking::Shared) {
             sharedLock.lock();
         }
@@ -497,7 +497,9 @@ namespace Zest {
 
         ResultType result = { ResultType::Code::InternalError };
         try {
-            result = (this->*spec.handler)(cmd);
+            // `del a b` must not pass for the deletion of both
+            const bool tooLong = spec.maxWords > 0 && cmd.words.size() > spec.maxWords;
+            result = tooLong ? ResultType{ ResultType::Code::InvalidValueFormat } : (this->*spec.handler)(cmd);
         } catch (...) {
             if (audited) {
                 this->audit(cmd, user, ip, ResultType::Code::InternalError);
@@ -717,7 +719,7 @@ namespace Zest {
         }
         op.key = words[1];
         if (op.kind == Kind::Del || op.kind == Kind::GetDel) {
-            return ResultType::Code::Success;
+            return words.size() == 2 ? ResultType::Code::Success : ResultType::Code::InvalidValueFormat;
         }
         const bool withTtl = c.name.starts_with("setex");
         const size_t valueWord = withTtl ? 3 : 2;
@@ -1261,19 +1263,19 @@ namespace Zest {
         ResultType result = { ResultType::Code::InternalError };
         const std::string sub = words.size() > 1 ? toLowerStr(words[1]) : "";
         std::string code;
-        if (sub == "ls") {
+        if (sub == "ls" && words.size() == 2) {
             result = this->listScripts();
         } else if (sub == "reload" && words.size() == 2) {
             result = this->reloadScripts();
         } else if ((sub != "load" && sub != "del" && sub != "reload") || words.size() < 3) {
             result.code = words.size() < 2 || sub == "load" || sub == "del" || sub == "reload" ? ResultType::Code::MissingArguments : ResultType::Code::UnknownCommand;
-        } else if (sub == "del") {
+        } else if (sub == "del" && words.size() == 3) {
             result = this->dropScript(std::string(words[2]));
-        } else if (sub == "reload") {
+        } else if (sub == "reload" && words.size() == 3) {
             result = this->reloadScript(std::string(words[2]));
         } else if (words.size() < 4) {
             result.code = ResultType::Code::MissingValue;
-        } else if (!readLastValue(sv, words[3], code)) {
+        } else if (sub != "load" || !readLastValue(sv, words[3], code)) {
             result.code = ResultType::Code::InvalidValueFormat;
         } else {
             result = this->loadScript(std::string(words[2]), code);

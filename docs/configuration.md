@@ -21,7 +21,7 @@ Configuration is provided through `config.yaml` in the working directory. The fi
 | `FlushInterval` | 120 | Seconds between disk syncs. |
 | `DBPort` | 7321 | TCP data server port. Both servers listen on IPv6 and IPv4, or on IPv4 only where IPv6 is disabled (some containers). |
 | `WebPort` | 1237 | HTTP monitoring server port. |
-| `NetworkValidation` | ".*" | Regex for allowed client IP addresses, TCP and HTTP stats (empty also allows all). IPv4 clients are matched by their IPv4 address (`10.0.0.1`), IPv6 clients by their address as Asio prints it (`::1`, `fe80::1`). The provided `config.yaml` sets `^127\.0\.0\.1$` (local IPv4 only; `^(127\.0\.0\.1\|::1)$` also allows local IPv6). |
+| `NetworkValidation` | ".*" | Regex for allowed client IP addresses, TCP and HTTP stats (empty also allows all). The HTTP server asks for no password: this list is its only protection. IPv4 clients are matched by their IPv4 address (`10.0.0.1`), IPv6 clients by their address as Asio prints it (`::1`, `fe80::1`). The provided `config.yaml` sets `^127\.0\.0\.1$` (local IPv4 only; `^(127\.0\.0\.1\|::1)$` also allows local IPv6). |
 | `isDebug` | false | Enable debug logging. |
 | `jsonOnly` | false | Accept only JSON values. |
 | `readOnly` | false | Block write operations. |

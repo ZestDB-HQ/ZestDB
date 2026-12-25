@@ -1,6 +1,6 @@
 # Commands
 
-Commands are whitespace-delimited and case-insensitive, with short aliases (`s`, `g`, `d`...). Values are always written between double quotes, so they may contain spaces: `s greeting "hello world"`.
+Commands are whitespace-delimited and case-insensitive, with short aliases (`s`, `g`, `d`...). Values are always written between double quotes, so they may contain spaces: `s greeting "hello world"`. A command with more words than it takes does nothing and returns an error: `del a b` deletes neither key (code `113`).
 
 Every command returns one JSON object with `code`, `response` and `affectedRows` (see [the protocol](protocol.md#response-format) and [the return codes](return-codes.md)).
 

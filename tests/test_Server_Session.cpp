@@ -1153,15 +1153,14 @@ TEST_CASE_METHOD(SessionFixture, "A batch stops once its replies are too large",
     asio::write(c.sock, asio::buffer(be32(static_cast<uint32_t>(payload.size())) + payload));
     std::string reply;
     std::string buf(1 << 20, '\0');
-    for (std::ptrdiff_t lines = 0; lines < 2 * 8000 + 1;) { // two line breaks between two replies, one at the end
-        const size_t got = c.sock.read_some(asio::buffer(buf));
-        reply.append(buf, 0, got);
-        lines += std::count(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(got), '\n');
+    while (!reply.ends_with("}\n")) { // "}\r\n\r\n" for every reply but the last
+        reply.append(buf, 0, c.sock.read_some(asio::buffer(buf)));
     }
+    // Before the checks, which are slow with the sanitizers: the server closes an idle session after 2 s
+    REQUIRE(c.send("exists big").find("true") != std::string::npos);
     REQUIRE(reply.size() < 70'000'000);
     REQUIRE(Client::countOf(reply, "\"code\":") == 8001); // the clients wait for one reply per command
     REQUIRE(reply.ends_with(ZestDB::responseToJson({ ResultType::Code::PayloadTooLarge }) + "\n"));
-    REQUIRE(c.send("exists big").find("true") != std::string::npos);
     REQUIRE(db->execCmd("exists last").response == "false");
 }
 

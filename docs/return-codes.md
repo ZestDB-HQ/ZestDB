@@ -41,7 +41,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | 110 | `MalformedBatch` | A command length in the batch frame does not match its content. |
 | 111 | `PayloadTooLarge` | The request exceeds 1 MiB before authentication or 64 MiB after; the connection is closed. Inside a batch: the replies before it exceed 64 MiB, so this command was not run; the connection stays open. |
 | 112 | `InvalidIncrement` | The increment of `incr` / `decr` is not an integer. |
-| 113 | `InvalidValueFormat` | A value (or a `call` argument, or a quoted pointer) is not between double quotes, its closing quote is missing, or something other than `lim <n>` (for `setby`) or `ex <seconds>` (for `setnx`) follows it. |
+| 113 | `InvalidValueFormat` | A value (or a `call` argument, or a quoted pointer) is not between double quotes, its closing quote is missing, or something other than `lim <n>` (for `setby`) or `ex <seconds>` (for `setnx`) follows it. Or the command has more words than it takes (`del a b`): nothing was done. |
 | 114 | `InvalidPointer` | `jget` / `jset` / `jdel`: the JSON Pointer does not start with `/` or has a `~` not followed by `0` or `1`, or `jdel` was given the whole document. |
 
 ## 2xx - Key or value
@@ -52,7 +52,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | 201 | `InvalidKey` | The key is longer than `MaxKeySize`, or a script gave an empty key or one with a space, a tab or a line break. |
 | 202 | `InvalidValue` | The value is longer than `MaxValueSize`. |
 | 203 | `EmptyValue` | The value is empty. |
-| 204 | `JsonOnly` | `jsonOnly` is enabled, or the command is `jset`, and the value is not valid JSON. |
+| 204 | `JsonOnly` | `jsonOnly` is enabled, or the command is `jset`, and the value is not valid JSON. `jset` also refuses a value that starts with a byte order mark. |
 | 205 | `NotAnInteger` | `incr` / `decr`: the stored value is not a 64-bit integer; it is left unchanged. |
 | 206 | `IntegerOverflow` | `incr` / `decr`: the result would leave the 64-bit integer range; the value is left unchanged. |
 | 207 | `KeyExists` | `setnx`: the key already exists; its value is left unchanged. `check … absent`: the key exists. |

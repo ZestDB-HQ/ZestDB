@@ -6,6 +6,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -16,6 +17,9 @@ namespace Zest {
         uint64_t seq;
         std::string cmd;
     };
+
+    /// `expired <key>`: the only event that is not a WAL record. It tells the observers that a key has expired.
+    static constexpr std::string_view EXPIRED = "expired ";
 
     /// The last `capacity` writes, or fewer past MAX_BYTES, shared by every replica sender and observer, which each keep their own cursor.
     ///

@@ -11,6 +11,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include "ExpiryQueue.hpp"
 #include "RateLimiter.hpp"
 #include "ReplicationLog.hpp"
 #include "Replicator.hpp"
@@ -27,10 +28,15 @@ namespace httplib {
 
 namespace Zest {
 
-    /// A write as the observers see it: a key got a value, or was deleted.
+    /// A change as the observers see it: a key got a value, was deleted, or expired.
     struct KeyEvent {
+        enum class Type {
+            Set,
+            Del,
+            Expire
+        };
         uint64_t seq;
-        bool del;
+        Type type;
         std::string_view key;
         std::string_view rest; // what follows the key in the WAL record: the quoted value is in it
 
@@ -38,14 +44,18 @@ namespace Zest {
         std::string toJson() const;
     };
 
-    /// What an `observe` connection asked for.
+    /// What an `observe` command asked for.
     struct Observer {
         ValidationRule rule;
         bool onSet = true;
         bool onDel = true;
+        bool onExpire = false;
+        std::string historyId; // the history of `from` as the client gave it, empty without a `from`
+        uint64_t from = 0;     // the first sequence number it wants
 
         bool wants(const KeyEvent& event) const {
-            return (event.del ? this->onDel : this->onSet) && this->rule.matches(event.key);
+            const bool typeWanted = event.type == KeyEvent::Type::Set ? this->onSet : event.type == KeyEvent::Type::Del ? this->onDel : this->onExpire;
+            return typeWanted && event.seq >= this->from && this->rule.matches(event.key);
         }
     };
 
@@ -186,7 +196,7 @@ namespace Zest {
         /// uses back-references or looks too expensive (see isRegexTooComplex in ZestDB.cpp).
         CreationValidationRuleResult createValidationRule(std::string_view mode, std::string_view pattern) const;
 
-        /// Parses `observe <mode> <pattern> [on set|del]` into `out`. Only a Session runs this command: it needs a
+        /// Parses `observe <mode> <pattern> [on <set|del|expire>...] [from <historyId> <seq>]` into `out`. Only a Session runs this command: it needs a
         /// connection to push the events on.
         static bool isObserve(std::string_view command);
         ResultType parseObserve(const std::string& command, Role role, Observer& out, const std::string& keyPrefix = "") const;
@@ -231,6 +241,10 @@ namespace Zest {
         /// Starts keeping the writes for the replicas and the observers (see ReplicationLog), from the next one on.
         /// Does nothing the second time.
         void startReplicationLog();
+
+        /// Also adds an event to the replication log when a key expires, until a restore. It first reads the expiry dates of
+        /// every key, unless it is already on. @return the sequence number from which the log has every expiry.
+        uint64_t startExpiryEvents();
 
         ReplicationLog& getReplicationLog() {
             return *this->replicationLog;
@@ -436,6 +450,14 @@ namespace Zest {
         std::string help() const;
         /// Appends a record to the WAL of `key`'s shard; does nothing during the replay.
         bool appendToWAL(const std::string& key, const std::string& command);
+        /// Follows the expiry dates that `command`, a WAL record about to be numbered, changes. Adds the expiry of a key that
+        /// it writes after its date. The caller holds the log's lock and the write order lock of the keys.
+        /// @return the changed keys and the dates they had, to put back if the record cannot be written.
+        std::vector<std::pair<std::string, uint64_t>> followExpiries(const std::string& command);
+        /// Adds the expiry of `key` to the replication log; the caller holds the log's lock.
+        void pushExpiry(const std::string& key);
+        /// Adds the expiry of every key whose date has passed to the replication log.
+        void logExpiries();
 
         /// Parses config.yaml into Settings and fills `usersOut`; throws on a missing file or an invalid setting.
         Settings loadConfig(std::unordered_map<std::string, UserEntry>& usersOut);
@@ -491,6 +513,10 @@ namespace Zest {
         std::atomic<bool> archiving{ false }; // an archive or a restore is in progress: only one at a time
         std::unique_ptr<ShardManager> shardManager;
         std::unique_ptr<ReplicationLog> replicationLog;
+        ExpiryQueue expiries;                   // guarded by the replication log's lock, like the next one
+        bool followsExpiries = false;           // `expiries` follows the writes
+        std::mutex expiryStartMtx;              // held by a whole startExpiryEvents()
+        std::optional<uint64_t> expiriesSince;  // what startExpiryEvents() returned; guarded by expiryStartMtx or an exclusive writeMtx
         std::unique_ptr<Replicator> replicator; // on a replica only
         std::filesystem::path configDir;
         std::string historyId;
@@ -511,6 +537,7 @@ namespace Zest {
 
         std::jthread flushThread;
         std::jthread saveThread;
+        std::jthread expiryThread; // runs logExpiries(), from the first startExpiryEvents() on
     };
 
     /// Hex-encoded SHA-256 of `str`.

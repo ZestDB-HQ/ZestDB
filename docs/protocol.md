@@ -71,7 +71,7 @@ N bytes      events, each a 4-byte length followed by `<seq> <command>`
 ```
 
 - The events come in sequence order, from `fromSeq` on, up to 1024 or about 16 MiB per frame. The sequence numbers may skip a number, taken by a write whose WAL append failed.
-- The commands are the WAL records: the effect of each write (`s`, `setexat`, `expireat`, `persist`, `d`), with one record per key for `setby` / `delby`, and a single one for a `multi`: the word `multi`, then one effect per line. A replica older than this command logs an error and misses those writes: upgrade the replicas before the primary.
+- The commands are the WAL records: the effect of each write (`s`, `setexat`, `expireat`, `persist`, `d`), with one record per key for `setby` / `delby`, and a single one for a `multi`: the word `multi`, then one effect per line. A replica older than this command logs an error and misses those writes: upgrade the replicas before the primary. An expiry of the primary, seen once an `observe` asked for them, comes as `exists <key>`, which changes nothing.
 - An empty frame (length `0`) is a heartbeat, sent every second when there is nothing else: a replica that gets nothing for a few seconds can take the link as dead.
 - An event is sent once it is in the primary's WAL buffer, possibly before the batch's WAL sync. If the primary crashes in between, the replica may hold a write the primary lost; the primary's next run has a new `historyId`, so the replica then gets a full sync.
 - A replica that falls more than `historySize` writes (or 256 MB of them) behind is disconnected; at its next handshake it gets `fullsync`.
@@ -92,16 +92,19 @@ An instance with `replication: role: replica` runs this client on its own thread
 
 ## Observe stream
 
-After a successful `observe` (see [observing keys](commands.md#observing-keys)), the server pushes one JSON object per line, each ending with `\n`, right after the reply:
+After a successful `observe` (see [observing keys](commands.md#observing-keys)), the server pushes one JSON object per line, each ending with `\n`, right after the reply. The response is `{"historyId":"...","nextSeq":N}`, `N` being the number of the next write, to [resume](commands.md#resuming-after-a-disconnection) later:
 ```json
 {"event":"set","key":"sensor:12","seq":1042,"value":"21.5"}
 {"event":"del","key":"sensor:12","seq":1043}
+{"event":"expire","key":"sensor:12","seq":1044}
 ```
 
-- `seq` grows with each write, with gaps for the writes that do not match. The events of one `multi` share the same number. It starts over when the server restarts.
+- `expire` is only sent to an `observe` with `on expire`.
+- `seq` grows with each write or expiry, with gaps for those that do not match. The events of one `multi` share the same number. It starts over when the server restarts.
 - `value` is always a string, even when it holds JSON (unlike the response of `get`). Bytes that are not valid UTF-8 are replaced, as in every response.
 - An empty line is a heartbeat, sent every second when there is nothing else: a client that gets nothing for a few seconds can take the link as dead.
-- The idle timeout no longer applies. The client sends nothing more: any request, even a second `observe`, closes the link. In the same batch, a second `observe` gets code `301`.
+- The idle timeout no longer applies. The client may send other `observe` commands, in the same batch or later; any other command sent later closes the link. The reply to a later one comes between two lines of events: it is the line that has a `code`, and no `event`. A refused `observe` leaves the others as they are.
+- With `from`, the events of the past come first, as fast as the client reads them. On a connection that has other `observe`, only the new one gets them.
 - The server closes the link when events would be missing: the client has more than 16 MiB of events to read, the server itself fell more than `historySize` writes (or 256 MB of them) behind, or a `restore` (on a replica, a full sync) replaced the data. It closes it too when the user is deleted, or its password or key prefix changes, and on a `clients kill`.
 - Under load, events are sent in groups, every 5 ms. As for replication, an event may be sent just before its write is synced to disk.
 

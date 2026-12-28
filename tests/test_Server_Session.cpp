@@ -44,8 +44,10 @@ public:
         cfg << "users:\n";
         if (withAlice) {
             cfg << "  - user: alice\n";
-            cfg << "    tokenHash: " << sha256(sha256("alicesecret")) << "\n";
+            cfg << "    password: secret\n";
         }
+        cfg << "  - user: hashed\n"; // its password is "secret", hashed by Python's hashlib.scrypt
+        cfg << "    tokenHash: scrypt-00112233445566778899aabbccddeeff-15a0f33d14a6f65bf42af9f6204e205dd1715e6984e64c73cc0f40b4a3942441\n";
         cfg << "  - user: bob\n";
         cfg << "    password: bob\n";
         cfg << "  - user: reader\n";
@@ -164,7 +166,7 @@ static std::string codeOf(ResultType::Code code) {
 
 TEST_CASE_METHOD(SessionFixture, "Session authenticates with a tokenHash user", "[session]") {
     Client c;
-    REQUIRE(c.send("Authorization: alice." + sha256("alicesecret")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(c.send("Authorization: hashed." + sha256("hashedsecret")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
     REQUIRE(c.send(R"(s key1 "value1")").find(codeOf(ResultType::Code::Success)) != std::string::npos);
 }
 
@@ -175,9 +177,9 @@ TEST_CASE_METHOD(SessionFixture, "Session still accepts a deprecated plaintext p
 
 TEST_CASE_METHOD(SessionFixture, "Session refuses a wrong token or the stored hash itself", "[session]") {
     Client wrong;
-    REQUIRE(wrong.send("Authorization: alice.deadbeef").find(codeOf(ResultType::Code::AuthFailed)) != std::string::npos);
+    REQUIRE(wrong.send("Authorization: hashed.deadbeef").find(codeOf(ResultType::Code::AuthFailed)) != std::string::npos);
     Client storedHash;
-    REQUIRE(storedHash.send("Authorization: alice." + sha256(sha256("alicesecret"))).find(codeOf(ResultType::Code::AuthFailed)) != std::string::npos);
+    REQUIRE(storedHash.send("Authorization: hashed." + sha256(sha256("hashedsecret"))).find(codeOf(ResultType::Code::AuthFailed)) != std::string::npos);
 }
 
 TEST_CASE_METHOD(SessionFixture, "Session refuses an oversized payload before authentication", "[session]") {
@@ -320,7 +322,7 @@ TEST_CASE_METHOD(SessionFixture, "A client that sends a request slowly is not id
     auto revokedReply = std::async(std::launch::async, sendSlowly, std::ref(revoked), set);
     auto reply = std::async(std::launch::async, sendSlowly, std::ref(c), set);
     std::this_thread::sleep_for(std::chrono::milliseconds(250)); // the requests have begun
-    REQUIRE(db->execCmd("user passwd limited \"new\"").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd("user del limited").code == ResultType::Code::Success);
     REQUIRE(strangerReply.get().empty()); // AuthTimeout is 1 s
     REQUIRE(revokedReply.get().empty());  // IdleTimeout is 2 s
     REQUIRE(reply.get().find(codeOf(ResultType::Code::Success)) != std::string::npos);

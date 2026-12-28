@@ -95,10 +95,26 @@ users:
 - To set it without editing the file: `user prefix app1 app1:`, or `user add app1 "<password>" write app1:` for a new user. `user prefix app1` alone lifts the limit. A change closes the user's connections, as does a `reload` that changes it. `user ls` shows it.
 - The `admin` and `replica` roles cannot have one: the server refuses to start, and the `user` commands answer `308`.
 
-`tokenHash` is `sha256(token)`, where the token is `sha256(user+password)` (the value the client sends, see [authentication](protocol.md#authentication)). `config.yaml` only stores a hash of the token, so a leaked config does not grant access. To compute it:
+### Password hashes
+
+`tokenHash` is a hash of the password: a leaked `config.yaml` does not grant access. The [`user` commands](#managing-users-at-runtime) write it. To write it yourself, use `sha256(token)`, where the token is `sha256(user+password)` (the value the client sends, see [authentication](protocol.md#authentication)):
 ```bash
 printf %s "$(printf %s "<user><password>" | sha256sum | cut -d' ' -f1)" | sha256sum | cut -d' ' -f1
 ```
+
+- **At startup, the server replaces it by a salted scrypt hash**, `scrypt-<salt>-<hash>`, and leaves the rest of the file as it is. Each guess on a leaked file then takes about 0.2 s of computing, instead of less than a microsecond. So does the first login of each user after a start, but not the next ones.
+- **Older versions of ZestDB cannot read this form.** Keep a copy of `config.yaml` before the update if you may go back to one.
+- **If the server cannot write the file** (a read-only mount), the users can still log in, and a warning is logged at each start. This gives a scrypt hash to put in the file yourself:
+
+```bash
+python3 -c '
+import hashlib, os, sys
+sha = lambda text: hashlib.sha256(text.encode()).hexdigest()
+salt = os.urandom(16).hex()
+key = hashlib.scrypt(sha(sha(sys.argv[1] + sys.argv[2])).encode(), salt=salt.encode(), n=16384, r=8, p=5, dklen=32)
+print(f"scrypt-{salt}-{key.hex()}")' "<user>" "<password>"
+```
+
 A plaintext `password` field is still accepted but deprecated.
 
 ## Managing users at runtime
@@ -118,7 +134,7 @@ user ls                           # [{"role":"write","user":"carol"}, ...]
 - A name has 1 to 64 printable characters, without `.` (it ends the name in the `Authorization` line), spaces, quotes or backslashes.
 - `user del`, `user passwd` and `user prefix` close the user's open connections: an idle one at once; a busy one finishes its current command, answers `302` (`SessionRevoked`) to the rest of its batch, then closes. `user role` closes nothing, as the new role applies from the next command, except when it takes the `replica` role away. A `reload` that removes a user, changes its `tokenHash` or takes its `replica` role away closes its connections the same way.
 - The last admin cannot be deleted or lose the role (code `309`): the REPL stays admin, but remote administration would be lost.
-- `config.yaml` is rewritten through a temporary file and a rename, and keeps its permissions. If the file is mounted alone in a container, it cannot be renamed, so it is written in place. Each entry keeps its other fields (its rate limits and `keyPrefix`), a `password` field is replaced by the `tokenHash`, and new users are added at the end. Comments in the file are not kept.
+- `config.yaml` is rewritten through a temporary file and a rename, and keeps its permissions and its owner. If the file is mounted alone in a container, it cannot be renamed, so it is written in place. Each entry keeps its other fields (its rate limits and `keyPrefix`), a `password` field is replaced by the `tokenHash`, and new users are added at the end. Comments in the file are not kept.
 - A new user has no limit of its own: the top-level rate limits apply, and it reaches every key unless `user add` gives it a [prefix](#limiting-a-user-to-a-key-prefix).
 
 ## Replication

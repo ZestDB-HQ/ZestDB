@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <filesystem>
@@ -9,8 +10,9 @@
 #include <libzippp/libzippp.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
+#include <openssl/rand.h>
 #include <regex>
-#include <sstream>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -24,6 +26,14 @@ namespace Zest {
 
     namespace fs = std::filesystem;
 
+    static std::string toHex(std::span<const unsigned char> bytes) {
+        std::string hex;
+        for (const unsigned char byte : bytes) {
+            hex += std::format("{:02x}", byte);
+        }
+        return hex;
+    }
+
     std::string sha256(const std::string& str) {
         EVP_MD_CTX* context = EVP_MD_CTX_new();
         const EVP_MD* md = EVP_sha256();
@@ -36,29 +46,58 @@ namespace Zest {
 
         EVP_MD_CTX_free(context);
 
-        std::stringstream ss;
-        for (unsigned int i = 0; i < lengthOfHash; i++) {
-            ss << std::hex << std::setw(2) << std::setfill('0') << (int)hash[i];
-        }
-        return ss.str();
+        return toHex({ hash, lengthOfHash });
     }
 
-    bool ZestDB::validateToken(const std::string& username, const std::string& token) const {
+    std::string slowHash(const std::string& tokenHash, const std::string& saved) {
+        std::array<unsigned char, 32> bytes{};
+        std::string salt;
+        if (!saved.empty()) {
+            salt = saved.substr(SLOW_HASH.size(), 32);
+        } else if (RAND_bytes(bytes.data(), 16) == 1) {
+            salt = toHex(std::span(bytes).first(16));
+        }
+        // N, r and p as OWASP advises them for 16 MB: about 0.2 s
+        if (salt.empty() || EVP_PBE_scrypt(tokenHash.data(), tokenHash.size(), reinterpret_cast<const unsigned char*>(salt.data()), salt.size(), 16384, 8, 5, 0, bytes.data(), bytes.size()) != 1) {
+            throw std::runtime_error("cannot hash a password");
+        }
+        return std::format("{}{}-{}", SLOW_HASH, salt, toHex(bytes));
+    }
+
+    static bool sameHash(const std::string& a, const std::string& b) {
+        return a.size() == b.size() && CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
+    }
+
+    bool ZestDB::validateToken(const std::string& username, const std::string& token) {
         return this->authenticate(username, token).has_value();
     }
 
-    std::optional<Role> ZestDB::authenticate(const std::string& username, const std::string& token) const {
-        std::shared_lock<std::shared_mutex> lock(this->usersMtx);
-        auto it = this->users.find(username);
-        if (it == this->users.end()) {
-            return std::nullopt;
-        }
-
-        const std::string& expected = it->second.tokenHash;
+    std::optional<Role> ZestDB::authenticate(const std::string& username, const std::string& token) {
         const std::string actual = sha256(token);
-        if (actual.size() != expected.size() || CRYPTO_memcmp(actual.data(), expected.data(), actual.size()) != 0) {
+        std::string saved;
+        {
+            std::shared_lock<std::shared_mutex> lock(this->usersMtx);
+            auto it = this->users.find(username);
+            if (it == this->users.end()) {
+                return std::nullopt;
+            }
+            const UserEntry& user = it->second;
+            if (!user.tokenHash.empty() || !user.savedHash.starts_with(SLOW_HASH)) {
+                return sameHash(actual, user.tokenHash) ? std::optional<Role>(user.role) : std::nullopt;
+            }
+            saved = user.savedHash;
+        }
+        // An unknown name got its answer sooner, which gives it away. Hashing for it too would let anyone keep the CPU busy: only
+        // the failures of the known names are counted.
+        if (!sameHash(slowHash(actual, saved), saved)) {
             return std::nullopt;
         }
+        std::unique_lock<std::shared_mutex> lock(this->usersMtx);
+        auto it = this->users.find(username);
+        if (it == this->users.end() || it->second.savedHash != saved) {
+            return std::nullopt; // changed meanwhile
+        }
+        it->second.tokenHash = actual;
         return it->second.role;
     }
 

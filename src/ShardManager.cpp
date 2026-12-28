@@ -10,7 +10,6 @@
 #include <thread>
 
 #include "Logger.hpp"
-#include "lib/json.hpp"
 
 namespace Zest {
 
@@ -83,56 +82,58 @@ namespace Zest {
         return this->shards[static_cast<size_t>(shardId)]->del(key, expected, returnOld);
     }
 
-    ResultType ShardManager::getBy(ValidationRule& valid) {
+    ResultType ShardManager::getBy(const ValidationRule& valid) {
+        // The shards share this counter to stop together once the reply is too large; it lives on this stack frame, which
+        // outlives every task since the futures are all waited for below
+        std::atomic<size_t> replySize = 0;
+        ValidationRule rule = valid;
+        rule.replySize = &replySize;
+        ResultType reply = { ResultType::Code::Success, "[" };
+
         if (valid.limit != UINT_MAX) {
-            nlohmann::json rows = nlohmann::json::array();
             ValidationRule page = valid;
             // An empty page means the end to the client: go on if every key of this one was deleted before it was read
-            while (rows.empty()) {
+            while (reply.affectedRows == 0) {
                 std::vector<std::string> keys = this->firstMatchingKeys(page, &PerfMonitoring::addGetByStats);
                 if (keys.empty()) {
                     break;
                 }
                 for (const auto& key : keys) {
-                    ResultType r = this->peek(key);
-                    if (r.code == ResultType::Code::Success) {
-                        rows.push_back(nlohmann::json::object({ { key, std::move(r.response) } }));
+                    const ResultType r = this->peek(key);
+                    if (r.code == ResultType::Code::Success && !Shard::addRow(reply, key, r.response, rule)) {
+                        return { ResultType::Code::PayloadTooLarge };
                     }
                 }
                 page.startAfter(keys.back());
             }
-            return { ResultType::Code::Success, rows.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), static_cast<long long>(rows.size()) };
+            reply.response += ']';
+            return reply;
         }
-
-        // The shards share this counter to respect the limit together; it lives on this stack frame, which outlives
-        // every task since the futures are all waited for below
-        std::atomic<unsigned int> globalCount(0);
-        valid.globalMatchCount = &globalCount;
 
         std::vector<std::future<ResultType>> futures;
 
         for (auto& shard : this->shards) {
             Shard* rawShard = shard.get();
 
-            futures.push_back(threadPool->enqueue([rawShard, &valid]() { return rawShard->getBy(valid); }));
+            futures.push_back(threadPool->enqueue([rawShard, &rule]() { return rawShard->getBy(rule); }));
         }
 
         // Each shard returns a JSON array: concatenate their contents rather than parsing and re-serialising them
-        std::string merged = "[";
-        long long totalMatches = 0;
         for (auto& f : futures) {
-            ResultType r = f.get();
-            if (r.code == ResultType::Code::Success && r.response.size() > 2) {
-                if (merged.size() > 1) {
-                    merged += ',';
-                }
-                merged.append(r.response, 1, r.response.size() - 2);
-                totalMatches += r.affectedRows;
+            const ResultType r = f.get();
+            if (r.code != ResultType::Code::Success) {
+                reply.code = r.code;
+            } else if (r.affectedRows > 0) {
+                reply.response += reply.affectedRows > 0 ? "," : "";
+                reply.response.append(r.response, 1, r.response.size() - 2);
+                reply.affectedRows += r.affectedRows;
             }
         }
-        merged += ']';
-        valid.globalMatchCount = nullptr;
-        return { ResultType::Code::Success, std::move(merged), totalMatches };
+        if (reply.code != ResultType::Code::Success) {
+            return { reply.code };
+        }
+        reply.response += ']';
+        return reply;
     }
 
     std::vector<std::string> ShardManager::firstMatchingKeys(const ValidationRule& valid, Shard::AddStats addStats) {
@@ -170,9 +171,6 @@ namespace Zest {
             return result;
         }
 
-        std::atomic<unsigned int> globalCount(0);
-        valid.globalMatchCount = &globalCount;
-
         std::vector<std::future<ResultType>> futures;
 
         for (auto& shard : this->shards) {
@@ -190,10 +188,6 @@ namespace Zest {
                 code = r.code;
             }
         }
-        valid.globalMatchCount = nullptr;
-        if (valid.limit != UINT_MAX && totalUpdated > static_cast<long long>(valid.limit)) {
-            totalUpdated = static_cast<long long>(valid.limit);
-        }
         return { code, "", totalUpdated };
     }
 
@@ -205,9 +199,6 @@ namespace Zest {
             }
             return { ResultType::Code::Success, "", deleted };
         }
-
-        std::atomic<unsigned int> globalCount(0);
-        valid.globalMatchCount = &globalCount;
 
         std::vector<std::future<ResultType>> futures;
 
@@ -223,10 +214,6 @@ namespace Zest {
             if (r.code == ResultType::Code::Success) {
                 totalDeleted += r.affectedRows;
             }
-        }
-        valid.globalMatchCount = nullptr;
-        if (valid.limit != UINT_MAX && totalDeleted > static_cast<long long>(valid.limit)) {
-            totalDeleted = static_cast<long long>(valid.limit);
         }
         return { ResultType::Code::Success, "", totalDeleted };
     }
@@ -260,8 +247,22 @@ namespace Zest {
     }
 
     ResultType ShardManager::keys(const ValidationRule& valid) {
-        const std::vector<std::string> keys = this->firstMatchingKeys(valid, &PerfMonitoring::addKeysStats);
-        return { ResultType::Code::Success, nlohmann::json(keys).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), static_cast<long long>(keys.size()) };
+        std::atomic<size_t> replySize = 0;
+        ValidationRule rule = valid;
+        if (valid.limit == UINT_MAX) { // with a limit, the shards list more keys than the reply holds
+            rule.replySize = &replySize;
+        }
+        const std::vector<std::string> keys = this->firstMatchingKeys(rule, &PerfMonitoring::addKeysStats);
+        ResultType reply = { ResultType::Code::Success, "[", static_cast<long long>(keys.size()) };
+        for (const std::string& key : keys) {
+            reply.response += reply.response.size() > 1 ? "," : "";
+            appendJsonString(reply.response, key);
+            if (reply.response.size() > MAX_REPLY_SIZE) {
+                return { ResultType::Code::PayloadTooLarge };
+            }
+        }
+        reply.response += ']';
+        return reply;
     }
 
     void ShardManager::flush() {
@@ -277,8 +278,7 @@ namespace Zest {
             const auto order = this->lockAllWrites();
             const fs::path target = this->flushingPath / std::format("{:020}", WAL::nextSequence());
             for (auto& shard : this->shards) {
-                ok = shard->getWAL().moveTo(target / std::to_string(shard->getShardId()) / "WAL") && ok;
-                ok = shard->pushIndex() && ok;
+                ok = shard->getWAL().moveTo(target / std::to_string(shard->getShardId()) / "WAL") && shard->pushIndex() && ok;
             }
         }
 
@@ -385,6 +385,7 @@ namespace Zest {
         };
 
         std::string record = "multi";
+        size_t replySize = 0;
         for (const TransactionOp& op : ops) {
             ResultType result = { ResultType::Code::Success, "", 1 };
             if (op.kind == Kind::Check || op.kind == Kind::CheckAbsent) {
@@ -395,6 +396,11 @@ namespace Zest {
             results.push_back(result);
             if (result.code == ResultType::Code::ReadFailed) {
                 return result.code;
+            }
+            replySize += result.response.size(); // the old value of a getset or getdel
+            if (replySize > MAX_REPLY_SIZE) {
+                results.back() = { ResultType::Code::PayloadTooLarge };
+                return ResultType::Code::PayloadTooLarge;
             }
 
             switch (op.kind) {

@@ -19,6 +19,9 @@
 
 namespace Zest {
 
+    /// Largest reply of a `getby`, a `keys` or a `multi`, which are refused past it. The rest of a batch is not run past it either.
+    static constexpr size_t MAX_REPLY_SIZE = size_t{ 64 } * 1024 * 1024;
+
     /// Which keys a pattern command (getby, setby, delby, count, keys) or a trigger applies to.
     ///
     /// The range is what the index can go straight to; `func` is called on each key of the range.
@@ -27,8 +30,8 @@ namespace Zest {
         std::string from;                           // the first key of the range
         std::string to;                             // the first key after the range, empty for no end
         unsigned int limit = UINT_MAX;              // `lim <n>`, UINT_MAX without one
-        // Set by ShardManager during a parallel command with a limit: the rows already taken by every shard
-        std::atomic<unsigned int>* globalMatchCount = nullptr;
+        // Set by ShardManager during a command that returns the matching keys: the bytes every shard has added to the reply
+        std::atomic<size_t>* replySize = nullptr;
         // With a regex only: nanoseconds it may still use, over all the threads. Each key brings TIME_PER_KEY, so that a large
         // database alone never uses it up. No key matches any more once it is spent.
         std::shared_ptr<std::atomic<int64_t>> timeLeft;
@@ -58,6 +61,11 @@ namespace Zest {
 
         bool matches(std::string_view key) const {
             return key >= this->from && !this->isPast(key) && (!this->func || this->func(key));
+        }
+
+        /// Counts `bytes` more in the reply. False once it is too large: the command will be refused, so its shards stop.
+        bool fitsInReply(size_t bytes) const {
+            return !this->replySize || this->replySize->fetch_add(bytes, std::memory_order_relaxed) + bytes <= MAX_REPLY_SIZE;
         }
 
         /// True if `key` and all those after it are out of the range.

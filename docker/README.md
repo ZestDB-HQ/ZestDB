@@ -66,6 +66,8 @@ Compute the hash with:
 printf %s "$(printf %s "<user><password>" | sha256sum | cut -d' ' -f1)" | sha256sum | cut -d' ' -f1
 ```
 
+At startup, the server replaces it by [a hash that is slow to attack](https://github.com/ZestDB-HQ/ZestDB/blob/main/docs/configuration.md#password-hashes). If it cannot write the file, it logs a warning and the users can still log in.
+
 Clients then authenticate with `Authorization: alice.<sha256("alice" + password)>`. See [the protocol](https://github.com/ZestDB-HQ/ZestDB/blob/main/docs/protocol.md), and the official clients: [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py) for Python and [zestdb-js](https://github.com/ZestDB-HQ/zestdb-js) for JavaScript.
 
 The image's default configuration differs from the repository's:

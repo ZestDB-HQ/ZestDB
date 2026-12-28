@@ -1221,7 +1221,7 @@ TEST_CASE("Rewriting config.yaml keeps the strings that need quotes", "[commands
         REQUIRE(db.execCmd("scfg CacheSize 77").code == ResultType::Code::Success);
         const std::string saved = read();
         REQUIRE(db.execCmd("reload").code == ResultType::Code::Success);
-        REQUIRE(db.execCmd(R"(user add bob "b")").code == ResultType::Code::Success);
+        REQUIRE(db.execCmd("user role root admin").code == ResultType::Code::Success);
         REQUIRE(db.execCmd("reload").code == ResultType::Code::Success);
         // Written once or twice, the value reads the same
         REQUIRE(db.execCmd("scfg CacheSize 77").code == ResultType::Code::Success);
@@ -2270,6 +2270,8 @@ TEST_CASE("ZestDB manages users at runtime and saves them in config.yaml", "[com
         return std::string(std::istreambuf_iterator<char>(in), {});
     }();
     REQUIRE(saved.find("rateLimit") != std::string::npos);
+    REQUIRE(saved.find("tokenHash: scrypt-") != std::string::npos);
+    REQUIRE(saved.find(sha256(sha256("bobnew pass"))) == std::string::npos);
     REQUIRE(saved.find("new pass") == std::string::npos);
     REQUIRE(saved.find("password") == std::string::npos);
     REQUIRE(saved.find("dave") == std::string::npos);
@@ -2281,6 +2283,34 @@ TEST_CASE("ZestDB manages users at runtime and saves them in config.yaml", "[com
     REQUIRE(db.authenticate("root", sha256("rootr")) == Role::Admin);
     REQUIRE_FALSE(db.authenticate("dave", sha256("daved")));
     REQUIRE(db.limiterOf("bob") != nullptr);
+}
+
+TEST_CASE("The fast password hashes of config.yaml are replaced at startup", "[commands][users]") {
+    const std::string token = sha256("alicesecret");
+    const std::string fast = sha256(token);
+    TempDbDir tmp("zestdb_test_slow_hash", "# who may connect\nusers:\n  - user: alice # the admin\n    role: admin\n    tokenHash: " + fast + "\n", testPort());
+    const auto read = [&] {
+        std::ifstream in(tmp.dir / "config.yaml");
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    const std::string before = read();
+    {
+        ZestDB db;
+        REQUIRE(db.authenticate("alice", token) == Role::Admin);
+    }
+    const std::string saved = read();
+    const size_t at = before.find(fast);
+    const std::string slow = saved.substr(at, saved.size() - before.size() + fast.size());
+    REQUIRE(slow == slowHash(fast, slow));
+    REQUIRE(saved == before.substr(0, at) + slow + before.substr(at + fast.size())); // the comments too
+
+    ZestDB db;
+    REQUIRE(read() == saved);
+    REQUIRE_FALSE(db.authenticate("alice", sha256("alicewrong")));
+    REQUIRE(db.authenticate("alice", token) == Role::Admin);
+    REQUIRE_FALSE(db.authenticate("alice", sha256("alicewrong")));
+    REQUIRE(db.execCmd("reload").code == ResultType::Code::Success);
+    REQUIRE(db.rightsOf("alice", fast)); // the open sessions go on
 }
 
 TEST_CASE("ZestDB refuses invalid user commands", "[commands][users]") {
@@ -2700,8 +2730,18 @@ TEST_CASE("A regex too slow for the keys is stopped", "[commands]") {
         db.set(std::format("{}{}", key, i), "v");
     }
     db.set("k1", "v");
-    REQUIRE(db.execCmd("count re (a?){500}a*b").code == ResultType::Code::InvalidRegex);
+    db.set("b", "v");
+    for (const char* cmd : { "count re (a?){500}a*b", "sb re (a?){500}a*b \"w\"", "sb re (a?){500}a*b \"w\" lim 1", "db re (a?){500}a*b" }) {
+        INFO(cmd);
+        REQUIRE(db.execCmd(cmd).code == ResultType::Code::InvalidRegex);
+        REQUIRE(db.execCmd("g b").response == "v"); // it matches, but nothing is written
+    }
     REQUIRE(db.execCmd("count re k[0-9]").response == "1"); // cheap on the long keys, even with the sanitizers
+    REQUIRE(db.execCmd("sb re [bk].? \"w\"").affectedRows == 2);
+    REQUIRE(db.execCmd("gb re [bk].? lim 2").response == R"([{"b":"w"},{"k1":"w"}])");
+    REQUIRE(db.execCmd("db re [bk].? lim 1").affectedRows == 1);
+    REQUIRE(db.execCmd("db re k.").affectedRows == 1);
+    REQUIRE(db.execCmd("count").response == "20000");
 }
 
 TEST_CASE_METHOD(ZestDBCmdFixture, "A command refuses the words it does not take", "[commands]") {

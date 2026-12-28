@@ -57,10 +57,11 @@ namespace Zest {
 
     /// A user of config.yaml.
     struct UserEntry {
-        std::string tokenHash; // sha256 of the token the client sends
+        std::string tokenHash; // sha256 of the token the client sends; empty until the first login if `savedHash` is a slow one
         Role role;
         UserLimits limits;          // already resolved against the top-level limits
         std::string keyPrefix = ""; // the only keys the user reaches start with it; empty for no limit
+        std::string savedHash = ""; // the `tokenHash` of config.yaml: a slowHash(), or `tokenHash` itself; empty for a `password`
     };
 
     /// What a user may do.
@@ -204,9 +205,10 @@ namespace Zest {
         /// Syncs the WAL of every shard. @return false if one failed, in which case the batch must not be acknowledged.
         bool syncWAL();
         /// True if `token` is valid for `username`.
-        bool validateToken(const std::string& username, const std::string& token) const;
-        /// The role of `username` if `sha256(token)` matches its tokenHash (compared in constant time), nullopt otherwise.
-        std::optional<Role> authenticate(const std::string& username, const std::string& token) const;
+        bool validateToken(const std::string& username, const std::string& token);
+        /// The role of `username` if `token` is valid (compared in constant time), nullopt otherwise. The first login of a user
+        /// since the start checks its slowHash(), the next ones its sha256 kept in memory.
+        std::optional<Role> authenticate(const std::string& username, const std::string& token);
         /// The current role of `username`, nullopt if the user was removed (checked on every command, so a reload applies at once).
         std::optional<Role> roleOf(const std::string& username) const;
         /// The current rights of `username`, nullopt if it was removed or its password changed: `tokenHash` is the one the
@@ -387,6 +389,9 @@ namespace Zest {
         /// True when setby / delby must log each key they touch, not the command: for the triggers, for the replicas, or for
         /// a user limited to a prefix (replayed as is, the command would touch every key). With a `lim`, they always do.
         bool logsRows() const;
+        /// The keys that a setby / delby writes one by one, in `keys`. A regex runs on every key here, whatever `perRow`, and
+        /// `rule` then only matches `keys`, which must outlive it: InvalidRegex if it is too slow, before anything is written.
+        ResultType chooseKeys(ValidationRule& rule, bool perRow, std::vector<std::string>& keys);
         /// Runs the `before set` triggers on `value` (which they may change), then checks the new value again.
         ResultType beforeWrite(const std::string& key, std::string& value);
         /// Checks a delete: read-only mode and key size.
@@ -468,6 +473,8 @@ namespace Zest {
         /// Rewrites the `users` list of config.yaml from `updated`, keeping the other fields of each entry (its limits),
         /// through a temporary file and a rename. @return false if the file could not be written.
         bool writeUsers(const std::unordered_map<std::string, UserEntry>& updated);
+        /// Replaces the sha256 that older versions wrote in config.yaml by slowHash(). The rest of the file stays as it is.
+        void replaceFastHashes();
 
         std::filesystem::path auditPath; // AuditLogPath, which a reload cannot change; empty for no audit log
         std::mutex auditMtx;
@@ -508,5 +515,10 @@ namespace Zest {
 
     /// Hex-encoded SHA-256 of `str`.
     std::string sha256(const std::string& str);
+
+    /// How config.yaml keeps the sha256 of a token: `scrypt-<salt>-<hash>`, slow to compute so that a leaked file does not give
+    /// away the weak passwords. Uses the salt of `saved`, or a new one. Throws if OpenSSL fails, for lack of memory.
+    std::string slowHash(const std::string& tokenHash, const std::string& saved = "");
+    static constexpr std::string_view SLOW_HASH = "scrypt-";
 
 } // namespace Zest

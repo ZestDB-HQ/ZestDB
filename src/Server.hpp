@@ -187,7 +187,6 @@ namespace Zest {
         // shortcut: bounded in events, not bytes; with values near SegSize a frame can reach several hundred MB
         static constexpr size_t MAX_EVENTS_PER_FRAME = 1024;
         static constexpr size_t MAX_UNSENT = size_t{ 16 } * 1024 * 1024; // bytes waiting for a client that does not read them
-        static constexpr size_t MAX_REPLY_SIZE = MAX_PAYLOAD_SIZE;       // past it, the rest of a batch is not run
         static constexpr uint64_t MAX_REFUSALS = 1'000'000;              // replies to commands not run, before closing the connection
         static constexpr std::chrono::seconds HEARTBEAT_INTERVAL{ 1 };
         static constexpr size_t SNAPSHOT_CHUNK = size_t{ 1024 } * 1024;

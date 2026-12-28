@@ -189,7 +189,7 @@ delif lock:report "worker-1"           # releases it only if it is still ours
 
 `getby`, `setby`, `delby`, `count` and `keys` select keys with a matching rule:
 
-- `re` - regex match on the full key (ECMAScript syntax via `std::regex`). A regex that would expand to more than 2,000 states is refused with code `107`, for example `(a?){5000}`. So is a `getby`, `count` or `keys` whose regex is too slow: more than 10 seconds of computing, plus 50 µs per key.
+- `re` - regex match on the full key (ECMAScript syntax via `std::regex`). A regex that would expand to more than 2,000 states is refused with code `107`, for example `(a?){5000}`. So is a command whose regex is too slow: more than 10 seconds of computing, plus 50 µs per key. A `setby` or a `delby` then changes nothing.
 - `eq` - key equals the pattern.
 - `sw` - key starts with the pattern.
 - `ct` - key contains the pattern.
@@ -207,6 +207,7 @@ getby sw user: lim 100                    # first page, up to user:0099
 getby sw user: lim 100 after user:0099    # next page
 ```
 
+- A reply holds 64 MiB at most: a larger `getby` or `keys` gets code `111` instead, so read a large database this way.
 - The key given to `after` does not have to exist any more.
 - Nothing is kept on the server between two pages. A key present from the first page to the last is returned exactly once; one written or deleted meanwhile may or may not appear.
 - With `sw`, or without a pattern, a page reads only the keys it returns, wherever it starts. With `ct`, `ew` and `re`, it also tests the keys in between: when few of them match, prefer large pages.

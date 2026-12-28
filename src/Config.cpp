@@ -17,6 +17,10 @@
 #include <thread>
 #include <unordered_set>
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
 #include "File.hpp"
 #include "IndexManager.hpp"
 #include "Logger.hpp"
@@ -228,6 +232,12 @@ namespace Zest {
         std::error_code ec;
         try {
             std::ofstream(tmp, std::ios::trunc).close();
+#ifndef _WIN32
+            // A server that runs as root would otherwise take the file from its owner
+            if (struct stat owner{}; ::stat(target.c_str(), &owner) == 0 && ::chown(tmp.c_str(), owner.st_uid, owner.st_gid) != 0) {
+                ZestLog(LogLevel::Warning, std::format("{} now belongs to the user that runs the server", target.string()));
+            }
+#endif
             fs::permissions(tmp, fs::status(target).permissions()); // before it holds anything
             write(tmp);
             if (!sync_to_disk(tmp)) {
@@ -240,18 +250,20 @@ namespace Zest {
         fs::rename(tmp, target, ec);
         if (ec) { // a file mounted alone in a container cannot be replaced, only written
             write(target);
-            fs::remove(tmp, ec);
+            if (sync_to_disk(target)) { // the copy stays otherwise: a power cut may leave an empty file
+                fs::remove(tmp, ec);
+            }
         }
     }
 
-    /// The parsed config.yaml. Throws if it cannot be read, rather than let the caller write back an empty one.
-    static fkyaml::node readConfig(const fs::path& configPath) {
+    /// The text of config.yaml. Throws if it cannot be read, rather than let the caller write back an empty one.
+    static std::string readConfig(const fs::path& configPath) {
         std::ifstream in(configPath);
         std::stringstream buffer;
         if (!in || !(buffer << in.rdbuf())) {
             throw std::runtime_error("cannot read " + configPath.string());
         }
-        return fkyaml::node::deserialize(buffer.str());
+        return buffer.str();
     }
 
     /// A name usable in `Authorization: <user>.<token>`: 1 to 64 printable characters, without `.` (it ends the name
@@ -380,7 +392,11 @@ namespace Zest {
                     if (!keyPrefix.empty() && !allowsPrefix(*role)) {
                         throw std::runtime_error(std::format("user {}: keyPrefix only applies to the read and write roles", username));
                     }
-                    std::string tokenHash = user_node.contains("tokenHash") ? user_node["tokenHash"].get_value<std::string>() : sha256(sha256(username + user_node["password"].get_value<std::string>()));
+                    const std::string saved = user_node.contains("tokenHash") ? user_node["tokenHash"].get_value<std::string>() : "";
+                    std::string tokenHash = user_node.contains("tokenHash") ? saved : sha256(sha256(username + user_node["password"].get_value<std::string>()));
+                    if (saved.starts_with(SLOW_HASH)) {
+                        tokenHash.clear();
+                    }
                     // Each limit the user does not set falls back to the top-level one, then to unlimited. The top-level
                     // burst goes with the top-level rateLimit: a user who sets a rateLimit without a burst gets a burst
                     // equal to that rateLimit.
@@ -388,7 +404,7 @@ namespace Zest {
                     const UserLimits& top = result.defaultLimits;
                     const std::optional<double> burst = own.burst ? own.burst : (own.rateLimit ? std::nullopt : top.burst);
                     const UserLimits limits{ own.rateLimit ? own.rateLimit : top.rateLimit, burst, own.bandwidthLimit ? own.bandwidthLimit : top.bandwidthLimit };
-                    parsedUsers[username] = { std::move(tokenHash), *role, limits, keyPrefix };
+                    parsedUsers[username] = { std::move(tokenHash), *role, limits, keyPrefix, saved };
                 }
             }
         } catch (const std::exception& e) {
@@ -446,6 +462,12 @@ namespace Zest {
             std::vector<std::string> revoked;
             {
                 std::unique_lock<std::shared_mutex> usersLock(this->usersMtx);
+                for (auto& [name, user] : newUsers) {
+                    const auto it = this->users.find(name);
+                    if (it != this->users.end() && !user.savedHash.empty() && user.savedHash == it->second.savedHash) {
+                        user.tokenHash = it->second.tokenHash; // which its first login gave
+                    }
+                }
                 // The sessions of a user that is gone, or whose password or keys changed, are closed below: an observer
                 // only checks its keys when it starts, and a replica its role
                 for (const auto& [name, user] : this->users) {
@@ -510,23 +532,28 @@ namespace Zest {
         if (!parsed || (!keyPrefix.empty() && !allowsPrefix(*parsed))) {
             return { ResultType::Code::InvalidRole };
         }
+        const std::string tokenHash = sha256(sha256(name + password));
+        const std::string saved = slowHash(tokenHash); // before changeUsers() takes the lock
         return this->changeUsers(name, false, [&](auto& list) -> ResultType {
             if (list.contains(name)) {
                 return { ResultType::Code::UserExists };
             }
             // A new user has no limit of its own: the top-level ones apply, as for a user of config.yaml
-            list[name] = { sha256(sha256(name + password)), *parsed, this->settings.defaultLimits, keyPrefix };
+            list[name] = { tokenHash, *parsed, this->settings.defaultLimits, keyPrefix, saved };
             return { ResultType::Code::Success };
         });
     }
 
     ResultType ZestDB::setUserPassword(const std::string& name, const std::string& password) {
+        const std::string tokenHash = sha256(sha256(name + password));
+        const std::string saved = slowHash(tokenHash);
         return this->changeUsers(name, true, [&](auto& list) -> ResultType {
             auto it = list.find(name);
             if (it == list.end()) {
                 return { ResultType::Code::UserNotFound };
             }
-            it->second.tokenHash = sha256(sha256(name + password));
+            it->second.tokenHash = tokenHash;
+            it->second.savedHash = saved;
             return { ResultType::Code::Success };
         });
     }
@@ -617,10 +644,44 @@ namespace Zest {
         return { ResultType::Code::Success, out.dump(-1, ' ', false, json::error_handler_t::replace), static_cast<long long>(sorted.size()) };
     }
 
+    void ZestDB::replaceFastHashes() try {
+        const auto isFast = [](const auto& entry) {
+            const std::string& saved = entry.second.savedHash;
+            return saved.size() == 64 && saved.find_first_not_of("0123456789abcdef") == std::string::npos;
+        };
+        if (std::ranges::none_of(this->users, isFast)) {
+            return;
+        }
+        const fs::path configPath = this->configDir / "config.yaml";
+        if (!std::ofstream(configPath, std::ios::app)) {
+            throw std::runtime_error("the file is read-only");
+        }
+        std::string yaml = readConfig(configPath);
+        std::unordered_map<std::string, UserEntry> updated = this->users;
+        for (auto& entry : updated) {
+            if (!isFast(entry)) {
+                continue;
+            }
+            const std::string slow = slowHash(entry.second.tokenHash);
+            const std::string fast = std::exchange(entry.second.savedHash, slow);
+            for (size_t at = yaml.find(fast); at != std::string::npos; at = yaml.find(fast)) {
+                yaml.replace(at, fast.size(), slow);
+            }
+        }
+        replaceConfig(configPath, yaml);
+        this->users = std::move(updated);
+        ZestLog(LogLevel::Info, "The password hashes of config.yaml are now slow ones, which a version older than this one cannot read");
+    } catch (const std::exception& e) {
+
+        ZestLog(LogLevel::Warning, std::format("The password hashes of config.yaml are fast to attack if the file leaks, and cannot be replaced: {}", e.what()));
+    }
+
     bool ZestDB::writeUsers(const std::unordered_map<std::string, UserEntry>& updated) {
         const fs::path configPath = this->configDir / "config.yaml";
+        // A `password` gets its slow hash at the next start only: computing it here would block every command meanwhile
+        const auto hashOf = [](const UserEntry& user) { return user.savedHash.empty() ? user.tokenHash : user.savedHash; };
         try {
-            auto node = readConfig(configPath);
+            auto node = fkyaml::node::deserialize(readConfig(configPath));
 
             // The entries of the users still there keep their place and their other fields (limits); a `password`
             // field gives way to the tokenHash
@@ -636,7 +697,7 @@ namespace Zest {
                     fkyaml::node kept = entry;
                     kept.as_map().erase(fkyaml::node("password"));
                     kept["role"] = std::string(roleName(it->second.role));
-                    kept["tokenHash"] = it->second.tokenHash;
+                    kept["tokenHash"] = hashOf(it->second);
                     kept.as_map().erase(fkyaml::node("keyPrefix"));
                     if (!it->second.keyPrefix.empty()) {
                         kept["keyPrefix"] = it->second.keyPrefix;
@@ -655,7 +716,7 @@ namespace Zest {
                 fkyaml::node entry = fkyaml::node::mapping();
                 entry["user"] = name;
                 entry["role"] = std::string(roleName(updated.at(name).role));
-                entry["tokenHash"] = updated.at(name).tokenHash;
+                entry["tokenHash"] = hashOf(updated.at(name));
                 if (!updated.at(name).keyPrefix.empty()) {
                     entry["keyPrefix"] = updated.at(name).keyPrefix;
                 }
@@ -675,7 +736,7 @@ namespace Zest {
 
     bool ZestDB::setConfig() try {
         const fs::path configPath = this->configDir / "config.yaml";
-        auto node = readConfig(configPath);
+        auto node = fkyaml::node::deserialize(readConfig(configPath));
 
         node["DbPath"] = this->settings.DbPath.string();
         node["ArchiveStoragePath"] = this->settings.ArchiveStoragePath.string();

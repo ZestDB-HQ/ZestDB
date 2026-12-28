@@ -42,13 +42,8 @@ namespace Zest {
         const bool looksLikeJson = !resp.response.empty() && (resp.response.front() == '[' || resp.response.front() == '{');
         if (looksLikeJson && json::accept(resp.response)) {
             out += resp.response;
-        } else if (std::ranges::all_of(resp.response, [](char c) { return c >= ' ' && c <= '~' && c != '"' && c != '\\'; })) {
-            // Nothing to escape or to check: far cheaper than the library
-            out += '"';
-            out += resp.response;
-            out += '"';
         } else {
-            out += json(resp.response).dump(-1, ' ', false, json::error_handler_t::replace);
+            appendJsonString(out, resp.response);
         }
         out += '}';
         return out;
@@ -263,6 +258,7 @@ namespace Zest {
 
     void ZestDB::boot() {
         this->settings = this->loadConfig(this->users);
+        this->replaceFastHashes();
         this->slowLogThreshold = this->settings.SlowLogThreshold;
         this->auditPath = this->settings.AuditLogPath;
         if (!this->auditPath.empty()) {
@@ -766,8 +762,8 @@ namespace Zest {
             if (!this->appendToWAL(key, record)) {
                 return ResultType::Code::WriteFailed;
             }
-            // On disk before the first change: the index writes as it goes, so a crash could otherwise keep a part of the
-            // transaction without the record that completes it
+            // On disk before the first change: the other shards do not sync this WAL before they write their index, so a crash
+            // could otherwise keep a part of the transaction without the record that completes it
             return this->replaying.load() || this->shardManager->syncWAL(key) ? ResultType::Code::Success : ResultType::Code::WalWriteFailed;
         };
         results.clear();
@@ -791,7 +787,7 @@ namespace Zest {
         return { code, "", affectedRows };
     }
 
-    /// Runs a command that reads the keys of `rule`, or gives InvalidRegex if its regex is too slow to finish.
+    /// Runs `read`, which goes through the keys of `rule`, or gives InvalidRegex if its regex is too slow to finish.
     static ResultType withinTime(const ValidationRule& rule, const std::function<ResultType()>& read) {
         constexpr std::chrono::nanoseconds REGEX_TIME = std::chrono::seconds(10);
         if (!rule.timeLeft) {
@@ -813,6 +809,21 @@ namespace Zest {
         if (row == ResultType::Code::WriteFailed || row == ResultType::Code::WalWriteFailed) {
             result.code = row;
         }
+    }
+
+    ResultType ZestDB::chooseKeys(ValidationRule& rule, bool perRow, std::vector<std::string>& keys) {
+        if (!perRow && (!rule.timeLeft || this->unchecked())) {
+            return { ResultType::Code::Success };
+        }
+        const auto choose = [&] {
+            keys = this->shardManager->firstMatchingKeys(rule);
+            return ResultType{ ResultType::Code::Success };
+        };
+        const ResultType chosen = this->unchecked() ? choose() : withinTime(rule, choose); // a confirmed write is replayed, however slow
+        if (rule.timeLeft) {
+            rule.func = [&keys](std::string_view key) { return std::ranges::binary_search(keys, key); };
+        }
+        return chosen;
     }
 
     ResultType ZestDB::setBy(ValidationRule& valid, const std::string& value) {
@@ -840,12 +851,17 @@ namespace Zest {
             }
         }
 
-        valid.restrictTo(ScriptEngine::callerPrefix());
-        if (!perRow) {
-            return this->shardManager->setBy(valid, value);
+        ValidationRule rule = valid;
+        rule.restrictTo(ScriptEngine::callerPrefix());
+        std::vector<std::string> keys;
+        ResultType result = this->chooseKeys(rule, perRow, keys);
+        if (result.code != ResultType::Code::Success) {
+            return result;
         }
-        ResultType result = { ResultType::Code::Success };
-        for (const std::string& key : this->shardManager->firstMatchingKeys(valid)) {
+        if (!perRow) {
+            return this->shardManager->setBy(rule, value);
+        }
+        for (const std::string& key : keys) {
             addRow(result, this->replace(key, value).code);
         }
         return result;
@@ -860,12 +876,17 @@ namespace Zest {
             return { ResultType::Code::ReadOnly };
         }
 
-        valid.restrictTo(ScriptEngine::callerPrefix());
-        if (!perRow) {
-            return this->shardManager->delBy(valid);
+        ValidationRule rule = valid;
+        rule.restrictTo(ScriptEngine::callerPrefix());
+        std::vector<std::string> keys;
+        ResultType result = this->chooseKeys(rule, perRow, keys);
+        if (result.code != ResultType::Code::Success) {
+            return result;
         }
-        ResultType result = { ResultType::Code::Success };
-        for (const std::string& key : this->shardManager->firstMatchingKeys(valid)) {
+        if (!perRow) {
+            return this->shardManager->delBy(rule);
+        }
+        for (const std::string& key : keys) {
             addRow(result, this->del(key).code);
         }
         return result;

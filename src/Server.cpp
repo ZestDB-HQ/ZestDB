@@ -351,7 +351,7 @@ namespace Zest {
             stream_);
     }
 
-    std::string Session::handle_command(const std::string& cmd, bool& should_close) {
+    std::string Session::handle_command(const std::string& cmd, bool& should_close) try {
         if (!this->authenticated_) {
             const std::string authPrefix = "Authorization: ";
             const size_t dotPos = cmd.find('.', authPrefix.size());
@@ -398,12 +398,11 @@ namespace Zest {
             return ZestDB::responseToJson(this->handle_observe(cmd, rights->role, rights->keyPrefix));
         }
 
-        try {
-            return ZestDB::responseToJson(this->db_.execCmd(cmd, rights->role, false, this->username_, rights->keyPrefix, this->remote_ip_));
-        } catch (const std::exception& e) {
-            ZestLog(LogLevel::Error, std::format("Session: command failed with an exception: {}", e.what()));
-            return ZestDB::responseToJson({ ResultType::Code::InternalError });
-        }
+        return ZestDB::responseToJson(this->db_.execCmd(cmd, rights->role, false, this->username_, rights->keyPrefix, this->remote_ip_));
+    } catch (const std::exception& e) {
+
+        ZestLog(LogLevel::Error, std::format("Session: command failed with an exception: {}", e.what()));
+        return ZestDB::responseToJson({ ResultType::Code::InternalError });
     }
 
     ResultType Session::handle_replicate(const std::string& cmd, Role role) {

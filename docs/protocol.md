@@ -44,7 +44,7 @@ Without `useSSL` the token travels in clear and a captured token can be replayed
 ## Size of the replies
 
 - **A client that sends several requests ahead must read the replies meanwhile.** Past 16 MiB of replies waiting to be read, the server stops reading its requests until it catches up. If it reads nothing, the connection ends with `IdleTimeout`.
-- **The replies of one request stop at about 64 MiB.** The commands that follow are not run, and each is answered with code `111`. The connection stays open, unless a million commands are refused this way. The reply of one command, such as a `getby` without `lim`, has no limit: [read page by page](commands.md#reading-page-by-page).
+- **The replies of one request stop at about 64 MiB.** The commands that follow are not run, and each is answered with code `111`. The connection stays open, unless a million commands are refused this way. A `getby`, a `keys` or a `multi` whose own reply would be larger gets this code too, and changes nothing: [read page by page](commands.md#reading-page-by-page).
 
 ## Replication handshake
 

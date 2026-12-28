@@ -43,7 +43,8 @@ users:
   # Development account (bob/bob): replace it before allowing remote addresses in NetworkValidation
   - user: bob
     role: admin # read (get, getby, ...), write (+ set, del, setby, delby, call, ...), admin (+ flush, reload, scfg, gcfg, save, restore, user, script) or replica (replication link only)
-    tokenHash: fa2c869a802a01ebc7a945b0c60f51dc8da08780209eeb27a833240c861db9c0 # sha256 of the token sha256("bob" + "bob")
+    # `user passwd bob "<password>"` changes it. The sha256 of sha256(user + password) works too: the server replaces it at startup
+    tokenHash: scrypt-4507ab9bc7ba30a1fc3aae2523b614b9-8b222b8a6f6ee24977f8dc2a53254ab1ce5c6852c502632452428cf817aa7f21
     # rateLimit: 1000 # This user's own limits, in place of the ones above
     # burst: 2000
     # bandwidthLimit: 10MB

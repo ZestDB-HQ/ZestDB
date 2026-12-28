@@ -34,12 +34,12 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | 103 | `MissingValue` | The command needs a value (or `script load` needs the code). |
 | 104 | `MissingPattern` | `delby` needs a mode and a pattern; `count` / `keys` got a mode without a pattern. |
 | 105 | `MissingArguments` | Not enough arguments (`jget`, `getby`, `observe`, `expire`, `scfg`, `restore`, `script`, `call`...). |
-| 106 | `InvalidMode` | `delby` mode is not `re`, `eq`, `sw`, `ct` or `ew`; `observe`: something other than `on set` or `on del` follows the pattern. |
-| 107 | `InvalidRegex` | `getby` / `setby` / `count` / `keys` / `observe`: invalid mode, or regex invalid, too complex, too slow or using back-references. |
+| 106 | `InvalidMode` | `delby`: the mode is not `re`, `eq`, `sw`, `ct` or `ew`, or the regex is invalid, too complex or uses back-references; `observe`: something other than `on set` or `on del` follows the pattern. |
+| 107 | `InvalidRegex` | `getby` / `setby` / `count` / `keys` / `observe`: invalid mode, or regex invalid, too complex, too slow or using back-references. `delby`: regex too slow. |
 | 108 | `InvalidLimit` | `lim` is not followed by a whole number, or (`keys` / `getby`) something other than `lim <n>` or `after <key>` follows the pattern, or (`delby`) something other than `lim <n>`. |
 | 109 | `InvalidTtl` | The TTL is not a positive integer (`setex`, `expire`, `setexat`, `expireat`, `setnx` with `ex`). |
 | 110 | `MalformedBatch` | A command length in the batch frame does not match its content. |
-| 111 | `PayloadTooLarge` | The request exceeds 1 MiB before authentication or 64 MiB after; the connection is closed. Inside a batch: the replies before it exceed 64 MiB, so this command was not run; the connection stays open. |
+| 111 | `PayloadTooLarge` | The request exceeds 1 MiB before authentication or 64 MiB after; the connection is closed. Inside a batch: the replies before it exceed 64 MiB, so this command was not run; the connection stays open. Or the reply of this `getby`, `keys` or `multi` alone would exceed 64 MiB: nothing was changed, read [page by page](commands.md#reading-page-by-page). |
 | 112 | `InvalidIncrement` | The increment of `incr` / `decr` is not an integer. |
 | 113 | `InvalidValueFormat` | A value (or a `call` argument, or a quoted pointer) is not between double quotes, its closing quote is missing, or something other than `lim <n>` (for `setby`) or `ex <seconds>` (for `setnx`) follows it. Or the command has more words than it takes (`del a b`): nothing was done. |
 | 114 | `InvalidPointer` | `jget` / `jset` / `jdel`: the JSON Pointer does not start with `/` or has a `~` not followed by `0` or `1`, or `jdel` was given the whole document. |

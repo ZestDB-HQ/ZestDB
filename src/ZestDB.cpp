@@ -12,6 +12,7 @@
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <random>
+#include <ranges>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -1024,8 +1025,8 @@ namespace Zest {
             if (logged) {
                 this->replicationLog->push(seq, command);
             } else if (command.starts_with("multi\n")) { // applied only once logged, unlike the other writes
-                for (auto it = before.rbegin(); it != before.rend(); ++it) {
-                    this->expiries.set(it->first, it->second);
+                for (const auto& [changed, date] : before | std::views::reverse) {
+                    this->expiries.set(changed, date);
                 }
             }
         }

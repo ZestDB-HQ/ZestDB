@@ -133,7 +133,7 @@ The per-command statistics are visible on `http://localhost:1237` while the scri
 
 **Outcome**: 0 errors across every run, and 0 lost increments.
 
-Every script started on an empty database, after a pause to let the CPU cool down (before each command on 1 million keys): under a continuous load, this laptop slows down by 10 to 20%. The figures are the median of six runs, five for the single-key commands on 100,000 keys (each started at a different moment of the flush cycle), and a single run for those on 1 million keys. A gap under 15% between two figures can be noise. Numbers depend on the hardware, so use them to compare runs, not as absolute figures.
+Every script started on an empty database, after a pause to let the CPU cool down (before each command on 1 million keys): under a continuous load, this laptop slows down by 10 to 20%. The figures are the median of six runs, five for the single-key commands on 100,000 keys (each started at a different moment of the flush cycle), and a single run for those on 1 million keys. The last two tables come from a later version of the server than the others. A gap under 15% between two figures can be noise. Numbers depend on the hardware, so use them to compare runs, not as absolute figures.
 
 ### Single-key commands (`bench_kv.py`)
 
@@ -250,30 +250,30 @@ Run on 100,000 keys. Each scenario runs 5 times, except `delby`, `save` and `res
 
 | Scenario | Command | Rows | Median (ms) | p95 (ms) |
 | --- | --- | ---: | ---: | ---: |
-| count all | `count` | 100,000 | 0.85 | 0.97 |
-| count prefix | `count sw bench_user:` | 50,000 | 0.55 | 0.75 |
-| count regex | `count re bench_user:\d*8` | 10,000 | 10.13 | 17.06 |
-| count rare prefix | `count sw bench_user:1234` | 6 | 0.46 | 0.62 |
-| count no match | `count sw nothing:` | 0 | 0.42 | 0.54 |
-| keys prefix, lim 100 | `keys sw bench_user: lim 100` | 100 | 0.57 | 0.63 |
-| keys next page, lim 100 | `keys sw bench_user: lim 100 after bench_user:5` | 100 | 0.55 | 0.59 |
-| keys all, lim 1000 | `keys lim 1000` | 1,000 | 1.68 | 2.09 |
-| keys prefix, all | `keys sw bench_user:` | 50,000 | 21.46 | 61.37 |
-| keys regex | `keys re bench_user:\d*8` | 10,000 | 11.92 | 16.44 |
-| getby prefix, lim 100 | `gb sw bench_user: lim 100` | 100 | 0.74 | 0.91 |
-| getby prefix, all | `gb sw bench_user:` | 50,000 | 40.86 | 44.53 |
-| getby exact key | `gb eq bench_user:42` | 1 | 0.52 | 0.82 |
-| getby contains | `gb ct :12` | 1,111 | 1.59 | 1.68 |
-| getby suffix | `gb ew 99` | 1,000 | 1.37 | 1.64 |
-| getby regex | `gb re bench_user:\d*8` | 10,000 | 15.80 | 16.67 |
-| getby regex, no match | `gb re (a+)+$` | 0 | 1.84 | 2.04 |
-| setby prefix, lim 1000 | `sb sw bench_order: "updated" lim 1000` | 1,000 | 2.70 | 3.22 |
-| setby prefix, all | `sb sw bench_order: "updated"` | 50,000 | 5.61 | 10.18 |
-| delby prefix, lim 1000 | `db sw bench_order: lim 1000` | 1,000 | 3.15 | — |
-| delby prefix, all | `db sw bench_` | 99,000 | 53.06 | — |
-| save | `save` | — | 200.49 | — |
-| lsaves | `lsaves` | 1 | 0.19 | 0.26 |
-| restore | `restore <archive>` | — | 209.88 | — |
+| count all | `count` | 100,000 | 0.76 | 0.96 |
+| count prefix | `count sw bench_user:` | 50,000 | 0.53 | 0.76 |
+| count regex | `count re bench_user:\d*8` | 10,000 | 11.55 | 18.58 |
+| count rare prefix | `count sw bench_user:1234` | 6 | 0.49 | 0.71 |
+| count no match | `count sw nothing:` | 0 | 0.42 | 0.48 |
+| keys prefix, lim 100 | `keys sw bench_user: lim 100` | 100 | 0.60 | 0.70 |
+| keys next page, lim 100 | `keys sw bench_user: lim 100 after bench_user:5` | 100 | 0.66 | 0.73 |
+| keys all, lim 1000 | `keys lim 1000` | 1,000 | 1.89 | 2.24 |
+| keys prefix, all | `keys sw bench_user:` | 50,000 | 16.12 | 17.29 |
+| keys regex | `keys re bench_user:\d*8` | 10,000 | 13.24 | 14.65 |
+| getby prefix, lim 100 | `gb sw bench_user: lim 100` | 100 | 0.66 | 0.87 |
+| getby prefix, all | `gb sw bench_user:` | 50,000 | 42.17 | 45.56 |
+| getby exact key | `gb eq bench_user:42` | 1 | 0.53 | 0.78 |
+| getby contains | `gb ct :12` | 1,111 | 1.65 | 1.80 |
+| getby suffix | `gb ew 99` | 1,000 | 1.40 | 1.67 |
+| getby regex | `gb re bench_user:\d*8` | 10,000 | 16.78 | 17.50 |
+| getby regex, no match | `gb re (a+)+$` | 0 | 4.91 | 5.15 |
+| setby prefix, lim 1000 | `sb sw bench_order: "updated" lim 1000` | 1,000 | 3.02 | 3.88 |
+| setby prefix, all | `sb sw bench_order: "updated"` | 50,000 | 6.33 | 10.50 |
+| delby prefix, lim 1000 | `db sw bench_order: lim 1000` | 1,000 | 3.49 | — |
+| delby prefix, all | `db sw bench_` | 99,000 | 64.65 | — |
+| save | `save` | — | 259.07 | — |
+| lsaves | `lsaves` | 1 | 0.16 | 0.21 |
+| restore | `restore <archive>` | — | 225.27 | — |
 
 ### Other commands (`bench_server.py`)
 
@@ -281,29 +281,29 @@ Each scenario runs 20 times, except `script del`, which runs once. Most of the t
 
 | Scenario | Median (ms) | p95 (ms) |
 | --- | ---: | ---: |
-| multi, 1,000 set | 3.10 | 4.45 |
-| observe, 1,000 changes | 4.93 | 6.32 |
-| info | 0.33 | 0.57 |
-| help | 0.07 | 0.12 |
-| gcfg | 0.06 | 0.10 |
-| scfg | 0.17 | 0.61 |
-| reload | 0.15 | 0.21 |
-| flush | 0.36 | 31.76 |
-| clients | 0.11 | 0.18 |
-| clients kill | 0.09 | 0.13 |
-| slowlog | 0.04 | 0.08 |
-| slowlog clear | 0.04 | 0.06 |
-| user add | 0.22 | 0.39 |
-| user passwd | 0.28 | 0.37 |
-| user role | 0.22 | 0.34 |
-| user prefix | 0.28 | 0.41 |
-| user ls | 0.09 | 0.14 |
-| user del | 0.24 | 0.35 |
-| script load | 0.17 | 0.30 |
-| script reload | 0.11 | 0.16 |
-| script ls | 0.05 | 0.09 |
-| call, 1,000 in a batch | 2.77 | 3.07 |
-| script del | 0.17 | — |
+| multi, 1,000 set | 3.39 | 4.56 |
+| observe, 1,000 changes | 5.28 | 6.19 |
+| info | 0.40 | 0.71 |
+| help | 0.08 | 0.14 |
+| gcfg | 0.06 | 0.15 |
+| scfg | 2.69 | 3.79 |
+| reload | 0.18 | 0.35 |
+| flush | 0.51 | 80.69 |
+| clients | 0.12 | 0.21 |
+| clients kill | 0.10 | 0.14 |
+| slowlog | 0.04 | 0.09 |
+| slowlog clear | 0.04 | 0.08 |
+| user add | 141.20 | 150.09 |
+| user passwd | 142.81 | 179.59 |
+| user role | 2.69 | 4.22 |
+| user prefix | 2.84 | 3.67 |
+| user ls | 0.09 | 0.20 |
+| user del | 2.72 | 5.23 |
+| script load | 0.29 | 0.47 |
+| script reload | 0.14 | 0.26 |
+| script ls | 0.06 | 0.17 |
+| call, 1,000 in a batch | 3.15 | 5.20 |
+| script del | 0.31 | — |
 
 ## Takeaways
 
@@ -327,8 +327,8 @@ Each scenario runs 20 times, except `script del`, which runs once. Most of the t
 **Pattern commands**
 
 - **Matching is done in memory.** Counting 100,000 keys takes less than 1 ms.
-- **For `keys` and `getby`, the cost grows with the number of rows returned.** For 50,000 rows, `count` takes 0.6 ms, `keys` 21 ms, and `getby`, which also reads the values, 41 ms.
-- **A regex costs almost 20× a prefix** (`std::regex`): 10 ms against 0.6 ms for a `count`. The catastrophic-backtracking pattern `(a+)+$` takes 2 ms: it does not blow up.
+- **For `keys` and `getby`, the cost grows with the number of rows returned.** For 50,000 rows, `count` takes 0.5 ms, `keys` 16 ms, and `getby`, which also reads the values, 42 ms.
+- **A regex costs about 20× a prefix** (`std::regex`): 12 ms against 0.5 ms for a `count`. The catastrophic-backtracking pattern `(a+)+$` takes 5 ms: it does not blow up.
 - **A prefix or a page does not read the other keys**, because the index is [sorted by key](architecture.md#in-memory-index). On 1 million keys, against the hash table it replaced (median, ms):
 
     | Command | Hash table | Sorted index |
@@ -340,12 +340,12 @@ Each scenario runs 20 times, except `script del`, which runs once. Most of the t
     | `delby sw bench_` (999,000 rows) | 1,423 | 130 |
 
     A regex, or a `getby` that returns 500,000 rows, takes the same time with both.
-- **Changing many keys**: `setby` takes 6 ms for 50,000 keys, and `delby` 53 ms for 99,000 keys, under 1 µs per key. Both take longer once a replica or an `observe` has connected.
-- **Archives**: a `save` or a `restore` of 100,000 keys takes ~0.2 s. A `save` takes longer just after many writes, because it also archives the old data that the compaction has not removed yet.
+- **Changing many keys**: `setby` takes 6 ms for 50,000 keys, and `delby` 65 ms for 99,000 keys, under 1 µs per key. With a `lim`, which writes each key on its own, they take 3 to 4 µs per key. Both also take longer once a replica or an `observe` has connected.
+- **Archives**: a `save` or a `restore` of 100,000 keys takes about 0.25 s. A `save` takes longer just after many writes, because it also archives the old data that the compaction has not removed yet.
 
 **Other commands**
 
 - **`multi` costs no more than a batch**: 1,000 `set` applied together take 3 ms.
 - **An observer keeps up**: 1,000 changes are written and received in 5 ms.
 - **A Lua `call` costs ~3 µs** in a batch, for a function that returns its argument.
-- **Changing the configuration or a user takes less than 1 ms**, the write to `config.yaml` included.
+- **Changing the configuration or a user takes about 3 ms**, the write to `config.yaml` included. `user add` and `user passwd` take 0.14 s: they compute a [password hash](configuration.md#password-hashes) that is slow on purpose.

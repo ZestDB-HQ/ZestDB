@@ -94,7 +94,7 @@ namespace Zest {
         this->request(std::format("Authorization: {}.{}", this->config.user, sha256(this->config.user + this->config.password)));
         const auto reply = nlohmann::json::parse(this->request(std::format("replicate {} {}", this->historyId, this->position.load())));
         const std::string mode = reply.at("mode");
-        this->historyId = reply.at("historyId");
+        const std::string history = reply.at("historyId");
         this->isConnected = true;
         ZestLog(LogLevel::Info, std::format("Replication: connected to {}:{}, {}", this->config.primaryHost, this->config.primaryPort, mode == "stream" ? std::format("streaming from {}", this->position.load()) : "full sync"));
 
@@ -103,7 +103,7 @@ namespace Zest {
             if (header.size() != 1 || !header.front().second.starts_with("snapshot ")) {
                 throw std::runtime_error("expected a snapshot header");
             }
-            this->fullSync(header.front());
+            this->fullSync(header.front(), history);
         }
         while (!stop.stop_requested()) {
             const auto items = this->readFrame(LINK_TIMEOUT);
@@ -113,7 +113,7 @@ namespace Zest {
         }
     }
 
-    void Replicator::fullSync(const Item& header) {
+    void Replicator::fullSync(const Item& header, const std::string& history) {
         const uint64_t bytes = std::stoull(header.second.substr(std::string_view("snapshot ").size()));
         fs::create_directories(this->incomingPath.parent_path());
         {
@@ -134,6 +134,8 @@ namespace Zest {
         if (restored.code != ResultType::Code::Success) {
             throw std::runtime_error(std::format("the snapshot could not be restored (code {})", static_cast<int>(restored.code)));
         }
+        // Together, and only now: the old position means nothing in the new history
+        this->historyId = history;
         this->position = header.first;
         this->savePosition();
         ZestLog(LogLevel::Info, std::format("Replication: restored a snapshot of {} bytes, streaming from {}", bytes, header.first));
@@ -142,6 +144,10 @@ namespace Zest {
     void Replicator::apply(const std::vector<Item>& items) {
         for (const auto& [seq, command] : items) {
             const ResultType result = this->db.applyReplicated(command);
+            if (result.code == ResultType::Code::WriteFailed || result.code == ResultType::Code::WalWriteFailed) {
+                // The position stays before it: the next connection sends it again
+                throw std::runtime_error(std::format("write {} could not be written (code {}, disk full?)", seq, static_cast<int>(result.code)));
+            }
             // A delete or a TTL change of a key that is already gone changes nothing: the states agree
             if (result.code != ResultType::Code::Success && result.code != ResultType::Code::KeyNotFound) {
                 ZestLog(LogLevel::Error, std::format("Replication: write {} failed with code {}: {}", seq, static_cast<int>(result.code), command));

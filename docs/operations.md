@@ -20,6 +20,14 @@ The process also starts the HTTP monitoring server and an interactive REPL. Type
 
 A client that loses its connection without a reply cannot know whether its last request was applied. The writes of a request that ran are in the WAL either way, so retry it only if it is safe to apply twice.
 
+After a crash, the server needs free disk space to replay the WAL. If the disk is full, it logs `the WAL cannot be replayed` and does not start. The WAL is kept: free some space, then start it again.
+
+If the disk fills up while the server runs, the writes cannot be confirmed: the server closes the connections, new ones included. Once there is space again, clients can reconnect without a restart.
+
+### Going back to an older version
+
+Stop the server gracefully first, then check that the folder `shards/flushing/` of `DbPath` is gone. After a crash, it can hold confirmed writes, and the versions from before 24 December 2026 ignore it. If it is still there, start the current version again and stop it gracefully: it replays these writes.
+
 ## Connections
 
 `clients` (admin role) lists the open connections, and `clients kill <id>` closes one:
@@ -51,7 +59,7 @@ docker run -it -p 7321:7321 -p 1237:1237 \
 
 ## Archives
 
-- The entire database directory, scripts included, can be zipped into an archive stored in a separate `ArchiveStoragePath`, named after its creation time in UTC (`zestdb_archive_2026-11-15_10-00-00.123456789.zip`).
+- The data and the scripts (`shards/` and `scripts/` in `DbPath`) can be zipped into an archive stored in a separate `ArchiveStoragePath`, named after its creation time in UTC (`zestdb_archive_2026-11-15_10-00-00.123456789.zip`).
 - Automatic archiving at a configurable `ArchiveCreationDelay` (in seconds), resuming from the most recent archive on restart. It can be disabled entirely with `AutoArchiveSaving`.
 - Manual archiving on demand via the `save` command (admin role).
 - Commands are blocked only while the last writes are flushed and the file sizes recorded: a first flush runs before that, without blocking them. Compaction is paused while the flushed files are copied to a snapshot, and the zip is built from that copy.
@@ -59,7 +67,7 @@ docker run -it -p 7321:7321 -p 1237:1237 \
 - `lsaves` (admin role) lists the available archives, oldest first.
 - `restore <archive.zip>` (admin role) replaces the database with an archive of `ArchiveStoragePath`.
   - The archive is extracted first while the database keeps serving; commands are then blocked only while the shards are closed, swapped and reopened.
-  - If anything fails, the previous data is kept.
+  - If anything fails, the previous data is kept. If the server stops in the middle, the next start goes back to it.
   - The archive's WAL is not replayed (archives are taken right after a flush, so it is empty).
   - Only the data is restored: the scripts currently loaded are kept.
 
@@ -140,18 +148,18 @@ With `useSSL`, set `scheme: HTTPS` in Kubernetes; the Compose line only works wi
 
 - A separate HTTP server (`WebPort`, default `1237`) exposes live per-shard performance statistics under `/`, as JSON: `{"stats": {"shard0": {...}, "shard1": {...}, ...}}`. It uses TLS when `useSSL` is set and the `NetworkValidation` allow-list.
 - Statistics include request counts, cache misses, average latency and cache-miss percentage for each operation type (`get`, `set`, `del`, `getby`, `setby`, `delby`, `exists`, `count`, `keys`) plus an aggregate total.
-  - `exists`, `count` and `keys` only read the in-memory index, so they never record a cache miss.
-  - `count` and `keys` are counted once per shard, `exists` on the key's shard only.
+  - Only `get` records cache misses, and a key that does not exist counts as one. `getby` never does, even when it reads the disk.
+  - `getby`, `setby`, `delby`, `count` and `keys` are counted once per shard, the others on the key's shard only. With `lim`, `setby` and `delby` count as one `set` or `del` per key.
 - The counters are per-shard, lock-free atomics, and can be used to observe hot spots or cache efficiency.
 
 ## Prometheus metrics
 
-The same HTTP server serves every statistic at `/metrics`, in the Prometheus text format (same TLS and allow-list as `/`). Grafana reads them through Prometheus, added as a data source.
+The same HTTP server serves every statistic at `/metrics`, in the Prometheus text format (same TLS and allow-list as `/`). It asks for no password: every address that `NetworkValidation` accepts can read them, including the names of the users with a rate limit. Grafana reads them through Prometheus, added as a data source.
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
 | `zestdb_requests_total` | counter | `shard`, `op` | Requests handled (`nbRequests` of `/`). |
-| `zestdb_cache_misses_total` | counter | `shard`, `op` | Requests whose value was read from disk (`nbCacheMisses`). |
+| `zestdb_cache_misses_total` | counter | `shard`, `op` | `get` whose value was not in the cache, missing keys included (`nbCacheMisses`). |
 | `zestdb_request_duration_seconds` | histogram | `shard`, `op`, `le` | Request latency, with buckets from 0.1 ms to 1 s. |
 | `zestdb_request_latency_avg_seconds` | gauge | `shard`, `op` | Mean latency since startup (`avgLatencyMs`, in seconds). |
 | `zestdb_cache_miss_ratio` | gauge | `shard`, `op` | Share of cache misses since startup (`avgCacheMissPercent`, from 0 to 1). |
@@ -183,7 +191,7 @@ Some queries:
 ```promql
 sum by (op) (rate(zestdb_requests_total[1m]))                                            # operations per second
 histogram_quantile(0.99, sum by (le, op) (rate(zestdb_request_duration_seconds_bucket[5m])))  # p99 latency
-sum(rate(zestdb_cache_misses_total[5m])) / sum(rate(zestdb_requests_total[5m]))          # cache miss ratio
+sum(rate(zestdb_cache_misses_total[5m])) / sum(rate(zestdb_requests_total{op="get"}[5m]))     # cache miss ratio of get
 1 - sum(zestdb_live_bytes) / sum(zestdb_stored_bytes)                                    # share of dead data
 ```
 
@@ -201,7 +209,7 @@ Set `AuditLogPath` in `config.yaml` to record every admin command, one JSON obje
 - Passwords are replaced by `***`, and the code of a `script load` is left out. A command longer than 500 characters is cut.
 - The server never deletes nor empties the file. It opens it for each line, so you can move it or use `logrotate` without a restart.
 - The server refuses to start if it cannot write the file. If a write fails later, the command still runs and the error goes to the server's log.
-- Changing the path needs a restart. Keep the file outside `DbPath`: a `restore` replaces that folder, and archives and replicas get a copy of it.
+- Changing the path needs a restart.
 - Failed logins are not commands, so they are not there.
 
 ## Logging

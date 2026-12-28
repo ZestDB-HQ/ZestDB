@@ -29,6 +29,17 @@ namespace Zest {
         std::mutex compactionTurnMtx;
     } // namespace
 
+    void appendJsonString(std::string& out, std::string_view text) {
+        if (std::ranges::all_of(text, [](char c) { return c >= ' ' && c <= '~' && c != '"' && c != '\\'; })) {
+            // Nothing to escape or to check: far cheaper than the library
+            out += '"';
+            out += text;
+            out += '"';
+        } else {
+            out += nlohmann::json(text).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+        }
+    }
+
     Shard::Shard(Settings& baseSettings, int shardIdNum)
         : settings(baseSettings),
           shardId(shardIdNum) {
@@ -84,7 +95,7 @@ namespace Zest {
         this->settings.WalPath = walPath;
 
         this->storageManager = std::make_unique<StorageManager>(this->settings);
-        this->indexManager = std::make_unique<IndexManager>(this->settings, [this](const IndexEntry& entry) { return this->storageManager->contains(entry); });
+        this->indexManager = std::make_unique<IndexManager>(this->settings, [this](const IndexEntry& entry) { return this->storageManager->contains(entry); }, [this] { return this->wal->sync(); });
 
         this->cache = std::make_unique<LRUCache>(this->settings.CacheSize, this->settings.CacheMemory / NUM_SHARDS);
 
@@ -111,6 +122,7 @@ namespace Zest {
                 if (stopToken.stop_requested()) {
                     break;
                 }
+                this->pushSettled(IndexManager::MAX_PENDING / 2); // here rather than in a write, which would sync the WAL under `readMtx`
 
                 unsigned int interval;
                 unsigned long segSize;
@@ -195,7 +207,8 @@ namespace Zest {
         }
         const std::unordered_set<uint32_t> usedBefore = this->moveLiveValues(current, segSize);
 
-        const auto rewriteIndex = [this] { return this->indexManager->compact([this](const std::unordered_set<uint32_t>& ids) { return this->storageManager->flush(&ids); }); };
+        const auto syncValues = [this](const std::unordered_set<uint32_t>& ids) { return this->storageManager->flush(&ids); };
+        const auto rewriteIndex = [&] { return this->indexManager->compact(syncValues, [this] { return this->settleWAL(); }); };
         const auto removeAllBut = [this, current](const std::unordered_set<uint32_t>& used) {
             std::unique_lock<std::shared_mutex> shardLock(this->readMtx);
             if (this->indexManager->size() == 0) {
@@ -210,7 +223,8 @@ namespace Zest {
             // The disk may be full: the segments that were already dead go first, to make room for a second try. The flush
             // makes the current INDEX forget them: if it fails too, a crash before that try may lose the keys whose last
             // write was not on disk.
-            this->flushData();
+            this->pushSettled(0);
+            this->syncData();
             removeAllBut(usedBefore);
             used = rewriteIndex();
         }
@@ -232,6 +246,7 @@ namespace Zest {
                     entries.push_back(std::move(entry));
                 }
             }
+            return true;
         });
         std::erase_if(entries, [&](const IndexEntry& entry) { return liveBytes[entry.segmentId] * 2 >= segSize; });
 
@@ -257,6 +272,7 @@ namespace Zest {
 
         for (size_t i = 0; i < entries.size();) {
             {
+                std::lock_guard<std::mutex> order(this->writeOrderMtx);
                 std::unique_lock<std::shared_mutex> shardLock(this->readMtx);
                 for (const size_t end = std::min(i + MOVES_PER_LOCK, entries.size()); i < end; i++) {
                     IndexEntry entry = this->indexManager->search(entries[i].key);
@@ -268,6 +284,7 @@ namespace Zest {
                     }
                 }
             }
+            this->pushSettled(IndexManager::MAX_PENDING / 2);
             std::this_thread::sleep_for(std::chrono::milliseconds(1)); // lets the waiting requests take the lock
         }
         return used;
@@ -491,39 +508,42 @@ namespace Zest {
         return { ResultType::Code::Success, std::to_string((entry.expiresAt - now + 999) / 1000), 1 };
     }
 
-    ResultType Shard::getBy(ValidationRule& valid) {
+    bool Shard::addRow(ResultType& reply, const std::string& key, const std::string& value, const ValidationRule& rule) {
+        const size_t before = reply.response.size();
+        reply.response += reply.affectedRows > 0 ? ",{" : "{";
+        appendJsonString(reply.response, key);
+        reply.response += ':';
+        appendJsonString(reply.response, value);
+        reply.response += '}';
+        reply.affectedRows++;
+        return rule.fitsInReply(reply.response.size() - before);
+    }
+
+    ResultType Shard::getBy(const ValidationRule& valid) {
         auto start = std::chrono::high_resolution_clock::now();
         std::shared_lock<std::shared_mutex> lock(this->readMtx);
-        std::vector<IndexEntry> entries = this->indexManager->findMatching(valid);
 
-        nlohmann::json resultArray = nlohmann::json::array();
-        int matchCount = 0;
-
-        for (const IndexEntry& entry : entries) {
-            if (entry.isTombstone || entry.segmentId == INVALID_SEGMENT_ID) {
-                continue;
-            }
-            // Reserve one slot of the global limit; if another shard took the last one, give it back and stop
-            if (valid.limit != UINT_MAX && valid.globalMatchCount) {
-                unsigned int prev = valid.globalMatchCount->fetch_add(1);
-                if (prev >= valid.limit) {
-                    valid.globalMatchCount->fetch_sub(1);
-                    break;
+        ResultType reply = { ResultType::Code::Success, "[" };
+        // By pages: the entries of a large shard would take more memory than the largest reply
+        this->indexManager->forEachPage(
+            [&](const std::vector<IndexEntry>& page) {
+                for (const IndexEntry& entry : page) {
+                    const std::string value = this->storageManager->read(entry);
+                    if (!value.empty() && !addRow(reply, entry.key, value, valid)) {
+                        reply.code = ResultType::Code::PayloadTooLarge;
+                        return false;
+                    }
                 }
-            }
-            std::string value = this->storageManager->read(entry);
-            if (value.empty()) {
-                continue;
-            }
-            resultArray.push_back(nlohmann::json::object({ { entry.key, value } }));
-            matchCount++;
-        }
+                return true;
+            },
+            valid);
+        reply.response += ']';
 
         auto end = std::chrono::high_resolution_clock::now();
         double latency = std::chrono::duration<double, std::milli>(end - start).count();
         this->perfMonitor.addGetByStats(false, latency);
 
-        return { ResultType::Code::Success, resultArray.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), matchCount };
+        return reply;
     }
 
     ResultType Shard::setBy(ValidationRule& valid, const std::string& value) {
@@ -532,27 +552,19 @@ namespace Zest {
         std::vector<IndexEntry> entries = this->indexManager->findMatching(valid);
 
         int matchCount = 0;
+        ResultType::Code code = ResultType::Code::Success;
 
         for (const IndexEntry& entry : entries) {
             if (entry.isTombstone || entry.segmentId == INVALID_SEGMENT_ID) {
                 continue;
             }
-            if (valid.limit != UINT_MAX && valid.globalMatchCount) {
-                unsigned int prev = valid.globalMatchCount->fetch_add(1);
-                if (prev >= valid.limit) {
-                    valid.globalMatchCount->fetch_sub(1);
-                    break;
-                }
-            }
             IndexEntry newEntry = this->storageManager->append(value);
 
             if (newEntry.segmentId == INVALID_SEGMENT_ID) {
-                if (valid.limit != UINT_MAX && valid.globalMatchCount) {
-                    valid.globalMatchCount->fetch_sub(1);
-                }
                 ZestLog(LogLevel::Error, std::format("Shard::setBy - FAILED to write for key: "
                                                      "{} - segment full",
                                                      entry.key));
+                code = ResultType::Code::WriteFailed;
                 continue;
             }
 
@@ -570,7 +582,7 @@ namespace Zest {
         double latency = std::chrono::duration<double, std::milli>(end - start).count();
         this->perfMonitor.addSetByStats(false, latency);
 
-        return { ResultType::Code::Success, "", matchCount };
+        return { code, "", matchCount };
     }
 
     ResultType Shard::delBy(ValidationRule& valid) {
@@ -583,13 +595,6 @@ namespace Zest {
         for (const IndexEntry& entry : entries) {
             if (entry.isTombstone || entry.segmentId == INVALID_SEGMENT_ID) {
                 continue;
-            }
-            if (valid.limit != UINT_MAX && valid.globalMatchCount) {
-                unsigned int prev = valid.globalMatchCount->fetch_add(1);
-                if (prev >= valid.limit) {
-                    valid.globalMatchCount->fetch_sub(1);
-                    break;
-                }
             }
             IndexEntry tombstoneEntry = entry;
             tombstoneEntry.isTombstone = true;
@@ -717,6 +722,21 @@ namespace Zest {
 
     bool Shard::pushIndex() {
         return this->indexManager->push();
+    }
+
+    std::unique_lock<std::mutex> Shard::settleWAL() {
+        this->wal->sync(); // so that little is left to sync under the lock
+        std::unique_lock<std::mutex> order(this->writeOrderMtx);
+        return this->wal->sync() ? std::move(order) : std::unique_lock<std::mutex>();
+    }
+
+    void Shard::pushSettled(size_t size) {
+        if (this->indexManager->pendingSize() < size) {
+            return;
+        }
+        if (const std::unique_lock<std::mutex> noWrites = this->settleWAL()) {
+            this->pushIndex();
+        }
     }
 
     bool Shard::syncData() {

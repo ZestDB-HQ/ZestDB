@@ -1,7 +1,10 @@
 #include <algorithm>
+#include <atomic>
 #include <catch2/catch_all.hpp>
 #include <filesystem>
+#include <format>
 #include <fstream>
+#include <mutex>
 
 #include "IndexManager.hpp"
 
@@ -444,4 +447,50 @@ TEST_CASE_METHOD(IndexManagerFixture, "IndexManager keeps the value checksum of 
     }
     IndexManager im(settings);
     REQUIRE(im.search("k").valueCrc == 0xDEADBEEF);
+}
+
+TEST_CASE_METHOD(IndexManagerFixture, "IndexManager lists no more keys than the reply holds", "[indexmanager]") {
+    IndexManager im(settings);
+    for (int i = 0; i < 2000; i++) {
+        im.insert(makeEntry("key" + std::to_string(i)));
+    }
+    std::atomic<size_t> replySize = 0;
+    ValidationRule rule;
+    rule.replySize = &replySize;
+    REQUIRE(im.keys(rule).size() == 2000);
+    replySize = MAX_REPLY_SIZE;
+    REQUIRE(im.keys(rule).size() < 1000);
+}
+
+// After a power cut, the replay of an older record would otherwise change a value that the WAL has lost
+TEST_CASE_METHOD(IndexManagerFixture, "The INDEX file is never ahead of the WAL on disk", "[indexmanager][wal]") {
+    int syncs = 0;
+    bool synced = false;
+    IndexManager im(settings, {}, [&] {
+        syncs++;
+        return synced;
+    });
+    const auto size = [this] { return fs::file_size(settings.IndexPath); };
+    const auto empty = size();
+    int i = 0;
+    while (syncs < 2) {
+        im.insert(makeEntry(std::format("{:0200}", i++)));
+    }
+    REQUIRE(size() == empty);
+    synced = true;
+    const size_t before = im.pendingSize();
+    im.insert(makeEntry("last"));
+    REQUIRE(size() == empty + before);
+    REQUIRE(im.pendingSize() > 0); // the WAL does not have the record of "last" yet
+
+    const auto written = size();
+    REQUIRE_FALSE(im.compact({}, [] { return std::unique_lock<std::mutex>(); }));
+    REQUIRE(size() == written);
+    std::mutex writes;
+    REQUIRE(im.compact({}, [&] {
+        REQUIRE(size() == written);
+        return std::unique_lock<std::mutex>(writes);
+    }));
+    REQUIRE(size() != written);
+    REQUIRE(im.pendingSize() == 0);
 }

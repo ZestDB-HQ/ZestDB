@@ -4,6 +4,7 @@ Needs an admin user. It creates two users with a key prefix, then deletes them. 
 config.yaml (its comments are lost): do not run it on a server you care about.
 """
 import secrets
+import time
 
 import zestdb
 from zestdb import Match, PermissionDeniedError
@@ -31,6 +32,7 @@ if __name__ == "__main__":
                 print(f"  #{client.id} {client.user} from {client.ip}, {client.kind}, {client.age} s")
                 if client.user == names[1]:
                     root.admin.clients_kill(client.id)  # the client connects again at its next command
+            time.sleep(0.1)  # the kill closes the connection just after its reply: a command sent meanwhile would fail
             print("after the kill, the blog reads", blog.get(f"{names[1]}:title"))
 
             slow = sorted(root.admin.slowlog(), key=lambda s: -s.ms)[:5]

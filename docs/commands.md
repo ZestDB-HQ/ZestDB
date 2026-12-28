@@ -1,6 +1,6 @@
 # Commands
 
-Commands are whitespace-delimited and case-insensitive, with short aliases (`s`, `g`, `d`...). Values are always written between double quotes, so they may contain spaces: `s greeting "hello world"`.
+Commands are whitespace-delimited and case-insensitive, with short aliases (`s`, `g`, `d`...). Values are always written between double quotes, so they may contain spaces: `s greeting "hello world"`. A command with more words than it takes does nothing and returns an error: `del a b` deletes neither key (code `113`).
 
 Every command returns one JSON object with `code`, `response` and `affectedRows` (see [the protocol](protocol.md#response-format) and [the return codes](return-codes.md)).
 
@@ -41,11 +41,11 @@ Every command returns one JSON object with `code`, `response` and `affectedRows`
 | `flush` / `f` | Force all in-memory data to disk and clear the WAL. |
 | `reload` / `r` | Reload the configuration from `config.yaml`. |
 | `scfg <param> <value>` | Set a configuration parameter at runtime. |
-| `gcfg` | Print the full active configuration as JSON. |
+| `gcfg` | Print the active configuration as JSON, without the users, the rate limits and the `replication` block. |
 | `save` | Manually create a zip archive of the database. |
 | `restore <archive.zip>` | Replace the database with an archive from `ArchiveStoragePath` (e.g. `restore zestdb_archive_2026-11-15_10-00-00.123456789.zip`). Everything written since that archive is lost. |
 | `lsaves` | List the archives of `ArchiveStoragePath` as a JSON array, oldest first (e.g. `["zestdb_archive_2026-11-15_10-00-00.123456789.zip"]`); `affectedRows` is their number. |
-| `info` / `stats` | Database summary as JSON, e.g. `{"cacheHitRatio":0.93,"diskBytes":1048576,"keys":1200,"lastArchive":{"date":"2026-11-15T10:00:00Z","name":"zestdb_archive_2026-11-15_10-00-00.123456789.zip"}}`. `keys` counts expired keys until the next compaction drops them; `diskBytes` is the size of every file of `DbPath`; `cacheHitRatio` is the share of `get` / `getby` served from the cache since startup (`null` before the first read); `lastArchive` is `null` without an archive. `replication` is `{"historyId":"...","nextSeq":1500,"replicas":2,"role":"primary"}` on a primary (`nextSeq`: the sequence number of its next write; `replicas`: the replicas streaming from it), and `{"connected":true,"nextSeq":1500,"primary":"10.0.0.1:7321","role":"replica"}` on a replica (`nextSeq`: the next write it expects). A replica's lag is its primary's `nextSeq` minus its own. |
+| `info` / `stats` | Database summary as JSON, e.g. `{"cacheHitRatio":0.93,"diskBytes":1048576,"keys":1200,"lastArchive":{"date":"2026-11-15T10:00:00Z","name":"zestdb_archive_2026-11-15_10-00-00.123456789.zip"}}`. `keys` counts expired keys until the next compaction drops them; `diskBytes` is the size of every file of `DbPath`; `cacheHitRatio` is the share of `get` / `getby` without a cache miss since startup (`null` before the first read), and only `get` [records misses](operations.md#http-monitoring); `lastArchive` is `null` without an archive. `replication` is `{"historyId":"...","nextSeq":1500,"replicas":2,"role":"primary"}` on a primary (`nextSeq`: the sequence number of its next write; `replicas`: the replicas streaming from it), and `{"connected":true,"nextSeq":1500,"primary":"10.0.0.1:7321","role":"replica"}` on a replica (`nextSeq`: the next write it expects). A replica's lag is its primary's `nextSeq` minus its own. |
 | `user add <name> "<password>" [role [prefix]]` | Create a user; the role is `read`, `write` (the default), `admin` or `replica`, and the prefix [limits its keys](configuration.md#limiting-a-user-to-a-key-prefix) (see [managing users](configuration.md#managing-users-at-runtime)). |
 | `user passwd <name> "<password>"` | Change a user's password and close its open connections. |
 | `user prefix <name> [<prefix>]` | Limit a `read` or `write` user to the keys that start with the prefix, or lift the limit without one, and close its open connections. |
@@ -189,12 +189,12 @@ delif lock:report "worker-1"           # releases it only if it is still ours
 
 `getby`, `setby`, `delby`, `count` and `keys` select keys with a matching rule:
 
-- `re` - regex match on the full key (ECMAScript syntax via `std::regex`).
+- `re` - regex match on the full key (ECMAScript syntax via `std::regex`). A regex that would expand to more than 2,000 states is refused with code `107`, for example `(a?){5000}`. So is a command whose regex is too slow: more than 10 seconds of computing, plus 50 µs per key. A `setby` or a `delby` then changes nothing.
 - `eq` - key equals the pattern.
 - `sw` - key starts with the pattern.
 - `ct` - key contains the pattern.
 - `ew` - key ends with the pattern.
-- `lim <n>` - global cap on the number of matched/affected entries, enforced across all shards: the `n` smallest keys.
+- `lim <n>` - global cap on the number of matched/affected entries, enforced across all shards: the `n` smallest keys. `setby` and `delby` then change and log the keys one by one, so another client can see the state in between.
 
 Bulk operations are executed in parallel across shards and the results are merged.
 
@@ -207,6 +207,7 @@ getby sw user: lim 100                    # first page, up to user:0099
 getby sw user: lim 100 after user:0099    # next page
 ```
 
+- A reply holds 64 MiB at most: a larger `getby` or `keys` gets code `111` instead, so read a large database this way.
 - The key given to `after` does not have to exist any more.
 - Nothing is kept on the server between two pages. A key present from the first page to the last is returned exactly once; one written or deleted meanwhile may or may not appear.
 - With `sw`, or without a pattern, a page reads only the keys it returns, wherever it starts. With `ct`, `ew` and `re`, it also tests the keys in between: when few of them match, prefer large pages.
@@ -247,7 +248,7 @@ zestdb> g name
 
 ## `scfg` parameters
 
-Changes made with `scfg` apply at once and are written back to `config.yaml`.
+Changes made with `scfg` apply at once and are written back to `config.yaml`. Code `502` means that the file could not be written: the change applies, but only until the next restart or `reload`.
 
 | Parameter | Type | Notes |
 | --- | --- | --- |

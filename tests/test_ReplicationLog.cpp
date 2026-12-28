@@ -70,3 +70,34 @@ TEST_CASE("ReplicationLog drops the oldest events beyond its capacity", "[replic
     REQUIRE(out.size() == 3);
     REQUIRE(out.front().cmd == "d k2");
 }
+
+TEST_CASE("ReplicationLog drops the oldest events beyond its memory", "[replication]") {
+    ReplicationLog log(100000);
+    log.activate(0);
+    const std::string large(size_t{ 100 } << 20, 'x');
+    {
+        std::lock_guard<std::mutex> lock(log.lock());
+        for (uint64_t seq = 0; seq < 4; seq++) {
+            log.push(seq, large);
+        }
+    }
+    std::vector<ReplicationEvent> out;
+    REQUIRE_FALSE(log.since(1, out, 1));
+    REQUIRE(log.since(2, out, 1));
+}
+
+TEST_CASE("ReplicationLog serves large events in several batches", "[replication]") {
+    ReplicationLog log(100);
+    log.activate(0);
+    {
+        std::lock_guard<std::mutex> lock(log.lock());
+        for (uint64_t seq = 0; seq < 3; seq++) {
+            log.push(seq, std::string(size_t{ 10 } << 20, 'x'));
+        }
+    }
+    std::vector<ReplicationEvent> out;
+    REQUIRE(log.since(0, out, 100));
+    REQUIRE(out.size() == 2);
+    REQUIRE(log.since(2, out, 100));
+    REQUIRE(out.size() == 3);
+}

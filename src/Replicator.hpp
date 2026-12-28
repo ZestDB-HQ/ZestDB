@@ -55,7 +55,7 @@ namespace Zest {
         /// One link, from the connection to its failure (an exception).
         void replicate(const std::stop_token& stop);
         /// Restores the snapshot that follows the header item of a full sync, then sets the position to its sequence number.
-        void fullSync(const Item& header);
+        void fullSync(const Item& header, const std::string& history);
         /// Runs the writes of one frame, then syncs the WAL and saves the position, unless more frames are already
         /// waiting on the link (MAX_UNSYNCED events at most go unsynced): the primary sends small frames under load.
         void apply(const std::vector<Item>& items);

@@ -4,6 +4,10 @@
 
 #include "File.hpp"
 #include "WAL.hpp"
+#ifndef _WIN32
+#include <csignal>
+#include <sys/resource.h>
+#endif
 
 using namespace Zest;
 namespace fs = std::filesystem;
@@ -225,3 +229,35 @@ TEST_CASE_METHOD(WALFixture, "WAL replay stops at a record that fails its checks
     REQUIRE(cmds.size() == 1);
     REQUIRE(cmds[0].cmd == "first");
 }
+
+#ifndef _WIN32
+TEST_CASE_METHOD(WALFixture, "WAL writes everything once a full disk has room again", "[wal]") {
+    WAL wal(settings, walPath);
+    REQUIRE(wal.append("one"));
+    REQUIRE(wal.sync());
+
+    // A file size limit fails the writes as a full disk does, after a part of the record
+    std::signal(SIGXFSZ, SIG_IGN);
+    rlimit unlimited{};
+    REQUIRE(getrlimit(RLIMIT_FSIZE, &unlimited) == 0);
+    rlimit full = unlimited;
+    full.rlim_cur = fs::file_size(walPath) + 20;
+    REQUIRE(setrlimit(RLIMIT_FSIZE, &full) == 0);
+    const bool logged = wal.append(std::string(100, 'x'));
+    const bool synced = wal.sync();
+    const bool next = wal.append("refused");
+    const bool moved = wal.moveTo(testDir / "moved");
+    REQUIRE(setrlimit(RLIMIT_FSIZE, &unlimited) == 0);
+    REQUIRE(logged);
+    REQUIRE_FALSE(synced);
+    REQUIRE_FALSE(next);
+    REQUIRE_FALSE(moved);
+
+    REQUIRE(wal.sync());
+    REQUIRE(wal.append("two"));
+    const auto cmds = wal.getCmds();
+    REQUIRE(cmds.size() == 3);
+    REQUIRE(cmds[1].cmd == std::string(100, 'x'));
+    REQUIRE(cmds[2].cmd == "two");
+}
+#endif

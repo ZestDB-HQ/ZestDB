@@ -9,12 +9,12 @@ No library has to be installed: on the first build, CMake (`FetchContent`) downl
 
 | Library | Version | Used for |
 | --- | --- | --- |
-| OpenSSL | system 3.x, else 3.5.9 (via openssl-cmake 4.1.0) | TLS, SHA-256 |
+| OpenSSL | system 3.x, else 3.5.9 (via openssl-cmake 4.1.0) | TLS, SHA-256, scrypt password hashes |
 | Asio (standalone) | 1.38.2 | TCP/SSL server |
 | libzip + zlib | 1.12.1 + 1.3.2 | archives; zlib also computes the CRC-32 checksums |
 | libzippp | 7.1-1.10.1 | archives (C++ wrapper) |
 | zstd | 1.5.7 | value compression |
-| Lua | 5.4.8 | scripting (compiled as C++, so Lua errors unwind as C++ exceptions) |
+| Lua | 5.4.8 | scripting (compiled as C++, so Lua errors unwind as C++ exceptions, and with `lstrlib.c` patched so that pattern searches count in the limits of a script) |
 | sol2 | 3.5.0 | C++ binding for Lua |
 | Catch2 | 3.16.1 | test suite |
 

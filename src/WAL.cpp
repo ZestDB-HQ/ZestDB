@@ -14,7 +14,8 @@ namespace Zest {
 
     namespace {
         constexpr std::string_view WAL_MAGIC("ZWAL\x01", 5); // file header: format name and version
-        constexpr size_t MAX_KEPT_RECORD = 65536;            // a larger buffer is freed: there is one per shard
+        constexpr size_t MAX_PENDING = 262144;               // more records are written before the sync
+        constexpr size_t MAX_KEPT_BUFFER = 65536;            // a larger buffer is freed: there is one per shard
 
         uint32_t recordCrc(uint32_t size, std::string_view cmd, uint64_t seq) {
             uint32_t crc = crc32Of(std::string_view(reinterpret_cast<const char*>(&size), sizeof(size)));
@@ -33,6 +34,10 @@ namespace Zest {
         this->open();
     }
 
+    WAL::~WAL() {
+        this->writePending();
+    }
+
     void WAL::open() {
         std::string head(WAL_MAGIC.size(), '\0');
         std::ifstream in(this->WalPath, std::ios::binary);
@@ -47,21 +52,54 @@ namespace Zest {
         } else if (head != WAL_MAGIC) {
             ZestLog(LogLevel::Warning, std::format("WAL - {} has a damaged file header, reading its records anyway", this->WalPath.string()));
         }
+        std::error_code ec;
+        this->writtenSize = std::filesystem::file_size(this->WalPath, ec);
         this->wal.open(this->WalPath, std::ios::in | std::ios::out | std::ios::binary | std::ios::app);
-        if (!this->wal.is_open()) {
+        if (ec || !this->wal.is_open() || this->writtenSize < WAL_MAGIC.size()) {
+            this->wal.close(); // append() and moveTo() try again
             ZestLog(LogLevel::Error, std::format("WAL - cannot open {}", this->WalPath.string()));
         }
     }
 
+    bool WAL::writePending() {
+        if (this->pending.empty()) {
+            return true;
+        }
+        if (this->torn) {
+            // A record cut in the middle of the file would hide those after it from the replay
+            std::error_code ec;
+            std::filesystem::resize_file(this->WalPath, this->writtenSize, ec);
+            if (!ec) {
+                this->wal.open(this->WalPath, std::ios::in | std::ios::out | std::ios::binary | std::ios::app);
+            }
+            if (ec || !this->wal.is_open()) {
+                return false;
+            }
+            this->torn = false;
+        }
+        this->wal.write(this->pending.data(), static_cast<std::streamsize>(this->pending.size()));
+        if (!this->wal.flush().good()) {
+            this->wal.clear();
+            this->wal.close();
+            this->torn = true;
+            return false;
+        }
+        this->writtenSize += this->pending.size();
+        this->pending.clear();
+        if (this->pending.capacity() > MAX_KEPT_BUFFER) {
+            this->pending = std::string();
+        }
+        return true;
+    }
+
     bool WAL::moveTo(const std::filesystem::path& target) {
         std::lock_guard<std::mutex> lock(this->mtx);
-        if (!this->wal.is_open()) {
+        if (!this->wal.is_open() && !this->torn) {
             this->open();
         }
         if (!this->hasRecords) {
             return this->wal.is_open();
         }
-        this->wal.clear();
         if (!this->syncLocked()) {
             return false;
         }
@@ -78,11 +116,13 @@ namespace Zest {
 
     bool WAL::append(const std::string& cmd, uint64_t* seqOut) {
         std::lock_guard<std::mutex> lock(this->mtx);
-        if (!this->wal.is_open()) {
-            ZestLog(LogLevel::Error, "WAL::append - WAL not open");
+        if (!this->wal.is_open() && !this->torn) {
+            this->open();
+        }
+        if (this->torn ? !this->writePending() : !this->wal.is_open()) {
+            ZestLog(LogLevel::Error, "WAL::append - the WAL cannot be written");
             return false;
         }
-        this->wal.clear();
         this->hasRecords = true;
 
         uint32_t size = static_cast<uint32_t>(cmd.size());
@@ -92,17 +132,15 @@ namespace Zest {
         }
 
         const uint32_t crc = recordCrc(size, cmd, seq);
-        this->record.assign(reinterpret_cast<const char*>(&size), sizeof(size));
-        this->record.append(reinterpret_cast<const char*>(&crc), sizeof(crc));
-        this->record += cmd;
-        this->record.append(reinterpret_cast<const char*>(&seq), sizeof(seq));
-        this->wal.write(this->record.data(), static_cast<std::streamsize>(this->record.size()));
-        if (this->record.capacity() > MAX_KEPT_RECORD) {
-            this->record = std::string();
-        }
+        const size_t before = this->pending.size();
+        this->pending.append(reinterpret_cast<const char*>(&size), sizeof(size));
+        this->pending.append(reinterpret_cast<const char*>(&crc), sizeof(crc));
+        this->pending += cmd;
+        this->pending.append(reinterpret_cast<const char*>(&seq), sizeof(seq));
         this->dirty = true;
 
-        if (!this->wal.good()) {
+        if (this->pending.size() >= MAX_PENDING && !this->writePending()) {
+            this->pending.resize(before); // this write is refused: it must not come back at the replay
             ZestLog(LogLevel::Error, "WAL::append - Write failed");
             return false;
         }
@@ -118,8 +156,7 @@ namespace Zest {
         if (!this->dirty) {
             return true;
         }
-        bool ok = this->settings.fsyncOnWrite ? flush_and_fsync(this->wal, this->WalPath) : this->wal.flush().good();
-        if (!ok) {
+        if (!this->writePending() || (this->settings.fsyncOnWrite && !sync_to_disk(this->WalPath))) {
             ZestLog(LogLevel::Error, "WAL::sync - Write failed");
             return false;
         }
@@ -141,7 +178,7 @@ namespace Zest {
     std::vector<WalEntry> WAL::getCmds() {
         std::lock_guard<std::mutex> lock(this->mtx);
         std::vector<WalEntry> res;
-        this->wal.flush();
+        this->writePending();
         read(this->WalPath, res);
         return res;
     }

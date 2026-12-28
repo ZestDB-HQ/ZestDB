@@ -42,13 +42,8 @@ namespace Zest {
         const bool looksLikeJson = !resp.response.empty() && (resp.response.front() == '[' || resp.response.front() == '{');
         if (looksLikeJson && json::accept(resp.response)) {
             out += resp.response;
-        } else if (std::ranges::all_of(resp.response, [](char c) { return c >= ' ' && c <= '~' && c != '"' && c != '\\'; })) {
-            // Nothing to escape or to check: far cheaper than the library
-            out += '"';
-            out += resp.response;
-            out += '"';
         } else {
-            out += json(resp.response).dump(-1, ' ', false, json::error_handler_t::replace);
+            appendJsonString(out, resp.response);
         }
         out += '}';
         return out;
@@ -115,22 +110,22 @@ namespace Zest {
             unsigned int delay = 0;
             std::optional<fs::file_time_type> most_recent_time;
 
-            if (!fs::exists(archiveDir) || !fs::is_directory(archiveDir)) {
-                ZestLog(LogLevel::Warning, "Archive storage path does not exist or is not a directory.");
+            try {
                 fs::create_directories(archiveDir);
-            }
-
-            for (const auto& entry : fs::directory_iterator(archiveDir)) {
-                if (entry.is_regular_file() && entry.path().extension() == ".zip") {
-                    try {
-                        auto current_time = fs::last_write_time(entry.path());
-                        if (!most_recent_time.has_value() || current_time > *most_recent_time) {
-                            most_recent_time = current_time;
+                for (const auto& entry : fs::directory_iterator(archiveDir)) {
+                    if (entry.is_regular_file() && entry.path().extension() == ".zip") {
+                        try {
+                            auto current_time = fs::last_write_time(entry.path());
+                            if (!most_recent_time.has_value() || current_time > *most_recent_time) {
+                                most_recent_time = current_time;
+                            }
+                        } catch (const fs::filesystem_error&) {
+                            ZestLog(LogLevel::Warning, "Failed to get last write time for file: " + entry.path().string());
                         }
-                    } catch (const fs::filesystem_error&) {
-                        ZestLog(LogLevel::Warning, "Failed to get last write time for file: " + entry.path().string());
                     }
                 }
+            } catch (const fs::filesystem_error& e) { // the server works without archives
+                ZestLog(LogLevel::Error, std::format("The archive folder cannot be used: {}", e.what()));
             }
 
             // After a restart, wait only for what is left of the delay since the most recent archive
@@ -176,6 +171,7 @@ namespace Zest {
             ZestLog(LogLevel::Info, "Server mode: Plain");
         }
 
+        this->srv->set_payload_max_length(1024); // no request needs a body, and anyone may send one: no password here
         this->srv->set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
             if (this->isAddressAllowed(clientAddress(req.remote_addr))) {
                 return httplib::Server::HandlerResponse::Unhandled;
@@ -262,6 +258,7 @@ namespace Zest {
 
     void ZestDB::boot() {
         this->settings = this->loadConfig(this->users);
+        this->replaceFastHashes();
         this->slowLogThreshold = this->settings.SlowLogThreshold;
         this->auditPath = this->settings.AuditLogPath;
         if (!this->auditPath.empty()) {
@@ -290,6 +287,12 @@ namespace Zest {
 
         if (!fs::exists(this->settings.DbPath)) {
             fs::create_directories(this->settings.DbPath);
+        }
+        // A crash between the two renames of a restore: the data is only there
+        const fs::path previous = this->settings.DbPath / ".restore-previous";
+        if (fs::exists(previous) && !fs::exists(this->settings.DbPath / "shards")) {
+            ZestLog(LogLevel::Warning, "A restore was interrupted, going back to the data before it");
+            fs::rename(previous, this->settings.DbPath / "shards");
         }
     }
 
@@ -329,7 +332,8 @@ namespace Zest {
             ZestLog(LogLevel::Error, std::format("ZestDB::validateKey - The key is too long ! MaxKeySize : {}", this->settings.MaxKeySize));
             return false;
         }
-        return true;
+        // Only a script can send one: the WAL and the replicas would read another command back
+        return !key.empty() && key.find_first_of(" \t\r\n") == std::string_view::npos;
     }
 
     bool ZestDB::validateValue(std::string_view value) const {
@@ -383,7 +387,8 @@ namespace Zest {
         if (!path || (!value && path->empty())) {
             return { ResultType::Code::InvalidPointer };
         }
-        if (value && !json::accept(*value)) {
+        // The parser accepts a BOM, but only at the start of a document
+        if (value && (value->starts_with("\xEF\xBB\xBF") || !json::accept(*value))) {
             return { ResultType::Code::JsonOnly };
         }
         if (const ResultType::Code code = this->checkKey(key); code != ResultType::Code::Success) {
@@ -506,12 +511,15 @@ namespace Zest {
     }
 
     ResultType ZestDB::replicationHandshake(const std::string& remoteIp, const std::string& knownHistoryId, uint64_t fromSeq, bool* streamOut) {
-        if (this->settings.replication.replica) {
-            return { ResultType::Code::NotPrimary };
-        }
-        if (!std::regex_match(remoteIp, this->settings.AllowedReplicas)) {
-            ZestLog(LogLevel::Warning, std::format("Replication: {} is not in allowedReplicas", remoteIp));
-            return { ResultType::Code::ReplicaNotAllowed };
+        {
+            std::shared_lock<std::shared_mutex> lock(this->writeMtx); // a `reload` replaces the settings
+            if (this->settings.replication.replica) {
+                return { ResultType::Code::NotPrimary };
+            }
+            if (!std::regex_match(remoteIp, this->settings.AllowedReplicas)) {
+                ZestLog(LogLevel::Warning, std::format("Replication: {} is not in allowedReplicas", remoteIp));
+                return { ResultType::Code::ReplicaNotAllowed };
+            }
         }
         this->startReplicationLog();
         std::vector<ReplicationEvent> none;
@@ -754,8 +762,8 @@ namespace Zest {
             if (!this->appendToWAL(key, record)) {
                 return ResultType::Code::WriteFailed;
             }
-            // On disk before the first change: the index writes as it goes, so a crash could otherwise keep a part of the
-            // transaction without the record that completes it
+            // On disk before the first change: the other shards do not sync this WAL before they write their index, so a crash
+            // could otherwise keep a part of the transaction without the record that completes it
             return this->replaying.load() || this->shardManager->syncWAL(key) ? ResultType::Code::Success : ResultType::Code::WalWriteFailed;
         };
         results.clear();
@@ -779,13 +787,47 @@ namespace Zest {
         return { code, "", affectedRows };
     }
 
+    /// Runs `read`, which goes through the keys of `rule`, or gives InvalidRegex if its regex is too slow to finish.
+    static ResultType withinTime(const ValidationRule& rule, const std::function<ResultType()>& read) {
+        constexpr std::chrono::nanoseconds REGEX_TIME = std::chrono::seconds(10);
+        if (!rule.timeLeft) {
+            return read();
+        }
+        rule.timeLeft->store(REGEX_TIME.count());
+        ResultType result = read();
+        return rule.timeLeft->load() > 0 ? result : ResultType{ ResultType::Code::InvalidRegex };
+    }
+
     ResultType ZestDB::getBy(ValidationRule& valid) {
         valid.restrictTo(ScriptEngine::callerPrefix());
-        return this->shardManager->getBy(valid);
+        return withinTime(valid, [&] { return this->shardManager->getBy(valid); });
+    }
+
+    /// Counts one row of setby / delby in `result`, which keeps the code of a row that did not reach the disk.
+    static void addRow(ResultType& result, ResultType::Code row) {
+        result.affectedRows += row == ResultType::Code::Success;
+        if (row == ResultType::Code::WriteFailed || row == ResultType::Code::WalWriteFailed) {
+            result.code = row;
+        }
+    }
+
+    ResultType ZestDB::chooseKeys(ValidationRule& rule, bool perRow, std::vector<std::string>& keys) {
+        if (!perRow && (!rule.timeLeft || this->unchecked())) {
+            return { ResultType::Code::Success };
+        }
+        const auto choose = [&] {
+            keys = this->shardManager->firstMatchingKeys(rule);
+            return ResultType{ ResultType::Code::Success };
+        };
+        const ResultType chosen = this->unchecked() ? choose() : withinTime(rule, choose); // a confirmed write is replayed, however slow
+        if (rule.timeLeft) {
+            rule.func = [&keys](std::string_view key) { return std::ranges::binary_search(keys, key); };
+        }
+        return chosen;
     }
 
     ResultType ZestDB::setBy(ValidationRule& valid, const std::string& value) {
-        return this->setBy(valid, value, this->logsRows());
+        return this->setBy(valid, value, valid.limit != UINT_MAX || this->logsRows());
     }
 
     ResultType ZestDB::setBy(ValidationRule& valid, const std::string& value, bool perRow) {
@@ -809,19 +851,24 @@ namespace Zest {
             }
         }
 
-        valid.restrictTo(ScriptEngine::callerPrefix());
+        ValidationRule rule = valid;
+        rule.restrictTo(ScriptEngine::callerPrefix());
+        std::vector<std::string> keys;
+        ResultType result = this->chooseKeys(rule, perRow, keys);
+        if (result.code != ResultType::Code::Success) {
+            return result;
+        }
         if (!perRow) {
-            return this->shardManager->setBy(valid, value);
+            return this->shardManager->setBy(rule, value);
         }
-        long long updated = 0;
-        for (const std::string& key : this->shardManager->firstMatchingKeys(valid)) {
-            updated += this->replace(key, value).code == ResultType::Code::Success;
+        for (const std::string& key : keys) {
+            addRow(result, this->replace(key, value).code);
         }
-        return { ResultType::Code::Success, "", updated };
+        return result;
     }
 
     ResultType ZestDB::delBy(ValidationRule& valid) {
-        return this->delBy(valid, this->logsRows());
+        return this->delBy(valid, valid.limit != UINT_MAX || this->logsRows());
     }
 
     ResultType ZestDB::delBy(ValidationRule& valid, bool perRow) {
@@ -829,15 +876,20 @@ namespace Zest {
             return { ResultType::Code::ReadOnly };
         }
 
-        valid.restrictTo(ScriptEngine::callerPrefix());
+        ValidationRule rule = valid;
+        rule.restrictTo(ScriptEngine::callerPrefix());
+        std::vector<std::string> keys;
+        ResultType result = this->chooseKeys(rule, perRow, keys);
+        if (result.code != ResultType::Code::Success) {
+            return result;
+        }
         if (!perRow) {
-            return this->shardManager->delBy(valid);
+            return this->shardManager->delBy(rule);
         }
-        long long deleted = 0;
-        for (const std::string& key : this->shardManager->firstMatchingKeys(valid)) {
-            deleted += this->del(key).code == ResultType::Code::Success;
+        for (const std::string& key : keys) {
+            addRow(result, this->del(key).code);
         }
-        return { ResultType::Code::Success, "", deleted };
+        return result;
     }
 
     ResultType ZestDB::incr(const std::string& key, int64_t delta) {
@@ -876,13 +928,13 @@ namespace Zest {
     ResultType ZestDB::count(const ValidationRule& valid) {
         ValidationRule reachable = valid;
         reachable.restrictTo(ScriptEngine::callerPrefix());
-        return this->shardManager->count(reachable);
+        return withinTime(reachable, [&] { return this->shardManager->count(reachable); });
     }
 
     ResultType ZestDB::keys(const ValidationRule& valid) {
         ValidationRule reachable = valid;
         reachable.restrictTo(ScriptEngine::callerPrefix());
-        return this->shardManager->keys(reachable);
+        return withinTime(reachable, [&] { return this->shardManager->keys(reachable); });
     }
 
     bool ZestDB::appendToWAL(const std::string& key, const std::string& command) {
@@ -911,7 +963,13 @@ namespace Zest {
         return this->shardManager->syncWAL();
     }
 
+    std::unique_lock<std::shared_mutex> ZestDB::lockAlone() {
+        std::lock_guard<std::mutex> turn(this->flushTurn);
+        return std::unique_lock<std::shared_mutex>(this->writeMtx);
+    }
+
     void ZestDB::flush() {
+        std::lock_guard<std::mutex> turn(this->flushTurn);
         std::shared_lock<std::shared_mutex> lock(this->writeMtx);
         this->flushLocked();
     }
@@ -926,6 +984,9 @@ namespace Zest {
         this->replaying.store(true);
         this->shardManager->replayAllWAL([this](const std::string& cmd) {
             auto resp = this->execCmd(cmd);
+            if (resp.code == ResultType::Code::WriteFailed) { // going on would delete the only copy of a confirmed write
+                throw std::runtime_error("the WAL cannot be replayed, a value could not be written (disk full?). Nothing is lost: free some space, then start again");
+            }
             if (resp.code != ResultType::Code::Success) {
                 ZestLog(LogLevel::Warning, std::format("WAL replay: '{}' failed with code {}", cmd, static_cast<int>(resp.code)));
             }

@@ -471,6 +471,7 @@ TEST_CASE("ZestDB refuses an interval of 0 seconds in the config", "[commands]")
 TEST_CASE("ZestDB archives do not contain previous archives", "[commands]") {
     TempDbDir tmp("zestdb_test_archive_nesting", "", 29537);
     tmp.writeConfig(std::format("DbPath: {}\nDBPort: 29537\nWebPort: 29538\nArchiveStoragePath: {}\nAutoArchiveSaving: false\n", tmp.dir.string(), (tmp.dir / "archive").string()));
+    std::ofstream(tmp.dir / "key.pem") << "secret";
     ZestDB db;
     db.execCmd(R"(s key "value")");
     REQUIRE(db.execCmd("save").code == ResultType::Code::Success);
@@ -482,6 +483,7 @@ TEST_CASE("ZestDB archives do not contain previous archives", "[commands]") {
         REQUIRE(zip.open(libzippp::ZipArchive::ReadOnly));
         for (const auto& entry : zip.getEntries()) {
             REQUIRE_FALSE(entry.getName().ends_with(".zip"));
+            REQUIRE((entry.getName().starts_with("shards/") || entry.getName().starts_with("scripts/"))); // no config.yaml, no key.pem
         }
         zip.close();
     }
@@ -1219,7 +1221,7 @@ TEST_CASE("Rewriting config.yaml keeps the strings that need quotes", "[commands
         REQUIRE(db.execCmd("scfg CacheSize 77").code == ResultType::Code::Success);
         const std::string saved = read();
         REQUIRE(db.execCmd("reload").code == ResultType::Code::Success);
-        REQUIRE(db.execCmd(R"(user add bob "b")").code == ResultType::Code::Success);
+        REQUIRE(db.execCmd("user role root admin").code == ResultType::Code::Success);
         REQUIRE(db.execCmd("reload").code == ResultType::Code::Success);
         // Written once or twice, the value reads the same
         REQUIRE(db.execCmd("scfg CacheSize 77").code == ResultType::Code::Success);
@@ -2199,17 +2201,17 @@ TEST_CASE("ZestDB refuses an invalid limit in config.yaml", "[commands][ratelimi
 }
 
 TEST_CASE("ZestDB reload updates the limits without resetting the buckets", "[commands][ratelimit]") {
-    const std::string base = "users:\n  - user: root\n    role: admin\n    password: r\n  - user: u\n    password: p\n    rateLimit: 10\n";
+    const std::string base = "users:\n  - user: root\n    role: admin\n    password: r\n  - user: u\n    password: p\n    rateLimit: 1\n    burst: 10\n";
     TempDbDir tmp("zestdb_test_limits_reload", base, 29597);
     ZestDB db;
     auto limiter = db.limiterOf("u");
     REQUIRE(limiter->allowCommands(8) == 8);
 
     tmp.writeConfig(std::format("DbPath: {}\nMaxKeySize: 255\nDBPort: 29597\nWebPort: 29598\nArchiveStoragePath: {}\nAutoArchiveSaving: false\n{}", (tmp.dir / "db").string(), (tmp.dir / "archive").string(),
-                                "users:\n  - user: root\n    role: admin\n    password: r\n  - user: u\n    password: p\n    rateLimit: 100\n"));
+                                "users:\n  - user: root\n    role: admin\n    password: r\n  - user: u\n    password: p\n    rateLimit: 2\n    burst: 100\n"));
     REQUIRE(db.execCmd("r", Role::Admin).code == ResultType::Code::Success);
     REQUIRE(db.limiterOf("u") == limiter);
-    REQUIRE(limiter->allowCommands(100) == 2);
+    REQUIRE(limiter->allowCommands(100) == 2); // a slow machine has 500 ms before the next one
 
     tmp.writeConfig(
         std::format("DbPath: {}\nMaxKeySize: 255\nDBPort: 29597\nWebPort: 29598\nArchiveStoragePath: {}\nAutoArchiveSaving: false\n{}", (tmp.dir / "db").string(), (tmp.dir / "archive").string(), base.substr(0, base.find("    rateLimit"))));
@@ -2268,6 +2270,8 @@ TEST_CASE("ZestDB manages users at runtime and saves them in config.yaml", "[com
         return std::string(std::istreambuf_iterator<char>(in), {});
     }();
     REQUIRE(saved.find("rateLimit") != std::string::npos);
+    REQUIRE(saved.find("tokenHash: scrypt-") != std::string::npos);
+    REQUIRE(saved.find(sha256(sha256("bobnew pass"))) == std::string::npos);
     REQUIRE(saved.find("new pass") == std::string::npos);
     REQUIRE(saved.find("password") == std::string::npos);
     REQUIRE(saved.find("dave") == std::string::npos);
@@ -2279,6 +2283,34 @@ TEST_CASE("ZestDB manages users at runtime and saves them in config.yaml", "[com
     REQUIRE(db.authenticate("root", sha256("rootr")) == Role::Admin);
     REQUIRE_FALSE(db.authenticate("dave", sha256("daved")));
     REQUIRE(db.limiterOf("bob") != nullptr);
+}
+
+TEST_CASE("The fast password hashes of config.yaml are replaced at startup", "[commands][users]") {
+    const std::string token = sha256("alicesecret");
+    const std::string fast = sha256(token);
+    TempDbDir tmp("zestdb_test_slow_hash", "# who may connect\nusers:\n  - user: alice # the admin\n    role: admin\n    tokenHash: " + fast + "\n", testPort());
+    const auto read = [&] {
+        std::ifstream in(tmp.dir / "config.yaml");
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    const std::string before = read();
+    {
+        ZestDB db;
+        REQUIRE(db.authenticate("alice", token) == Role::Admin);
+    }
+    const std::string saved = read();
+    const size_t at = before.find(fast);
+    const std::string slow = saved.substr(at, saved.size() - before.size() + fast.size());
+    REQUIRE(slow == slowHash(fast, slow));
+    REQUIRE(saved == before.substr(0, at) + slow + before.substr(at + fast.size())); // the comments too
+
+    ZestDB db;
+    REQUIRE(read() == saved);
+    REQUIRE_FALSE(db.authenticate("alice", sha256("alicewrong")));
+    REQUIRE(db.authenticate("alice", token) == Role::Admin);
+    REQUIRE_FALSE(db.authenticate("alice", sha256("alicewrong")));
+    REQUIRE(db.execCmd("reload").code == ResultType::Code::Success);
+    REQUIRE(db.rightsOf("alice", fast)); // the open sessions go on
 }
 
 TEST_CASE("ZestDB refuses invalid user commands", "[commands][users]") {
@@ -2568,4 +2600,228 @@ TEST_CASE("ZestDB refuses a replica outside allowedReplicas, and replication fro
         }
         REQUIRE(std::chrono::steady_clock::now() - start < std::chrono::seconds(4)); // the connection in progress does not hold the stop
     }
+}
+
+/// The WAL files of `db`, with what they hold, as a crash would leave them.
+static std::vector<std::pair<fs::path, std::string>> readWals(const fs::path& db) {
+    std::vector<std::pair<fs::path, std::string>> wals;
+    for (const auto& entry : fs::recursive_directory_iterator(db)) {
+        if (entry.path().filename() == "WAL") {
+            std::ifstream in(entry.path(), std::ios::binary);
+            wals.emplace_back(entry.path(), std::string(std::istreambuf_iterator<char>(in), {}));
+        }
+    }
+    return wals;
+}
+
+static void writeWals(const std::vector<std::pair<fs::path, std::string>>& wals) {
+    for (const auto& [path, bytes] : wals) {
+        std::ofstream(path, std::ios::binary | std::ios::trunc) << bytes;
+    }
+}
+
+TEST_CASE("setby and delby with a lim change no other key when they are replayed", "[commands][wal]") {
+    TempDbDir tmp("zestdb_test_lim_replay", "", testPort());
+    std::vector<std::pair<fs::path, std::string>> wals;
+    {
+        ZestDB db;
+        for (int i = 0; i < 10; i++) {
+            db.execCmd(std::format("s k{} \"old\"", i));
+        }
+        db.execCmd("f");
+        REQUIRE(db.execCmd("delby sw k lim 3").affectedRows == 3);
+        REQUIRE(db.execCmd("setby sw k \"new\"LIM 2").affectedRows == 2); // k3 and k4
+        REQUIRE(db.execCmd("d k3").code == ResultType::Code::Success);
+        wals = readWals(tmp.dir / "db");
+    }
+    writeWals(wals); // a crash after the index reached the disk, before the WAL was deleted
+    ZestDB db;
+    REQUIRE(db.execCmd("keys").response == R"(["k4","k5","k6","k7","k8","k9"])");
+    REQUIRE(db.execCmd("g k4").response == "new");
+    REQUIRE(db.execCmd("g k5").response == "old");
+}
+
+TEST_CASE("The server refuses to start rather than lose the writes it cannot replay", "[commands][wal]") {
+    TempDbDir tmp("zestdb_test_replay_full", "", testPort());
+    const std::string config = std::format("DbPath: {}\nMaxKeySize: 255\nDBPort: {}\nWebPort: {}\nArchiveStoragePath: {}\nAutoArchiveSaving: false\n", (tmp.dir / "db").string(), testPort(), testPort() + 1, (tmp.dir / "archive").string());
+    const auto [set, replayed] = GENERATE(table<std::string, std::string>({ { "s k{} \"{}\"", "" }, { "s k{} \"a\"", "setby sw k \"{}\"" } }));
+    const std::string value(2000, 'v');
+    std::vector<std::pair<fs::path, std::string>> wals;
+    {
+        ZestDB db;
+        for (int i = 0; i < 20; i++) {
+            REQUIRE(db.execCmd(std::vformat(set, std::make_format_args(i, value))).code == ResultType::Code::Success);
+        }
+        if (!replayed.empty()) {
+            REQUIRE(db.execCmd(std::vformat(replayed, std::make_format_args(value))).affectedRows == 20);
+        }
+        wals = readWals(tmp.dir / "db");
+    }
+    fs::remove_all(tmp.dir / "db" / "shards");
+    for (const auto& [path, bytes] : wals) {
+        fs::create_directories(path.parent_path());
+    }
+    writeWals(wals);
+
+    // Segments too small for the values: every write fails, as on a full disk
+    tmp.writeConfig(config + "SegSize: 1000\nMaxValueSize: 100\n");
+    REQUIRE_THROWS_WITH(ZestDB(), Catch::Matchers::ContainsSubstring("cannot be replayed"));
+    REQUIRE_THROWS_WITH(ZestDB(), Catch::Matchers::ContainsSubstring("cannot be replayed"));
+
+    tmp.writeConfig(config);
+    ZestDB db;
+    for (int i = 0; i < 20; i++) {
+        REQUIRE(db.execCmd(std::format("g k{}", i)).response == value);
+    }
+}
+
+TEST_CASE("delby refuses a limit it cannot read", "[commands]") {
+    TempDbDir tmp("zestdb_test_delby_limit", "", testPort());
+    ZestDB db;
+    REQUIRE(db.execCmd("multi\nset k1 \"v\"\nset k2 \"v\"").code == ResultType::Code::Success);
+    for (const char* cmd : { "delby sw k limit 1", "delby sw k lim", "delby sw k lim x", "delby sw k 1", "delby sw k lim 1 2" }) {
+        INFO(cmd);
+        REQUIRE(db.execCmd(cmd).code == ResultType::Code::InvalidLimit);
+    }
+    REQUIRE(db.execCmd("count").response == "2");
+    REQUIRE(db.execCmd("delby sw k LIM 1").affectedRows == 1);
+    REQUIRE(db.execCmd("delby sw k").affectedRows == 1);
+}
+
+TEST_CASE("A crash in the middle of a restore keeps the previous data", "[commands][restore]") {
+    TempDbDir tmp("zestdb_test_restore_crash", "", testPort());
+    {
+        ZestDB db;
+        REQUIRE(db.execCmd("s a \"1\"").code == ResultType::Code::Success);
+    }
+    fs::rename(tmp.dir / "db" / "shards", tmp.dir / "db" / ".restore-previous");
+    ZestDB db;
+    REQUIRE(db.get("a").response == "1");
+}
+
+TEST_CASE("Writing config.yaml keeps its permissions and reports a failure", "[commands][config]") {
+    TempDbDir tmp("zestdb_test_config_write", "users:\n  - user: root\n    role: admin\n    password: r\n", testPort());
+    const fs::path config = tmp.dir / "config.yaml";
+    fs::permissions(config, fs::perms::owner_read | fs::perms::owner_write);
+    const fs::perms before = fs::status(config).permissions(); // Windows only knows read-only
+    ZestDB db;
+    REQUIRE(db.execCmd("user add bob \"b\"").code == ResultType::Code::Success);
+    REQUIRE(fs::status(config).permissions() == before);
+    REQUIRE(db.execCmd("scfg CacheSize 77").code == ResultType::Code::Success);
+    REQUIRE(fs::status(config).permissions() == before);
+    std::ifstream in(config);
+    const std::string text(std::istreambuf_iterator<char>(in), {});
+    in.close();
+    REQUIRE(text.find("CacheSize: 77") != std::string::npos);
+    REQUIRE(text.find("bob") != std::string::npos);
+
+    // Nothing to read back: writing the settings alone would lose the users
+    fs::remove(config);
+    REQUIRE(db.execCmd("scfg CacheSize 78").code == ResultType::Code::WriteFailed);
+    REQUIRE_FALSE(fs::exists(config));
+}
+
+TEST_CASE("A regex too slow for the keys is stopped", "[commands]") {
+    TempDbDir tmp("zestdb_test_slow_regex", "fsyncOnWrite: false\n", testPort());
+    ZestDB db;
+    REQUIRE(db.execCmd("count re (a?){5000}").code == ResultType::Code::InvalidRegex); // too many states
+    const std::string key(240, 'a');
+    for (int i = 0; i < 20000; i++) {
+        db.set(std::format("{}{}", key, i), "v");
+    }
+    db.set("k1", "v");
+    db.set("b", "v");
+    for (const char* cmd : { "count re (a?){500}a*b", "sb re (a?){500}a*b \"w\"", "sb re (a?){500}a*b \"w\" lim 1", "db re (a?){500}a*b" }) {
+        INFO(cmd);
+        REQUIRE(db.execCmd(cmd).code == ResultType::Code::InvalidRegex);
+        REQUIRE(db.execCmd("g b").response == "v"); // it matches, but nothing is written
+    }
+    REQUIRE(db.execCmd("count re k[0-9]").response == "1"); // cheap on the long keys, even with the sanitizers
+    REQUIRE(db.execCmd("sb re [bk].? \"w\"").affectedRows == 2);
+    REQUIRE(db.execCmd("gb re [bk].? lim 2").response == R"([{"b":"w"},{"k1":"w"}])");
+    REQUIRE(db.execCmd("db re [bk].? lim 1").affectedRows == 1);
+    REQUIRE(db.execCmd("db re k.").affectedRows == 1);
+    REQUIRE(db.execCmd("count").response == "20000");
+}
+
+TEST_CASE_METHOD(ZestDBCmdFixture, "A command refuses the words it does not take", "[commands]") {
+    for (const char* k : { "a", "b", "c" }) {
+        db->set(k, "1");
+    }
+    for (const char* cmd : { "del a b c", "getdel a b", "get a b", "exists a b", "ttl a b", "persist a b", "expire a 100 b", "expireat a 1 b", "incr a 1 b", "decr a 1 b", "count sw a b", "save x", "scfg CacheSize 100 200", "multi\ndel a b",
+                             "multi\ngetdel a b", "script del a b" }) {
+        INFO(cmd);
+        REQUIRE(db->execCmd(cmd).code == ResultType::Code::InvalidValueFormat);
+    }
+    REQUIRE(db->execCmd("script ls a").code == ResultType::Code::UnknownCommand);
+    REQUIRE(db->execCmd("count").response == "3");
+    REQUIRE(db->execCmd("ttl a").response == "-1");
+    REQUIRE(db->execCmd("get a").response == "1");
+    REQUIRE(db->execCmd("del a ").code == ResultType::Code::Success); // a blank is no word
+}
+
+TEST_CASE("ZestDB runs without a usable archive folder", "[commands]") {
+    TempDbDir tmp("zestdb_test_archive_folder", "", testPort());
+    std::ofstream(tmp.dir / "archive") << "a file where the folder should be";
+    ZestDB db;
+    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // the archive thread looks at the folder as it starts
+    REQUIRE(db.execCmd("set k \"v\"").code == ResultType::Code::Success);
+    REQUIRE(db.execCmd("save").code == ResultType::Code::ArchiveFailed);
+    REQUIRE(db.execCmd("lsaves").response == "[]");
+    REQUIRE(db.execCmd("get k").response == "v");
+}
+
+TEST_CASE("save makes no archive without a part of the database", "[commands]") {
+    TempDbDir tmp("zestdb_test_archive_part", "", testPort());
+    ZestDB db;
+    REQUIRE(db.execCmd("save").code == ResultType::Code::Success);
+    const std::string archives = db.execCmd("lsaves").response;
+    fs::remove_all(tmp.dir / "db" / "scripts");
+    std::ofstream(tmp.dir / "db" / "scripts") << "a file, which cannot be read as a folder";
+    REQUIRE(db.execCmd("save").code == ResultType::Code::ArchiveFailed);
+    REQUIRE(db.execCmd("lsaves").response == archives);
+}
+
+TEST_CASE_METHOD(ZestDBCmdFixture, "jset refuses a value that starts with a BOM", "[commands][json]") {
+    db->set("doc", R"({"a":1})");
+    REQUIRE(db->execCmd("jset doc /a \"\xEF\xBB\xBF"
+                        "2\"")
+                .code == ResultType::Code::JsonOnly);
+    REQUIRE(db->execCmd("jget doc /a").response == "1");
+}
+
+TEST_CASE("The HTTP server refuses a request with a large body", "[commands][stats]") {
+    TempDbDir tmp("zestdb_test_http_body", "", testPort());
+    ZestDB db;
+    std::thread http([&db] { db.httpServer().listen("127.0.0.1", testPort() + 1); });
+    db.httpServer().wait_until_ready();
+    httplib::Request large;
+    large.method = "GET";
+    large.path = "/metrics";
+    large.body = std::string(1 << 20, 'x');
+    const auto refused = httplib::Client("127.0.0.1", testPort() + 1).send(large);
+    const auto health = httplib::Client("127.0.0.1", testPort() + 1).Get("/health");
+    db.httpServer().stop();
+    http.join();
+    const bool closed = !refused; // before the client sent everything
+    REQUIRE((closed || refused->status == 413));
+    REQUIRE(health);
+    REQUIRE(health->status == 200);
+}
+
+TEST_CASE("A replica may connect during a reload", "[commands][replication]") {
+    TempDbDir tmp("zestdb_test_repl_reload", "replication:\n  allowedReplicas: '10\\.0\\..*'\n", testPort());
+    ZestDB db;
+    std::atomic<bool> done = false;
+    std::jthread reloads([&] {
+        for (int i = 0; i < 100; i++) {
+            db.execCmd("reload");
+        }
+        done = true;
+    });
+    bool accepted = true;
+    while (!done) {
+        accepted = db.replicationHandshake("10.0.3.4", "-", 0).code == ResultType::Code::Success && accepted;
+    }
+    REQUIRE(accepted);
 }

@@ -283,3 +283,30 @@ TEST_CASE_METHOD(ShardManagerFixture, "ShardManager routing consistency", "[shar
     auto r2 = sm.get("consistent_key");
     REQUIRE(r1.response == r2.response);
 }
+
+TEST_CASE_METHOD(ShardManagerFixture, "ShardManager refuses a reply over MAX_REPLY_SIZE", "[shardmanager]") {
+    settings.SegSize = MAX_REPLY_SIZE;
+    ShardManager sm(settings, 2);
+    const std::string half(MAX_REPLY_SIZE / 2 + 1, 'x');
+    sm.set("a", half);
+    sm.set("b", half);
+    ValidationRule rule;
+    REQUIRE(sm.getBy(rule).code == ResultType::Code::PayloadTooLarge);
+    rule.limit = 2;
+    REQUIRE(sm.getBy(rule).code == ResultType::Code::PayloadTooLarge);
+    rule.limit = 1;
+    REQUIRE(sm.getBy(rule).response.size() == half.size() + std::string(R"([{"a":""}])").size());
+
+    // Refused before anything is deleted
+    const std::vector<TransactionOp> ops = { { TransactionOp::Kind::GetDel, "a", "", 0, "d a" }, { TransactionOp::Kind::GetDel, "b", "", 0, "d b" } };
+    std::vector<ResultType> results;
+    const auto log = [](const std::string&, const std::string&) { return ResultType::Code::Success; };
+    REQUIRE(sm.transact(ops, log, results) == ResultType::Code::PayloadTooLarge);
+    REQUIRE(sm.exists("a").response == "true");
+
+    for (int i = 0; i < 46000; i++) {
+        sm.set(std::string(245, '\x01') + std::format("{:05}", i), "v"); // each byte takes 6 in JSON
+    }
+    REQUIRE(sm.keys({}).code == ResultType::Code::PayloadTooLarge);
+    REQUIRE(sm.keys(rule).affectedRows == 1);
+}

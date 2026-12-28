@@ -14,6 +14,9 @@
 
 namespace Zest {
 
+    /// Appends `text` to `out` as a JSON string.
+    void appendJsonString(std::string& out, std::string_view text);
+
     /// One partition of the keyspace: a self-contained storage engine with its own index, value segments, cache, WAL,
     /// statistics and compactor thread, under `<DbPath>/shards/<id>/`.
     ///
@@ -44,12 +47,14 @@ namespace Zest {
         /// Seconds before `key` expires, rounded up, as the response: `-1` without expiry, `-2` if it does not exist.
         ResultType getTTL(const std::string& key);
 
-        /// The matching keys and their values, as a JSON array of `{key: value}` objects.
-        /// With a limit, `valid.globalMatchCount` counts the rows taken by every shard, so the limit holds across shards.
-        ResultType getBy(ValidationRule& valid);
-        /// Writes `value` to every matching key (same limit rules as getBy). `affectedRows` is the number of keys written.
+        /// The matching keys and their values, whatever `valid.limit`, as a JSON array of `{key: value}` objects.
+        /// PayloadTooLarge once the reply that `valid` counts is too large.
+        ResultType getBy(const ValidationRule& valid);
+        /// Adds `{key: value}` to `reply`, a JSON array without its end. False if the reply that `rule` counts is then too large.
+        static bool addRow(ResultType& reply, const std::string& key, const std::string& value, const ValidationRule& rule);
+        /// Writes `value` to the first `valid.limit` matching keys. `affectedRows` is the number of keys written.
         ResultType setBy(ValidationRule& valid, const std::string& value);
-        /// Deletes every matching key (same limit rules as getBy). `affectedRows` is the number of keys deleted.
+        /// Deletes the first `valid.limit` matching keys. `affectedRows` is the number of keys deleted.
         ResultType delBy(ValidationRule& valid);
 
         /// Adds `delta` to the integer stored at `key` (a missing key counts as 0) and returns the new value as the response.
@@ -77,9 +82,7 @@ namespace Zest {
         /// fsyncs the segments and the index. The requests go on meanwhile: only the writes made before the call are sure to be
         /// on disk. @return false if either failed.
         bool flushData();
-        /// flushData() in two steps, the first one without waiting for the disk. The writes made in between stay out of the INDEX
-        /// file as long as they fit in its buffer: their WAL records may not be written yet, and replaying the older ones over
-        /// them would mix two states of a key.
+        /// flushData() in two steps, the first one without waiting for the disk (see IndexManager::push()).
         bool pushIndex();
         bool syncData();
         /// Moves the live values out of the mostly dead segments, rewrites the index, then deletes the segments nothing points to.
@@ -169,6 +172,11 @@ namespace Zest {
         /// First half of compact(): copies the live values of the segments before `current` that are less than half live to the
         /// segment being written, then points the index to the copies. @return the segments before `current` that had live values.
         std::unordered_set<uint32_t> moveLiveValues(uint32_t current, unsigned long segSize);
+        /// Syncs the WAL and stops the writes as long as the returned lock lives: every change is then in the WAL on disk. An
+        /// empty lock if the sync failed.
+        std::unique_lock<std::mutex> settleWAL();
+        /// pushIndex() once the WAL is settled, if at least `size` bytes wait for it.
+        void pushSettled(size_t size);
         /// Writes a value; the caller holds `readMtx` exclusively.
         ResultType writeLocked(const std::string& key, const std::string& value, uint64_t expiresAt);
 
@@ -179,7 +187,7 @@ namespace Zest {
 
         std::shared_mutex readMtx;       // shared by reads, exclusive for writes and the short steps of a compaction
         std::shared_mutex compactionMtx; // exclusive during compaction, shared while an archive copies the files
-        std::mutex writeOrderMtx;
+        std::mutex writeOrderMtx;        // taken before `readMtx`, by everything that changes the index
 
         std::atomic<bool> isStopped = false;
         std::atomic<uint64_t> compactionCount = 0;

@@ -99,14 +99,23 @@ namespace Zest {
             return block;
         }
 
+        void countHook(lua_State* L, lua_Debug*);
+
+        /// Raises a Lua error once the command used MAX_INSTRUCTIONS. From then on each instruction raises it again: a script
+        /// that calls pcall in a loop would otherwise catch it and go on.
+        void countSteps(lua_State* L, uint64_t steps) {
+            Limits* limits = *static_cast<Limits**>(lua_getextraspace(L));
+            limits->instructions += steps;
+            if (limits->instructions > MAX_INSTRUCTIONS) {
+                lua_sethook(L, &countHook, LUA_MASKCOUNT, 1);
+                luaL_error(L, "%s: too many instructions", LIMIT_MARK);
+            }
+        }
+
         /// Count hook called every HOOK_STEP instructions: raises a Lua error once the command used MAX_INSTRUCTIONS,
         /// which ends an infinite loop. The state's Limits pointer is stored in the state's extra space.
         void countHook(lua_State* L, lua_Debug*) {
-            Limits* limits = *static_cast<Limits**>(lua_getextraspace(L));
-            limits->instructions += static_cast<uint64_t>(HOOK_STEP);
-            if (limits->instructions > MAX_INSTRUCTIONS) {
-                luaL_error(L, "%s: too many instructions", LIMIT_MARK);
-            }
+            countSteps(L, static_cast<uint64_t>(lua_gethookcount(L)));
         }
 
         /// Turns the failed result of a ZestDB call made by a script into a Lua error (sol2 converts the exception).
@@ -174,10 +183,15 @@ namespace Zest {
         sol::protected_function tostring; // the original tostring, which a script cannot replace for call()
         int depth = 0;
 
+        void resetInstructions() {
+            this->limits.instructions = 0;
+            lua_sethook(this->lua.lua_state(), &countHook, LUA_MASKCOUNT, HOOK_STEP);
+        }
+
         /// Opens one nesting level; the instruction count restarts with each top-level command. False past MAX_DEPTH.
         bool enter() {
             if (this->depth == 0) {
-                this->limits.instructions = 0;
+                this->resetInstructions();
             }
             return ++this->depth <= MAX_DEPTH;
         }
@@ -185,7 +199,7 @@ namespace Zest {
         /// Runs a script's top-level code (text only, never bytecode), named `<name>.lua` in error messages.
         sol::protected_function_result run(const std::string& name, const std::string& code) {
             this->script = name;
-            this->limits.instructions = 0;
+            this->resetInstructions();
             return this->lua.safe_script(code, sol::script_pass_on_error, "@" + name + ".lua", sol::load_mode::text);
         }
     };
@@ -401,6 +415,31 @@ namespace Zest {
         return this->anyTrigger.load(std::memory_order_relaxed);
     }
 
+    /// Calls `fn` with `args`, which are copied into Lua inside the protected call: too many or too large, they fail the call.
+    /// sol2 would copy them before it, where a Lua error ends the server.
+    static sol::protected_function_result callWith(const sol::protected_function& fn, const std::vector<std::string_view>& args) {
+        lua_State* L = fn.lua_state();
+        const int handler = lua_gettop(L) + 1;
+        lua_pushcfunction(L, &sol::default_traceback_error_handler);
+        lua_pushcfunction(L, [](lua_State* state) {
+            const auto& values = *static_cast<const std::vector<std::string_view>*>(lua_touserdata(state, 2));
+            lua_settop(state, 1);
+            const int count = static_cast<int>(std::min<size_t>(values.size(), INT_MAX));
+            luaL_checkstack(state, count, "too many arguments");
+            for (const std::string_view value : values) {
+                lua_pushlstring(state, value.data(), value.size());
+            }
+            lua_call(state, count, LUA_MULTRET);
+            return lua_gettop(state);
+        });
+        fn.push(L);
+        lua_pushlightuserdata(L, const_cast<std::vector<std::string_view>*>(&args));
+        const int status = lua_pcall(L, 2, LUA_MULTRET, handler);
+        lua_remove(L, handler);
+        const int returned = lua_gettop(L) - handler + 1;
+        return { L, handler, returned, returned, static_cast<sol::call_status>(status) };
+    }
+
     ResultType ScriptEngine::before(TriggerEvent event, const std::string& key, std::string& value) {
         if (!this->hasTriggers()) {
             return { ResultType::Code::Success };
@@ -422,13 +461,13 @@ namespace Zest {
                 return { ResultType::Code::ScriptError, std::format("trigger {} is not loaded", name) };
             }
             if (event == TriggerEvent::Del) {
-                sol::protected_function_result result = it->second(key);
+                sol::protected_function_result result = callWith(it->second, { key });
                 if (!result.valid()) {
                     return failure(result, ResultType::Code::TriggerRejected, name);
                 }
                 continue;
             }
-            sol::protected_function_result result = it->second(key, value);
+            sol::protected_function_result result = callWith(it->second, { key, value });
             if (!result.valid()) {
                 return failure(result, ResultType::Code::TriggerRejected, name);
             }
@@ -460,7 +499,7 @@ namespace Zest {
             if (it == ctx.triggers.end()) {
                 return { ResultType::Code::ScriptError, std::format("trigger {} is not loaded", name) };
             }
-            sol::protected_function_result result = event == TriggerEvent::Set ? it->second(key, value) : it->second(key);
+            sol::protected_function_result result = event == TriggerEvent::Set ? callWith(it->second, { key, value }) : callWith(it->second, { key });
             if (!result.valid()) {
                 return failure(result, ResultType::Code::ScriptError, name);
             }
@@ -479,7 +518,7 @@ namespace Zest {
         if (!scope.ok) {
             return { ResultType::Code::ScriptLimitExceeded, std::format("{}: scripts nested more than {} levels", LIMIT_MARK, MAX_DEPTH) };
         }
-        sol::protected_function_result result = it->second(sol::as_args(args));
+        sol::protected_function_result result = callWith(it->second, { args.begin(), args.end() });
         if (!result.valid()) {
             return failure(result, ResultType::Code::ScriptError, name);
         }
@@ -546,7 +585,6 @@ namespace Zest {
         lua_State* L = lua.lua_state();
         // The hook is a plain function: it finds this state's limits through the extra space Lua reserves per state
         *static_cast<Limits**>(lua_getextraspace(L)) = &ctx.limits;
-        lua_sethook(L, &countHook, LUA_MASKCOUNT, HOOK_STEP);
 
         // Sandbox: no io, os, package, debug or coroutine library, no file loading, and `load` limited to text chunks,
         // since precompiled bytecode can crash the VM
@@ -599,8 +637,8 @@ namespace Zest {
             if (!ttl) {
                 return 0;
             }
-            if (*ttl <= 0) {
-                throw std::runtime_error(std::format("zest.{}: the ttl must be a positive number of seconds", what));
+            if (*ttl <= 0 || *ttl > UINT32_MAX) { // as in `setex`: a larger one could overflow the date
+                throw std::runtime_error(std::format("zest.{}: the ttl must be a positive number of seconds, up to {}", what, UINT32_MAX));
             }
             return nowMs() + static_cast<uint64_t>(*ttl) * 1000;
         };
@@ -727,12 +765,9 @@ namespace Zest {
             return std::stoll(r.response);
         });
 
-        zest.set_function("expire", [this, requireRun](const std::string& key, int64_t seconds) {
+        zest.set_function("expire", [this, requireRun, expiryOf](const std::string& key, int64_t seconds) {
             requireRun("expire");
-            if (seconds <= 0) {
-                throw std::runtime_error("zest.expire: seconds must be positive");
-            }
-            ResultType r = this->db.setTTL(key, nowMs() + static_cast<uint64_t>(seconds) * 1000);
+            ResultType r = this->db.setTTL(key, expiryOf("expire", seconds));
             if (r.code != ResultType::Code::Success && r.code != ResultType::Code::KeyNotFound) {
                 fail(r);
             }
@@ -963,3 +998,10 @@ namespace Zest {
     }
 
 } // namespace Zest
+
+/// Called by the patched lstrlib.c (see CMakeLists.txt) for each step of a pattern match.
+void zest_count_match(lua_State* L);
+
+void zest_count_match(lua_State* L) {
+    Zest::countSteps(L, 1);
+}

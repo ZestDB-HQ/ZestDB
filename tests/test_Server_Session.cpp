@@ -44,8 +44,10 @@ public:
         cfg << "users:\n";
         if (withAlice) {
             cfg << "  - user: alice\n";
-            cfg << "    tokenHash: " << sha256(sha256("alicesecret")) << "\n";
+            cfg << "    password: secret\n";
         }
+        cfg << "  - user: hashed\n"; // its password is "secret", hashed by Python's hashlib.scrypt
+        cfg << "    tokenHash: scrypt-00112233445566778899aabbccddeeff-15a0f33d14a6f65bf42af9f6204e205dd1715e6984e64c73cc0f40b4a3942441\n";
         cfg << "  - user: bob\n";
         cfg << "    password: bob\n";
         cfg << "  - user: reader\n";
@@ -164,7 +166,7 @@ static std::string codeOf(ResultType::Code code) {
 
 TEST_CASE_METHOD(SessionFixture, "Session authenticates with a tokenHash user", "[session]") {
     Client c;
-    REQUIRE(c.send("Authorization: alice." + sha256("alicesecret")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(c.send("Authorization: hashed." + sha256("hashedsecret")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
     REQUIRE(c.send(R"(s key1 "value1")").find(codeOf(ResultType::Code::Success)) != std::string::npos);
 }
 
@@ -175,9 +177,9 @@ TEST_CASE_METHOD(SessionFixture, "Session still accepts a deprecated plaintext p
 
 TEST_CASE_METHOD(SessionFixture, "Session refuses a wrong token or the stored hash itself", "[session]") {
     Client wrong;
-    REQUIRE(wrong.send("Authorization: alice.deadbeef").find(codeOf(ResultType::Code::AuthFailed)) != std::string::npos);
+    REQUIRE(wrong.send("Authorization: hashed.deadbeef").find(codeOf(ResultType::Code::AuthFailed)) != std::string::npos);
     Client storedHash;
-    REQUIRE(storedHash.send("Authorization: alice." + sha256(sha256("alicesecret"))).find(codeOf(ResultType::Code::AuthFailed)) != std::string::npos);
+    REQUIRE(storedHash.send("Authorization: hashed." + sha256(sha256("hashedsecret"))).find(codeOf(ResultType::Code::AuthFailed)) != std::string::npos);
 }
 
 TEST_CASE_METHOD(SessionFixture, "Session refuses an oversized payload before authentication", "[session]") {
@@ -277,6 +279,53 @@ TEST_CASE_METHOD(SessionFixture, "Session closes an idle authenticated client", 
     REQUIRE(login(c, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
     std::this_thread::sleep_for(std::chrono::milliseconds(2500));
     REQUIRE(c.send("g k").empty());
+}
+
+TEST_CASE_METHOD(SessionFixture, "A client that receives a large reply slowly is not idle", "[session]") {
+    REQUIRE(db->execCmd(std::format("s big \"{}\"", std::string(9900, 'x'))).code == ResultType::Code::Success);
+    Client c;
+    c.sock.set_option(asio::socket_base::receive_buffer_size(1 << 16)); // the reply waits in the server, not in the system
+    REQUIRE(login(c, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    std::string payload;
+    for (int i = 0; i < 3000; i++) { // 30 MB of replies
+        payload += be32(5) + "g big";
+    }
+    asio::write(c.sock, asio::buffer(be32(static_cast<uint32_t>(payload.size())) + payload));
+    std::string reply;
+    std::string buf(1 << 16, '\0');
+    std::error_code ec;
+    const auto start = std::chrono::steady_clock::now();
+    while (!ec && !reply.ends_with("}\n")) { // at 10 MB/s, so 3 s: IdleTimeout is 2 s
+        reply.append(buf, 0, c.sock.read_some(asio::buffer(buf), ec));
+        std::this_thread::sleep_until(start + std::chrono::milliseconds(reply.size() / 10'000));
+    }
+    REQUIRE(Client::countOf(reply, "\"code\":0") == 3000);
+}
+
+TEST_CASE_METHOD(SessionFixture, "A client that sends a request slowly is not idle once logged in", "[session]") {
+    const auto sendSlowly = [](Client& c, const std::string& cmd) { // a piece every 500 ms for 3 s, then the rest
+        const std::string request = be32(static_cast<uint32_t>(cmd.size() + 4)) + be32(static_cast<uint32_t>(cmd.size())) + cmd;
+        std::error_code ec; // the server may close meanwhile
+        for (size_t i = 0; i < 6; i++) {
+            asio::write(c.sock, asio::buffer(request.substr(i * 10, 10)), ec);
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+        return c.sendRaw(request.substr(60));
+    };
+    const std::string set = std::format("s slow \"{}\"", std::string(100, 'x'));
+    Client stranger;
+    Client revoked;
+    Client c;
+    REQUIRE(login(revoked, "limited", "l").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(login(c, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    auto strangerReply = std::async(std::launch::async, sendSlowly, std::ref(stranger), "Authorization: bob." + sha256("bobbob"));
+    auto revokedReply = std::async(std::launch::async, sendSlowly, std::ref(revoked), set);
+    auto reply = std::async(std::launch::async, sendSlowly, std::ref(c), set);
+    std::this_thread::sleep_for(std::chrono::milliseconds(250)); // the requests have begun
+    REQUIRE(db->execCmd("user del limited").code == ResultType::Code::Success);
+    REQUIRE(strangerReply.get().empty()); // AuthTimeout is 1 s
+    REQUIRE(revokedReply.get().empty());  // IdleTimeout is 2 s
+    REQUIRE(reply.get().find(codeOf(ResultType::Code::Success)) != std::string::npos);
 }
 
 TEST_CASE_METHOD(SessionFixture, "Session locks a user out after repeated failed authentications, not the whole address", "[session]") {
@@ -1098,4 +1147,82 @@ TEST_CASE_METHOD(SessionFixture, "A restore and a deleted user close the observe
     REQUIRE(again.event()["key"] == "k");
     REQUIRE(db->execCmd("user del reader", Role::Admin).code == ResultType::Code::Success);
     REQUIRE(again.closes());
+}
+
+TEST_CASE_METHOD(SessionFixture, "A command length that overflows 32 bits is a malformed batch", "[session]") {
+    Client c;
+    REQUIRE(login(c, "reader", "r").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    // 4 + 0xFFFFFFFC wraps to 0: the session read the same command forever
+    REQUIRE(c.sendRaw(be32(4) + be32(0xFFFFFFFC)).find(codeOf(ResultType::Code::MalformedBatch)) != std::string::npos);
+    REQUIRE(c.send("exists k").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+}
+
+TEST_CASE_METHOD(SessionFixture, "The failures of an unknown user name are not kept", "[session][auth]") {
+    const std::string name(100000, 'x');
+    for (int i = 0; i < 10; i++) {
+        db->recordAuthResult(name, "10.0.0.1", false);
+    }
+    REQUIRE(db->authAllowed(name, "10.0.0.1")); // no entry: the memory it would take has no other bound than the attempts
+}
+
+TEST_CASE_METHOD(SessionFixture, "A client that does not read its replies stops being served, not remembered", "[session]") {
+    constexpr int BATCHES = 12;
+    REQUIRE(db->execCmd(std::format("s big \"{}\"", std::string(9000, 'x'))).code == ResultType::Code::Success);
+    Client c;
+    REQUIRE(login(c, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    std::string payload; // about 9 MB of replies
+    for (int i = 0; i < 1000; i++) {
+        payload += be32(5) + "g big";
+    }
+    payload += be32(6) + "incr n";
+    for (int i = 0; i < BATCHES; i++) {
+        asio::write(c.sock, asio::buffer(be32(static_cast<uint32_t>(payload.size())) + payload));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    REQUIRE(db->execCmd("g n").response != std::to_string(BATCHES)); // no value yet if the build is slow
+
+    // Once it reads, it gets every reply
+    std::string buf(1 << 20, '\0');
+    for (std::ptrdiff_t lines = 0; lines < BATCHES * 2001;) { // two line breaks between two replies, one at the end of a batch
+        const size_t got = c.sock.read_some(asio::buffer(buf));
+        lines += std::count(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(got), '\n');
+    }
+    REQUIRE(db->execCmd("g n").response == std::to_string(BATCHES));
+}
+
+TEST_CASE_METHOD(SessionFixture, "A batch stops once its replies are too large", "[session]") {
+    REQUIRE(db->execCmd(std::format("s big \"{}\"", std::string(9900, 'x'))).code == ResultType::Code::Success);
+    Client c;
+    REQUIRE(login(c, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    std::string payload;
+    for (int i = 0; i < 8000; i++) { // 79 MB of replies
+        payload += be32(5) + "g big";
+    }
+    payload += be32(10) + "s last \"1\"";
+    asio::write(c.sock, asio::buffer(be32(static_cast<uint32_t>(payload.size())) + payload));
+    std::string reply;
+    std::string buf(1 << 20, '\0');
+    while (!reply.ends_with("}\n")) { // "}\r\n\r\n" for every reply but the last
+        reply.append(buf, 0, c.sock.read_some(asio::buffer(buf)));
+    }
+    // Before the checks, which are slow with the sanitizers: the server closes an idle session after 2 s
+    REQUIRE(c.send("exists big").find("true") != std::string::npos);
+    REQUIRE(reply.size() < 70'000'000);
+    REQUIRE(Client::countOf(reply, "\"code\":") == 8001); // the clients wait for one reply per command
+    REQUIRE(reply.ends_with(ZestDB::responseToJson({ ResultType::Code::PayloadTooLarge }) + "\n"));
+    REQUIRE(db->execCmd("exists last").response == "false");
+}
+
+TEST_CASE_METHOD(SessionFixture, "A replica that loses its role loses its link", "[session][replication]") {
+    Client c;
+    REQUIRE(login(c, "repl", "p").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(c.send("replicate - 0").find("fullsync") != std::string::npos);
+    REQUIRE(db->execCmd("user role repl read").code == ResultType::Code::Success);
+    std::string buf(1 << 20, '\0');
+    std::error_code ec;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!ec && std::chrono::steady_clock::now() < deadline) {
+        static_cast<void>(c.sock.read_some(asio::buffer(buf), ec)); // the snapshot, the heartbeats, then the end
+    }
+    REQUIRE(ec);
 }

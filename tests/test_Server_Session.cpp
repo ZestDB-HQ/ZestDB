@@ -1107,20 +1107,175 @@ TEST_CASE_METHOD(SessionFixture, "An idle observer gets empty lines, outlives Id
     REQUIRE(c.closes());
 }
 
-TEST_CASE_METHOD(SessionFixture, "observe is refused without a valid pattern, for a replica, or twice", "[session][observe]") {
+TEST_CASE_METHOD(SessionFixture, "observe is refused without a valid pattern, or for a replica", "[session][observe]") {
     Client reader;
     REQUIRE(reader.send("Authorization: reader." + sha256("readerr")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
     REQUIRE(reader.send("observe").find(codeOf(ResultType::Code::MissingArguments)) != std::string::npos);
     REQUIRE(reader.send("observe re (").find(codeOf(ResultType::Code::InvalidRegex)) != std::string::npos);
     REQUIRE_FALSE(db->getReplicationLog().active());
     REQUIRE(reader.send("count").find(codeOf(ResultType::Code::Success)) != std::string::npos); // still an ordinary session
-    const std::string twice = reader.sendBatch({ "observe sw a", "observe sw b" });
-    REQUIRE(twice.find(codeOf(ResultType::Code::Success)) != std::string::npos);
-    REQUIRE(twice.find(codeOf(ResultType::Code::PermissionDenied)) != std::string::npos);
-
     Client repl;
     REQUIRE(repl.send("Authorization: repl." + sha256("replp")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
     REQUIRE(repl.send("observe sw a").find(codeOf(ResultType::Code::PermissionDenied)) != std::string::npos);
+}
+
+/// The `response` of an `observe`, or of a refused one its code.
+static nlohmann::json observeReply(ReplicaClient& c, const std::string& what) {
+    const std::string cmd = "observe " + what;
+    asio::write(c.sock, asio::buffer(be32(static_cast<uint32_t>(cmd.size() + 4)) + be32(static_cast<uint32_t>(cmd.size())) + cmd));
+    std::string line;
+    do { // the events and the heartbeats sent before it
+        line = c.line().value();
+    } while (line.find("\"code\"") == std::string::npos);
+    const auto reply = nlohmann::json::parse(line);
+    return reply["code"] == 0 ? reply["response"] : reply["code"];
+}
+
+static void loginReader(ReplicaClient& c) {
+    REQUIRE(c.request("Authorization: reader." + sha256("readerr")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+}
+
+TEST_CASE_METHOD(SessionFixture, "An observer that asks for it is told when a key expires", "[session][observe]") {
+    db->execCmd("setexat s:before " + std::to_string(nowMs() + 1500) + " \"v\"");
+    ReplicaClient c;
+    startObserving(c, "sw s: on set expire");
+    db->execCmd("setexat s:after " + std::to_string(nowMs() + 1700) + " \"v\"");
+    const auto created = c.event();
+    REQUIRE(created["event"] == "set");
+    const auto first = c.event();
+    REQUIRE(first["event"] == "expire");
+    REQUIRE(first["key"] == "s:before");
+    REQUIRE_FALSE(first.contains("value"));
+    REQUIRE(db->execCmd("exists s:before").response == "false");
+    const auto second = c.event();
+    REQUIRE(second["key"] == "s:after");
+    REQUIRE(second["seq"] > first["seq"]);
+
+    // A restore changes every date: the next observer has those of the restored data
+    REQUIRE(db->execCmd("setexat s:saved " + std::to_string(nowMs() + 4000) + " \"v\"").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd("save", Role::Admin).code == ResultType::Code::Success);
+    REQUIRE(db->execCmd("setexat s:lost " + std::to_string(nowMs() + 2000) + " \"v\"").code == ResultType::Code::Success);
+    const std::string zipname = nlohmann::json::parse(db->execCmd("lsaves", Role::Admin).response).at(0);
+    REQUIRE(db->execCmd("restore " + zipname, Role::Admin).code == ResultType::Code::Success);
+    REQUIRE(c.closes());
+    ReplicaClient again;
+    startObserving(again, "sw s: on expire");
+    REQUIRE(again.event()["key"] == "s:saved");
+}
+
+TEST_CASE_METHOD(SessionFixture, "A connection takes several observe, at once or later", "[session][observe]") {
+    ReplicaClient c;
+    loginReader(c);
+    std::string payload;
+    for (const std::string cmd : { "observe sw a", "observe ew z on del" }) {
+        payload += be32(static_cast<uint32_t>(cmd.size())) + cmd;
+    }
+    asio::write(c.sock, asio::buffer(be32(static_cast<uint32_t>(payload.size())) + payload));
+    REQUIRE(c.line()->find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(c.line() == "\r");
+    REQUIRE(c.line()->find(codeOf(ResultType::Code::Success)) != std::string::npos);
+
+    for (const char* cmd : { R"(s az "1")", R"(s bz "2")", R"(s c "3")", "d bz", "d az" }) {
+        REQUIRE(db->execCmd(cmd).code == ResultType::Code::Success);
+    }
+    REQUIRE(c.event()["key"] == "az");
+    REQUIRE(c.event()["key"] == "bz");
+    const auto both = c.event(); // both want it: sent once
+    REQUIRE(both["key"] == "az");
+    REQUIRE(both["event"] == "del");
+
+    REQUIRE(observeReply(c, "re (") == static_cast<int>(ResultType::Code::InvalidRegex)); // refused, the others go on
+    REQUIRE(observeReply(c, "eq c").contains("nextSeq"));
+    REQUIRE(db->execCmd(R"(s c "4")").code == ResultType::Code::Success);
+    REQUIRE(c.event()["value"] == "4");
+    REQUIRE(db->execCmd(R"(s a "5")").code == ResultType::Code::Success);
+    REQUIRE(c.event()["value"] == "5");
+
+    for (int i = 3; i < 64; i++) {
+        REQUIRE(observeReply(c, std::format("eq k{}", i)).contains("nextSeq"));
+    }
+    REQUIRE(observeReply(c, "eq k64") == static_cast<int>(ResultType::Code::PayloadTooLarge));
+}
+
+TEST_CASE_METHOD(SessionFixture, "An observer resumes from a sequence number", "[session][observe]") {
+    std::string history;
+    uint64_t next = 0;
+    {
+        ReplicaClient c;
+        loginReader(c);
+        const auto reply = observeReply(c, "sw k");
+        history = reply["historyId"];
+        next = reply["nextSeq"];
+        REQUIRE(history == db->getHistoryId());
+    }
+    for (int i = 0; i < 4000; i++) { // historySize is 5000
+        REQUIRE(db->execCmd(std::format(R"(s {}{} "v")", i % 2 == 0 ? "k" : "other", i), Role::Write, false).code == ResultType::Code::Success);
+    }
+    REQUIRE(db->syncWAL());
+
+    ReplicaClient live; // keeps the hub of one of the threads at the end of the log
+    startObserving(live, "sw k");
+    std::vector<std::unique_ptr<ReplicaClient>> resumed;
+    for (unsigned int i = 0; i < std::thread::hardware_concurrency() + 1; i++) { // one of them on the thread of `live`
+        resumed.push_back(std::make_unique<ReplicaClient>());
+        loginReader(*resumed.back());
+        REQUIRE(observeReply(*resumed.back(), std::format("sw k from {} {}", history, next + 10)).contains("nextSeq"));
+    }
+    REQUIRE(db->execCmd(R"(s k-last "v")").code == ResultType::Code::Success);
+    for (const auto& c : resumed) {
+        for (int i = 10; i < 4000; i += 2) {
+            const auto e = c->event();
+            REQUIRE(e["key"] == std::format("k{}", i));
+            REQUIRE(e["seq"] == next + static_cast<uint64_t>(i));
+        }
+        REQUIRE(c->event()["key"] == "k-last");
+    }
+    REQUIRE(live.event()["key"] == "k-last");
+
+    // On an open link, the new `observe` gets the old events and the others only the new ones
+    ReplicaClient& c = *resumed.front();
+    REQUIRE(observeReply(c, std::format("eq other1 from {} {}", history, next)).contains("nextSeq"));
+    REQUIRE(c.event()["key"] == "other1");
+    REQUIRE(db->execCmd(R"(s k-again "v")").code == ResultType::Code::Success);
+    REQUIRE(c.event()["key"] == "k-again");
+
+    const int lost = static_cast<int>(ResultType::Code::HistoryLost);
+    REQUIRE(observeReply(c, std::format("sw k from other {}", next)) == lost);
+    REQUIRE(observeReply(c, std::format("sw k from {} {}", history, next + 100000)) == lost);
+    REQUIRE(observeReply(c, std::format("sw k on expire from {} {}", history, next)) == lost); // nobody asked for the expiries then
+    for (int i = 0; i < 2000; i++) {
+        REQUIRE(db->execCmd(R"(s filler "v")", Role::Write, false).code == ResultType::Code::Success);
+    }
+    ReplicaClient late;
+    loginReader(late);
+    REQUIRE(observeReply(late, std::format("sw k from {} {}", history, next)) == lost);
+    REQUIRE(late.request("count").find(codeOf(ResultType::Code::Success)) != std::string::npos); // still an ordinary session
+}
+
+TEST_CASE_METHOD(SessionFixture, "An observer that resumes gets more events than a client may leave unread", "[session][observe]") {
+    db->startReplicationLog();
+    const uint64_t next = db->getReplicationLog().nextSeq();
+    const std::string value(9000, 'x');
+    for (int i = 0; i < 4500; i++) { // 40 MB
+        REQUIRE(db->execCmd(std::format(R"(s k{} "{}")", i, value), Role::Write, false).code == ResultType::Code::Success);
+    }
+    REQUIRE(db->syncWAL());
+    ReplicaClient c;
+    loginReader(c);
+    REQUIRE(observeReply(c, std::format("sw k from {} {}", db->getHistoryId(), next)).contains("nextSeq"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(500)); // the client is slow to start reading
+    for (int i = 0; i < 4500; i++) {
+        REQUIRE(c.event()["seq"] == next + static_cast<uint64_t>(i));
+    }
+}
+
+TEST_CASE_METHOD(SessionFixture, "An expiry only moves the position of a replica", "[session][replication]") {
+    const uint64_t from = db->startExpiryEvents();
+    ReplicaClient r;
+    startStreaming(*db, r, from);
+    REQUIRE(db->execCmd("setexat k " + std::to_string(nowMs() + 200) + " \"v\"").code == ResultType::Code::Success);
+    REQUIRE(r.events(1).front().first == from);
+    REQUIRE(r.events(1).front() == std::pair<uint64_t, std::string>{ from + 1, "exists k" });
 }
 
 TEST_CASE_METHOD(SessionFixture, "An observer that falls more than historySize writes behind is disconnected", "[session][observe]") {

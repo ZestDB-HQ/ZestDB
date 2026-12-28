@@ -33,7 +33,7 @@ Every command returns one JSON object with `code`, `response` and `affectedRows`
 | `getby <mode> <pattern> [lim <n>] [after <key>]` / `gb ...` | Get all entries whose key matches the rule, in no particular order. With `lim`, the `n` smallest matching keys, sorted. |
 | `setby <mode> <pattern> "<value>" [lim <n>]` / `sb ...` | Update the value of all matching keys; each key keeps its TTL. With `lim`, the `n` smallest matching keys. |
 | `delby <mode> <pattern> [lim <n>]` / `db ...` | Delete all matching keys. |
-| `observe <mode> <pattern> [on set\|del]` | Push every change of the matching keys to this connection (see [observing keys](#observing-keys)). |
+| `observe <mode> <pattern> [on <set\|del\|expire>...] [from <historyId> <seq>]` | Push every change of the matching keys to this connection (see [observing keys](#observing-keys)). |
 | `script load <name> "<lua code>"` | Save a Lua script and register its functions and triggers (see [scripting](scripting.md)). |
 | `script reload [<name>]` | Reload `<DbPath>/scripts/<name>.lua` after editing it on disk, or every script of the folder without a name. |
 | `script del <name>` / `script ls` | Remove a script with its functions and triggers / list the scripts, functions and triggers as JSON. |
@@ -77,7 +77,7 @@ zestdb> s user "{\"name\": \"Bob\", \"path\": \"C:\\\\tmp\"}"
 zestdb> g user
 {"affectedRows":1,"code":0,"response":{"name": "Bob", "path": "C:\\tmp"}}
 ```
-A stored value that is valid JSON is embedded as is in the response; any other value is returned as a JSON string.
+A stored JSON object or array is embedded as is in the response. Any other value is returned as a JSON string, even a valid JSON number or boolean: `42` comes back as `"42"`.
 
 ### JSON fields
 
@@ -110,7 +110,7 @@ jdel user:1 /name
 ## Expiration (TTL)
 
 - `setex`, `expire`, `ttl` and `persist` give keys a time to live; the expiry is stored as an absolute date in the index.
-- Expired keys are invisible to every command and are dropped at the next compaction.
+- Expired keys are invisible to every command and are dropped at the next compaction. An [`observe … on expire`](#observing-keys) tells when a key expires.
 
 ## Atomic operations
 
@@ -217,17 +217,30 @@ getby sw user: lim 100 after user:0099    # next page
 `observe` turns a client connection into a stream of the changes made to the matching keys, with the same modes as `getby`:
 
 ```
-observe eq user:123            # every change of one key
-observe sw sensor: on set      # every value written
-observe re sensor:\d+ on del   # every deletion
+observe eq user:123                       # every change of one key
+observe sw sensor: on set                 # every value written
+observe re sensor:\d+ on del              # every deletion
+observe sw session: on del expire         # deletions and expiries
+observe sw sensor: from 5f0c...e1 1043    # also the changes made since number 1043
 ```
 
-- It needs the `read` role and a client connection: the console and the scripts cannot run it. The connection then only receives events (see [the protocol](protocol.md#observe-stream) for their format), so use a separate one for other commands. `client.observe()` does it in [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py) and [zestdb-js](https://github.com/ZestDB-HQ/zestdb-js), from version 0.3.0 ([examples](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples/observe)).
+- It needs the `read` role and a client connection: the console and the scripts cannot run it. The connection then only takes other `observe` commands and receives events (see [the protocol](protocol.md#observe-stream) for their format), so use a separate one for the rest. `client.observe()` does it in [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py) and [zestdb-js](https://github.com/ZestDB-HQ/zestdb-js), from version 0.3.0 ([examples](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples/observe)).
 - `set` covers every command that writes a value (`set`, `setex`, `setnx`, `cas`, `getset`, `jset`, `jdel`, `incr`, `decr`, `setby`, a script...), and `del` covers `del`, `delif`, `getdel` and `delby`. `setby`, `delby` and `multi` send one event per key written; those of a `multi` have the same `seq`.
-- A key that expires sends nothing, and neither do `expire` and `persist`.
-- Only the changes made after the reply are sent. There is no way to get the ones missed while disconnected: after a reconnection, read the keys again.
+- `expire` is the end of a key's TTL, sent within about 50 ms of its date. It must be asked for: without `on`, only `set` and `del` are sent. A key written again after its date gives an `expire`, then a `set`. The commands `expire` and `persist` send nothing.
+- Several `observe` can share a connection, up to 64 (code `111` past that), sent together or later. A change that several of them want is sent once. To stop one, close the connection.
+- Without `from`, only the changes made after the reply are sent.
 - It works on a replica too, with the writes it receives from its primary.
 - The first `observe` makes the server keep its last `historySize` writes in memory, until it restarts. From then on, `setby` and `delby` are logged key by key, which makes them slower on many keys.
+- The first `on expire` reads the TTL of every key, about 1.5 seconds for a million keys that have one, during which the other connections of the same thread wait. The dates then stay in memory, about 200 bytes per key with a TTL, until the server restarts or a `restore`.
+
+### Resuming after a disconnection
+
+The reply of `observe` gives `{"historyId":"5f0c...e1","nextSeq":1043}`, and each event has its `seq`. To get what was missed, send the same command with `from`, the `historyId` and a number:
+
+- The number is the `seq` of the last event received, or the `nextSeq` of the reply if none came. The events of that number are sent again: those of a `multi` share theirs, and the connection may have been cut between two of them.
+- Code `214` means that the changes cannot all be given: the server restarted, a `restore` replaced the data, more than `historySize` writes (or 256 MB of them) were made since, or, with `on expire`, nobody was following the expiries yet. Observe again without `from`, then read the keys again.
+- `historySize` counts the writes to every key, not only those observed: with a pattern that rarely matches, the last `seq` received can be too old even after a short cut.
+- A replica has its own `historyId` and numbers: resume on the server that gave them.
 
 ## Example session
 

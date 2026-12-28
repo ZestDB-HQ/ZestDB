@@ -70,7 +70,7 @@ Every key stays in memory, whatever the size of its value: about 25 bytes for a 
 - The room of the deleted keys is used again at once. That of expired keys comes back at the next compaction (`CompactingInterval`).
 - Nothing already stored is lost: a restart, a `restore` and the writes a replica receives ignore the limit.
 
-The server also needs `CacheMemory`, about 20 MB of its own and, once a replica or an `observe` has connected, the last `historySize` writes with their values, up to 256 MB. Keep the total under the memory of the machine or the container. The metric `zestdb_index_bytes` shows how much the keys take.
+The server also needs `CacheMemory`, about 20 MB of its own and, once a replica or an `observe` has connected, the last `historySize` writes with their values, up to 256 MB. An `observe … on expire` adds about 200 bytes per key that has a TTL. Keep the total under the memory of the machine or the container. The metric `zestdb_index_bytes` shows how much the keys take.
 
 ## Users and roles
 
@@ -183,7 +183,7 @@ replication:
 | `user` / `password` | | Replica only, required: the primary's user it logs in as. |
 | `primaryCA` | "" | Replica only: with `useSSL`, the primary's certificate is checked against this CA file, host name included. Unset, the certificate is not checked, and a warning is logged. |
 | `allowedReplicas` | ".*" | Primary only: a regex the replicas' IP addresses must match (code `310` otherwise). |
-| `historySize` | 100000 | How many writes are kept in memory, up to 256 MB of them, for the replicas that reconnect (a replica further behind gets a full sync) and for [`observe`](commands.md#observing-keys), on a replica too. |
+| `historySize` | 100000 | How many writes are kept in memory, up to 256 MB of them, for the replicas that reconnect (a replica further behind gets a full sync) and for [`observe`](commands.md#observing-keys), on a replica too. An observer that reconnects can [resume](commands.md#resuming-after-a-disconnection) within them. |
 
 - The block is read at startup only: a `reload` that changes it fails with code `402`.
 - The link uses TLS when `useSSL` is set, on both sides.

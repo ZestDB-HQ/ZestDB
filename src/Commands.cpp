@@ -302,37 +302,85 @@ namespace Zest {
         }
         out.rule = std::move(rule);
         out.rule.restrictTo(keyPrefix);
-        if (c.words.size() > 3) {
-            const std::string event = c.words.size() == 5 && toLowerStr(c.words[3]) == "on" ? toLowerStr(c.words[4]) : "";
-            if (event != "set" && event != "del") {
+        size_t next = 3;
+        if (next < c.words.size() && toLowerStr(c.words[next]) == "on") {
+            const size_t first = ++next;
+            out.onSet = out.onDel = false;
+            for (; next < c.words.size(); next++) {
+                const std::string event = toLowerStr(c.words[next]);
+                if (event != "set" && event != "del" && event != "expire") {
+                    break;
+                }
+                (event == "set" ? out.onSet : event == "del" ? out.onDel : out.onExpire) = true;
+            }
+            if (next == first) {
                 return { ResultType::Code::InvalidMode };
             }
-            out.onSet = event == "set";
-            out.onDel = event == "del";
         }
-        return { ResultType::Code::Success };
+        if (next + 3 == c.words.size() && toLowerStr(c.words[next]) == "from" && parseNumber(c.words[next + 2], out.from)) {
+            out.historyId = c.words[next + 1];
+            next += 3;
+        }
+        return { next == c.words.size() ? ResultType::Code::Success : ResultType::Code::InvalidMode };
     }
 
-    std::vector<KeyEvent> ZestDB::keyEvents(const ReplicationEvent& event) {
-        // A WAL record: `s <key> "<value>"`, `setexat <key> <ms> "<value>"`, `d <key>`, a TTL change, which is no event,
-        // or a `multi` with several of the first three
-        const std::string_view record(event.cmd);
-        std::vector<KeyEvent> events;
+    /// Calls `visit(name, key, rest)` for each command of an event of the replication log: `s <key> "<value>"`,
+    /// `setexat <key> <ms> "<value>"`, `d <key>`, `expireat <key> <ms>`, `persist <key>`, `expired <key>`, or a `multi` with several of the
+    /// first three.
+    template <typename Visitor>
+    static void forEachChange(std::string_view record, Visitor&& visit) {
         for (const std::string_view cmd : record.starts_with("multi\n") ? splitTransaction(record) : std::vector{ record }) {
             const size_t nameEnd = cmd.find(' ');
-            const std::string_view name = cmd.substr(0, nameEnd);
-            if (nameEnd == std::string_view::npos || (name != "d" && name != "s" && name != "setexat")) {
+            if (nameEnd == std::string_view::npos) {
                 continue;
             }
             const size_t keyEnd = std::min(cmd.find(' ', nameEnd + 1), cmd.size());
-            events.push_back({ event.seq, name == "d", cmd.substr(nameEnd + 1, keyEnd - nameEnd - 1), cmd.substr(keyEnd) });
+            visit(cmd.substr(0, nameEnd), cmd.substr(nameEnd + 1, keyEnd - nameEnd - 1), cmd.substr(keyEnd));
         }
+    }
+
+    std::vector<KeyEvent> ZestDB::keyEvents(const ReplicationEvent& event) {
+        std::vector<KeyEvent> events;
+        forEachChange(event.cmd, [&](std::string_view name, std::string_view key, std::string_view rest) {
+            if (name == "s" || name == "setexat") {
+                events.push_back({ event.seq, KeyEvent::Type::Set, key, rest });
+            } else if (name == "d") {
+                events.push_back({ event.seq, KeyEvent::Type::Del, key, rest });
+            } else if (name == "expired") {
+                events.push_back({ event.seq, KeyEvent::Type::Expire, key, rest });
+            }
+        });
         return events;
     }
 
+    std::vector<std::pair<std::string, uint64_t>> ZestDB::followExpiries(const std::string& command) {
+        const uint64_t now = nowMs();
+        std::vector<std::pair<std::string, uint64_t>> before;
+        forEachChange(command, [&](std::string_view name, std::string_view key, std::string_view rest) {
+            const bool sets = name == "s" || name == "setexat";
+            uint64_t expiresAt = 0;
+            if (name == "setexat" || name == "expireat") {
+                std::from_chars(rest.data() + 1, rest.data() + rest.size(), expiresAt);
+            } else if (!sets && name != "d" && name != "persist") {
+                return;
+            }
+            const std::string changed(key);
+            uint64_t old = this->expiries.set(changed, expiresAt);
+            // Only a new value can follow the expiry: a delete or a TTL change that succeeded found the key alive. So did a
+            // write that kept the date, as `incr` does.
+            if (sets && old != 0 && old <= now && old != expiresAt) {
+                this->pushExpiry(changed);
+                old = 0;
+            }
+            before.emplace_back(changed, old);
+        });
+        return before;
+    }
+
     std::string KeyEvent::toJson() const {
-        json out = { { "event", this->del ? "del" : "set" }, { "key", std::string(this->key) }, { "seq", this->seq } };
-        if (!this->del) {
+        const char* const name = this->type == Type::Set ? "set" : this->type == Type::Del ? "del" : "expire";
+        json out = { { "event", name }, { "key", std::string(this->key) }, { "seq", this->seq } };
+        if (this->type == Type::Set) {
             size_t pos = this->rest.find('"');
             std::string value;
             readQuoted(this->rest, pos, value);
@@ -1343,7 +1391,7 @@ namespace Zest {
         oss << "delby <mode> <pattern> [lim <n>]       - Delete keys matching "
                "pattern"
             << "\n";
-        oss << "observe <mode> <pattern> [on set|del]  - Push every change of the matching keys to the client (TCP connections only)" << "\n";
+        oss << "observe <mode> <pattern> [on <set|del|expire>...] [from <historyId> <seq>] - Push every change of the matching keys to the client (TCP connections only)" << "\n";
         oss << "flush                                  - Flush all data in "
                "memory "
                "to the disk"

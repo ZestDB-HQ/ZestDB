@@ -1,7 +1,7 @@
 """A local copy of some keys that follows the database: reading it costs no round trip.
 
 Good for settings or feature flags, read often and changed rarely. Run it, then change `config:` keys from another client.
-Keys that expire stay in the copy, since an expiry sends no event: do not mirror keys with a TTL.
+Keys that expire stay in the copy, since `observe` only sends the expiries on request: do not mirror keys with a TTL.
 """
 import os
 import threading

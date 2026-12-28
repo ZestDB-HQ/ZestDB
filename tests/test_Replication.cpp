@@ -138,6 +138,23 @@ TEST_CASE("A replica follows its primary across restarts of both", "[replication
         REQUIRE(events.size() == 1);
         CHECK(events[0].cmd == R"(s observed "v")");
 
+        // It logs the expiries itself, and those of the primary do not make it look late
+        primary.db->startExpiryEvents();
+        const uint64_t since = replica.db->startExpiryEvents();
+        REQUIRE(primary.db->execCmd("setexat session " + std::to_string(nowMs() + 1000) + " \"v\"").code == ResultType::Code::Success);
+        events.clear();
+        for (int i = 0; i < 500 && events.size() < 2; i++) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            events.clear();
+            REQUIRE(replica.db->getReplicationLog().since(since, events, 10));
+        }
+        REQUIRE(events.size() == 2);
+        CHECK(events[1].cmd == "expired session");
+        for (int i = 0; i < 250 && replica.db->getReplicator()->nextSeq() != primary.db->primaryNextSeq(); i++) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        CHECK(replica.db->getReplicator()->nextSeq() == primary.db->primaryNextSeq());
+
         REQUIRE(primary.db->execCmd("d a").code == ResultType::Code::Success);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
         while (replica.db->execCmd("g a").code != ResultType::Code::KeyNotFound && std::chrono::steady_clock::now() < deadline) {

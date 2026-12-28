@@ -107,6 +107,8 @@ ZestDB follows a layered design where each layer is independently testable:
 ## Observers
 
 - `observe` reads the same `ReplicationLog`, on a primary or a replica. Each IO thread has one `ObserverHub` for all of its observers: it reads each write once, builds its JSON line once, and gives it to the observers whose rule matches.
+- An observer that resumes from an old number first reads the log on its own, one group of events after the other as its socket takes them. It joins the hub once it has caught up.
+- **Expiries.** The first `observe … on expire` fills an `ExpiryQueue`, the keys that have a TTL sorted by date, which every logged write then keeps up to date under the log's lock. A timer thread looks at it every 50 ms and adds an `expired <key>` event to the log for each date that has passed. That event takes a sequence number but is not in the WAL. A write that finds an expired key adds the event itself, before its own. The key stays in the index until the next compaction. A replica runs its own timer: it gets the events of its primary as an `exists`, which only moves its position.
 - A writer wakes a hub at most once every 5 ms under load, so the cost of a write hardly depends on the number of observers. Matching runs on the IO threads: many `re` observers slow the sessions that share them.
 
 ## Durability and background maintenance

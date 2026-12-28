@@ -24,6 +24,7 @@ namespace Zest {
     using asio::ip::tcp;
 
     class ZestDB;
+    struct KeyEvent;
     struct Observer;
     class UserLimiter;
 
@@ -56,12 +57,22 @@ namespace Zest {
     public:
         ObserverHub(asio::io_context& io, ZestDB& db);
         ~ObserverHub();
-        /// Sends to `session` the events it wants, from the next write on.
-        void add(const std::shared_ptr<Session>& session);
+        /// Sends to `session` the events it wants, from its cursor on. @return false if it is too far behind the other
+        /// observers: it must first catch up on its own.
+        bool add(const std::shared_ptr<Session>& session);
+        /// Stops sending events to `session`.
+        void remove(const std::shared_ptr<Session>& session);
+
+        /// The sequence number of the next event to read: the observers got those before it.
+        uint64_t position() const {
+            return this->cursor_;
+        }
 
     private:
         /// Hands the new events to the observers, then runs again until there is none left.
         void run();
+        /// Posts a run(), unless one is running or scheduled.
+        void wake();
         /// Stops following the log: no observer is left, or it dropped events the hub had not read.
         void unsubscribe();
 
@@ -137,10 +148,16 @@ namespace Zest {
         std::string handle_command(const std::string& cmd, bool& should_close);
         /// `replicate <historyId> <fromSeq>`, for the `replica` role only, once per session (see ZestDB::replicationHandshake).
         ResultType handle_replicate(const std::string& cmd, Role role);
-        /// `observe <mode> <pattern> [on set|del]`, once per session: from its reply on, the session only sends events.
+        /// `observe <mode> <pattern> [on <set|del|expire>...] [from <historyId> <seq>]`: from the reply on, the session only
+        /// sends events, and only takes more `observe`. The response is `{"historyId":..,"nextSeq":..}`.
         ResultType handle_observe(const std::string& cmd, Role role, const std::string& keyPrefix);
         /// Sends events to an observer, or closes its link if it does not read them fast enough (MAX_UNSENT).
         void push_events(const std::string& lines);
+        /// Hands an observer over to the hub, or sends it the next events of the log if it is too far behind. The end of each
+        /// write calls it again, so an observer that resumes gets the old events as fast as it reads them.
+        void catch_up();
+        /// True if one of the `observe` of the session asked for `event`.
+        bool wants(const KeyEvent& event) const;
         /// Turns the session into the sender of a replica: from `fromSeq` on, every write of the replication log is
         /// sent to it, and a heartbeat when there is none.
         void start_stream(uint64_t fromSeq);
@@ -186,6 +203,7 @@ namespace Zest {
         static constexpr uint32_t MAX_PAYLOAD_SIZE = 64 * 1024 * 1024;
         static constexpr size_t MAX_EVENTS_PER_FRAME = 1024;             // fewer once they take 16 MiB, see ReplicationLog::since()
         static constexpr size_t MAX_UNSENT = size_t{ 16 } * 1024 * 1024; // bytes waiting for a client that does not read them
+        static constexpr size_t MAX_OBSERVERS = 64;                      // `observe` commands of one session
         static constexpr uint64_t MAX_REFUSALS = 1'000'000;              // replies to commands not run, before closing the connection
         static constexpr std::chrono::seconds HEARTBEAT_INTERVAL{ 1 };
         static constexpr size_t SNAPSHOT_CHUNK = size_t{ 1024 } * 1024;
@@ -205,11 +223,12 @@ namespace Zest {
         std::string username_;
         std::string tokenHash_; // of the token the session logged in with: a new password makes it stale
         bool authenticated_ = false;
-        bool pushOnly_ = false;              // past a `replicate` or `observe`: takes no request, never idle-timed out
-        std::unique_ptr<Observer> observer_; // set on an observer's link while it is open
-        std::shared_ptr<ObserverHub> hub_;   // of the session's IO thread
-        bool streaming_ = false;             // sending the replication log from cursor_
-        uint64_t cursor_ = 0;                // sequence number of the next event to send
+        bool pushOnly_ = false;            // past a `replicate` or `observe`: takes no other request, never idle-timed out
+        std::vector<Observer> observers_;  // not empty on an observer's link while it is open
+        bool catchingUp_ = false;          // an observer that catch_up() serves, not the hub
+        std::shared_ptr<ObserverHub> hub_; // of the session's IO thread
+        bool streaming_ = false;           // sending the replication log from cursor_
+        uint64_t cursor_ = 0;              // sequence number of the next event to send
         uint64_t subscription_ = 0;
         std::atomic<bool> wakePending_{ false }; // a send_events() is already posted for the new events
         std::filesystem::path snapshotPath_;     // the full sync's archive, deleted with the session

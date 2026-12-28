@@ -1,6 +1,7 @@
 #pragma once
 
 #include <condition_variable>
+#include <functional>
 #include <memory>
 #include <shared_mutex>
 #include <thread>
@@ -71,6 +72,9 @@ namespace Zest {
 
         /// `"true"` or `"false"` as the response, from the index only (no value is read).
         ResultType exists(const std::string& key);
+        /// Calls `visit(key, date)` with the live keys that have an expiry date, under the write order lock. The writes go on
+        /// between two pages of keys: the caller follows them on its own.
+        void forEachExpiry(const std::function<void(const std::string& key, uint64_t expiresAt)>& visit);
         /// Number of live keys matching `valid` from the index only.
         size_t count(const ValidationRule& valid);
 

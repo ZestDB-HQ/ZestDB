@@ -60,6 +60,8 @@ namespace Zest {
         static void advanceSequence(uint64_t next);
         /// The sequence number the next record will get.
         static uint64_t nextSequence();
+        /// Takes the next sequence number for an event that is not in the WAL.
+        static uint64_t takeSequence();
 
     private:
         Settings& settings;

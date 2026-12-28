@@ -70,6 +70,7 @@ The project ships a test suite built with Catch2, covering every subsystem:
 | Thread pool | `tests/test_ThreadPool.cpp` |
 | Rate limiter | `tests/test_RateLimiter.cpp` |
 | Replication log | `tests/test_ReplicationLog.cpp` |
+| Expiry queue | `tests/test_ExpiryQueue.cpp` |
 | Replication, end to end (primary and replicas in one process) | `tests/test_Replication.cpp` |
 | Performance monitoring | `tests/test_PerfMonitoring.cpp` |
 | Logger | `tests/test_Logger.cpp` |
@@ -198,6 +199,7 @@ The branch must be up to date with its target, and only merge commits are allowe
 │   ├── Metrics.cpp               # Prometheus metrics served at /metrics
 │   ├── RateLimiter.{hpp,cpp}     # per-user token buckets (rate and bandwidth limits)
 │   ├── ReplicationLog.{hpp,cpp}  # in-memory history of writes for the replicas and observers
+│   ├── ExpiryQueue.hpp           # expiry dates in order, for `observe ... on expire`
 │   ├── Replicator.{hpp,cpp}      # replica: link to the primary, full sync, stream
 │   ├── ScriptEngine.{hpp,cpp}    # Lua scripts, functions and triggers
 │   ├── Server.{hpp,cpp}          # Asio TCP/SSL server, protocol and observers

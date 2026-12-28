@@ -171,6 +171,10 @@ namespace Zest {
         }
     }
 
+    uint64_t WAL::takeSequence() {
+        return nextSeq.fetch_add(1);
+    }
+
     uint64_t WAL::nextSequence() {
         return nextSeq.load();
     }

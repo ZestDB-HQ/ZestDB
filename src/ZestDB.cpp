@@ -552,6 +552,72 @@ namespace Zest {
         this->replicationLog->activate(WAL::nextSequence());
     }
 
+    uint64_t ZestDB::startExpiryEvents() {
+        this->startReplicationLog();
+        std::lock_guard<std::mutex> turn(this->expiryStartMtx);
+        std::shared_lock<std::shared_mutex> lock(this->writeMtx);
+        if (this->expiriesSince) {
+            return *this->expiriesSince;
+        }
+        // The writes are followed first: a date that changes after its shard was read is then not missed
+        {
+            std::lock_guard<std::mutex> logLock(this->replicationLog->lock());
+            this->followsExpiries = true;
+        }
+        // shortcut: read on the caller's IO thread, which stalls its other sessions meanwhile (about 1.5 s for a million keys with
+        // a date); move it to a worker if large databases make that noticeable
+        for (const auto& shard : this->shardManager->getShards()) {
+            shard->forEachExpiry([this](const std::string& key, uint64_t expiresAt) {
+                std::lock_guard<std::mutex> logLock(this->replicationLog->lock());
+                this->expiries.set(key, expiresAt);
+            });
+        }
+        this->expiriesSince = this->replicationLog->nextSeq();
+        if (!this->expiryThread.joinable()) {
+            this->expiryThread = std::jthread([this](const std::stop_token& stopToken) {
+                constexpr std::chrono::milliseconds PERIOD(50);
+                std::mutex mtx;
+                std::condition_variable_any cv;
+                std::unique_lock<std::mutex> sleep(mtx);
+                while (!cv.wait_for(sleep, stopToken, PERIOD, [&stopToken] { return stopToken.stop_requested(); }) && this->isRunning()) {
+                    this->logExpiries();
+                }
+            });
+        }
+        return *this->expiriesSince;
+    }
+
+    void ZestDB::pushExpiry(const std::string& key) {
+        this->replicationLog->push(WAL::takeSequence(), std::string(EXPIRED) + key);
+    }
+
+    void ZestDB::logExpiries() {
+        constexpr size_t MAX_KEYS = 1000; // under one hold of writeMtx
+        size_t found = MAX_KEYS;
+        while (found == MAX_KEYS) {
+            std::shared_lock<std::shared_mutex> lock(this->writeMtx);
+            std::vector<std::string> due;
+            {
+                std::lock_guard<std::mutex> logLock(this->replicationLog->lock());
+                due = this->expiries.due(nowMs(), MAX_KEYS);
+            }
+            found = due.size();
+            for (const std::string& key : due) {
+                // With the write order lock, no write of the key is between its change and its WAL record: the date is the current one
+                const std::unique_lock<std::mutex> order = this->shardManager->lockWrites(key);
+                std::lock_guard<std::mutex> logLock(this->replicationLog->lock());
+                const uint64_t date = this->expiries.dateOf(key);
+                if (date != 0 && date <= nowMs()) {
+                    this->expiries.set(key, 0);
+                    this->pushExpiry(key);
+                }
+            }
+            if (found > 0) {
+                this->replicationLog->notify();
+            }
+        }
+    }
+
     ResultType ZestDB::beforeWrite(const std::string& key, std::string& value) {
         if (!this->scripted()) {
             return { ResultType::Code::Success };
@@ -945,17 +1011,26 @@ namespace Zest {
         if (!this->replicationLog->active()) {
             return this->shardManager->appendToWAL(key, command);
         }
+        bool logged = false;
         {
             // The log's lock spans the numbering of the record and its push, so the log stays in sequence order
             std::lock_guard<std::mutex> lock(this->replicationLog->lock());
-            uint64_t seq = 0;
-            if (!this->shardManager->appendToWAL(key, command, &seq)) {
-                return false;
+            std::vector<std::pair<std::string, uint64_t>> before;
+            if (this->followsExpiries) {
+                before = this->followExpiries(command);
             }
-            this->replicationLog->push(seq, command);
+            uint64_t seq = 0;
+            logged = this->shardManager->appendToWAL(key, command, &seq);
+            if (logged) {
+                this->replicationLog->push(seq, command);
+            } else if (command.starts_with("multi\n")) { // applied only once logged, unlike the other writes
+                for (auto it = before.rbegin(); it != before.rend(); ++it) {
+                    this->expiries.set(it->first, it->second);
+                }
+            }
         }
         this->replicationLog->notify();
-        return true;
+        return logged;
     }
 
     bool ZestDB::syncWAL() {

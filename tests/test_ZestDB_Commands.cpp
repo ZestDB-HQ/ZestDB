@@ -2551,15 +2551,131 @@ TEST_CASE("ZestDB turns the replication log into the events an observer asked fo
     REQUIRE(observed(observer("observe eq k ON DEL"), { 1, R"(s k "v")" }).empty());
     REQUIRE_FALSE(observed(observer("observe re k\\d+ on del"), { 1, "d k12" }).empty());
 
+    REQUIRE(observed(all, { 14, "expired k" }).empty()); // only for those that ask for it
+    const Observer some = observer("observe sw k on expire SET");
+    REQUIRE(observed(some, { 14, "expired k" }) == R"({"event":"expire","key":"k","seq":14})"
+                                                   "\n");
+    REQUIRE_FALSE(observed(some, { 15, R"(s k "v")" }).empty());
+    REQUIRE(observed(some, { 16, "d k" }).empty());
+    const Observer resumed = observer("observe sw k on del from abc 16");
+    REQUIRE(resumed.historyId == "abc");
+    REQUIRE(observed(resumed, { 15, "d k" }).empty());
+    REQUIRE_FALSE(observed(resumed, { 16, "d k" }).empty());
+    REQUIRE(observer("observe sw k from abc 3").from == 3);
+
     Observer o;
     REQUIRE(db.parseObserve("observe sw", Role::Read, o).code == ResultType::Code::MissingArguments);
     REQUIRE(db.parseObserve("observe xx k", Role::Read, o).code == ResultType::Code::InvalidRegex);
     REQUIRE(db.parseObserve("observe re (", Role::Read, o).code == ResultType::Code::InvalidRegex);
-    for (const char* cmd : { "observe sw k on", "observe sw k on get", "observe sw k set", "observe sw k on set del" }) {
+    for (const char* cmd :
+         { "observe sw k on", "observe sw k on get", "observe sw k set", "observe sw k on set get", "observe sw k on from abc 1", "observe sw k from abc", "observe sw k from abc x", "observe sw k from abc -1", "observe sw k from abc 1 on set" }) {
         REQUIRE(db.parseObserve(cmd, Role::Read, o).code == ResultType::Code::InvalidMode);
     }
     REQUIRE(db.parseObserve("observe sw k", Role::Replica, o).code == ResultType::Code::PermissionDenied);
     REQUIRE(db.execCmd("observe sw k").code == ResultType::Code::UnknownCommand); // console, scripts
+}
+
+TEST_CASE("ZestDB logs the expiry of a key once, before the write that follows it", "[commands][observe]") {
+    TempDbDir tmp("zestdb_test_expiry", "fsyncOnWrite: false\n", 29657);
+    ZestDB db;
+    const auto in = [](int ms) { return std::to_string(static_cast<int64_t>(nowMs()) + ms); };
+    // What happens to each key, as `set`, `del` and `expire`
+    const auto history = [&db](uint64_t from) {
+        std::vector<ReplicationEvent> events;
+        REQUIRE(db.getReplicationLog().since(from, events, 100000));
+        std::map<std::string, std::string> keys;
+        uint64_t last = 0;
+        for (const ReplicationEvent& e : events) {
+            REQUIRE(e.seq > last);
+            last = e.seq;
+            for (const KeyEvent& event : ZestDB::keyEvents(e)) {
+                std::string& all = keys[std::string(event.key)];
+                all += all.empty() ? "" : " ";
+                all += event.type == KeyEvent::Type::Set ? "set" : event.type == KeyEvent::Type::Del ? "del" : "expire";
+            }
+        }
+        return keys;
+    };
+    const auto run = [&db](const std::string& cmd) {
+        INFO(cmd);
+        REQUIRE(db.execCmd(cmd).code == ResultType::Code::Success);
+    };
+
+    run("setexat old " + in(1500) + " \"v\""); // before anyone asks for the expiries
+    run("setexat gone " + in(-1000) + " \"v\"");
+    run("s plain \"v\"");
+    const uint64_t from = db.startExpiryEvents();
+    REQUIRE(db.startExpiryEvents() == from);
+
+    const std::string soon = in(1500);
+    for (const char* key : { "expires", "extended", "kept", "deleted", "counted", "reused", "taken", "added", "swapped" }) {
+        run(std::format("setexat {} {} \"1\"", key, soon));
+    }
+    run("expire extended 1000");
+    run("persist kept");
+    run("d deleted");
+    run("incr counted 1");
+    run("expireat plain " + soon);
+    while (nowMs() <= std::stoull(soon)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    // Before or after the timer sees them: the events are the same
+    run("s reused \"2\"");
+    run("setnx taken \"2\"");
+    run("incr added 1");
+    run("multi\nset swapped \"2\"\nset swapped \"3\"");
+    for (int i = 0; i < 100 && history(from).size() < 11; i++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(300)); // nothing must come twice
+    REQUIRE(history(from) == std::map<std::string, std::string>{
+                                 { "old", "expire" },
+                                 { "plain", "expire" },
+                                 { "expires", "set expire" },
+                                 { "extended", "set" },
+                                 { "kept", "set" },
+                                 { "deleted", "set del" },
+                                 { "counted", "set set expire" },
+                                 { "reused", "set expire set" },
+                                 { "taken", "set expire set" },
+                                 { "added", "set expire set" },
+                                 { "swapped", "set expire set set" },
+                             });
+}
+
+TEST_CASE("ZestDB misses no expiry while the keys change", "[commands][observe]") {
+    TempDbDir tmp("zestdb_test_expiry_load", "fsyncOnWrite: false\n", 29667);
+    ZestDB db;
+    constexpr int THREADS = 4;
+    constexpr int KEYS = 1500;
+    const auto write = [&db](int t, int i) { db.execCmd(std::format("setexat k{}-{} {} \"v\"", t, i, nowMs() + 20 + static_cast<uint64_t>(i % 50)), Role::Write, false); };
+    std::vector<std::jthread> writers;
+    for (int t = 0; t < THREADS; t++) {
+        writers.emplace_back([&write, t] {
+            for (int i = 0; i < KEYS; i++) {
+                write(t, i % 500); // each key is written again, sometimes after its expiry
+            }
+        });
+    }
+    const uint64_t from = db.startExpiryEvents(); // in the middle of the writes
+    writers.clear();
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    std::vector<ReplicationEvent> events;
+    REQUIRE(db.getReplicationLog().since(from, events, 100000));
+    std::map<std::string, KeyEvent::Type> last;
+    for (const ReplicationEvent& e : events) {
+        for (const KeyEvent& event : ZestDB::keyEvents(e)) {
+            const auto it = last.find(std::string(event.key));
+            const bool twice = it != last.end() && it->second == KeyEvent::Type::Expire && event.type == KeyEvent::Type::Expire;
+            REQUIRE_FALSE(twice);
+            last[std::string(event.key)] = event.type;
+        }
+    }
+    REQUIRE_FALSE(last.empty());
+    for (const auto& [key, type] : last) {
+        INFO(key);
+        REQUIRE(type == KeyEvent::Type::Expire);
+    }
 }
 
 TEST_CASE("ZestDB keeps the replication log in sequence order under concurrent writes", "[commands][replication]") {

@@ -696,6 +696,19 @@ namespace Zest {
         return { ResultType::Code::Success, found ? "true" : "false", found ? 1 : 0 };
     }
 
+    void Shard::forEachExpiry(const std::function<void(const std::string&, uint64_t)>& visit) {
+        this->indexManager->forEachPage([&](const std::vector<IndexEntry>& page) {
+            const std::lock_guard<std::mutex> order(this->writeOrderMtx);
+            for (const IndexEntry& entry : page) {
+                // Read again: a write may have changed the date since the page was read
+                if (entry.expiresAt != 0 && this->indexManager->search(entry.key).expiresAt == entry.expiresAt) {
+                    visit(entry.key, entry.expiresAt);
+                }
+            }
+            return true;
+        });
+    }
+
     size_t Shard::count(const ValidationRule& valid) {
         auto start = std::chrono::high_resolution_clock::now();
         std::shared_lock<std::shared_mutex> lock(this->readMtx);

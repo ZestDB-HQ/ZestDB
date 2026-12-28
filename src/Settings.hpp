@@ -125,6 +125,7 @@ namespace Zest {
             TransactionConflict = 211,
             NotJson = 212,
             PathNotFound = 213,
+            HistoryLost = 214,
 
             AuthFailed = 300,
             PermissionDenied = 301,

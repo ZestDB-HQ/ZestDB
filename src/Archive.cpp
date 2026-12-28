@@ -109,7 +109,7 @@ namespace Zest {
             this->flush(); // while the commands go on, so that little is left to flush under the lock
             auto compactionLocks = this->shardManager->pauseCompaction();
             {
-                std::unique_lock<std::shared_mutex> lock(this->writeMtx);
+                const std::unique_lock<std::shared_mutex> lock = this->lockAlone();
                 this->flushLocked();
                 // No write runs meanwhile: the archive holds exactly the writes numbered before this one
                 if (seq) {
@@ -127,20 +127,26 @@ namespace Zest {
                 fs::remove_all(snapshot);
 
                 const fs::path archiveDir = fs::weakly_canonical(archivePath);
-                for (auto it = fs::recursive_directory_iterator(folder_to_zip); it != fs::recursive_directory_iterator(); ++it) {
-                    if (it->is_directory() && fs::weakly_canonical(it->path()) == archiveDir) {
-                        it.disable_recursion_pending();
+                // Only the database: DbPath may be the server's folder, with its config.yaml and its TLS key
+                for (const char* part : { "shards", "scripts" }) {
+                    if (!fs::exists(folder_to_zip / part)) {
                         continue;
                     }
-                    if (it->is_regular_file()) {
-                        fs::path target = snapshot / fs::relative(it->path(), folder_to_zip);
-                        fs::create_directories(target.parent_path());
-                        // The WALs were just cleared by the flush, so they are copied now; the other files are only
-                        // appended to, so recording their size here is enough to copy a consistent state after unlocking
-                        if (it->path().filename() == "WAL") {
-                            fs::copy_file(it->path(), target);
-                        } else {
-                            toCopy.emplace_back(it->path(), it->file_size());
+                    for (auto it = fs::recursive_directory_iterator(folder_to_zip / part); it != fs::recursive_directory_iterator(); ++it) {
+                        if (it->is_directory() && fs::weakly_canonical(it->path()) == archiveDir) {
+                            it.disable_recursion_pending();
+                            continue;
+                        }
+                        if (it->is_regular_file()) {
+                            fs::path target = snapshot / fs::relative(it->path(), folder_to_zip);
+                            fs::create_directories(target.parent_path());
+                            // The WALs were just cleared by the flush, so they are copied now; the other files are only
+                            // appended to, so recording their size here is enough to copy a consistent state after unlocking
+                            if (it->path().filename() == "WAL") {
+                                fs::copy_file(it->path(), target);
+                            } else {
+                                toCopy.emplace_back(it->path(), it->file_size());
+                            }
                         }
                     }
                 }
@@ -298,7 +304,7 @@ namespace Zest {
 
             bool restored = false;
             {
-                std::unique_lock<std::shared_mutex> lock(this->writeMtx);
+                const std::unique_lock<std::shared_mutex> lock = this->lockAlone();
                 this->shardManager.reset();
                 restored = swapShards(dbPath / "shards", staging / "shards", previous);
                 try {

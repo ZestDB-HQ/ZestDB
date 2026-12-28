@@ -1538,3 +1538,68 @@ TEST_CASE_METHOD(ScriptFixture, "setby keeps the TTL when it goes key by key for
     REQUIRE(db->execCmd("g t:1").response == "B");
     REQUIRE(std::stoi(db->execCmd("ttl t:1").response) > 0);
 }
+
+TEST_CASE_METHOD(ScriptFixture, "too many or too large arguments fail the call, not the server", "[scripts][sandbox]") {
+    REQUIRE(load("count", R"lua(
+        zest.register_function("count", function(...) return select("#", ...) end)
+        zest.register_trigger{ name = "t", phase = "before", event = "set", mode = "sw", pattern = "big:", fn = function(key, value) return value end }
+    )lua")
+                .code == ResultType::Code::Success);
+
+    std::string many = "call count";
+    for (int i = 0; i < 1'100'000; i++) {
+        many += " \"\"";
+    }
+    REQUIRE(db->execCmd(many).code == ResultType::Code::ScriptError);
+    REQUIRE(db->execCmd(std::format("call count \"{}\"", std::string(70 << 20, 'x'))).code == ResultType::Code::ScriptLimitExceeded);
+    REQUIRE(db->execCmd(R"(call count "a" "b")").response == "2");
+    REQUIRE(db->execCmd(R"(s big:1 "v")").code == ResultType::Code::Success);
+}
+
+TEST_CASE_METHOD(ScriptFixture, "a script cannot write a key that the WAL would read back as something else", "[scripts]") {
+    REQUIRE(load("raw", R"lua(
+        zest.register_function("raw", function(key) zest.set(key, "v") end)
+        zest.register_function("two", function() zest.set("a b", "v") end)
+        zest.register_function("line", function() zest.set("a\nd", "v") end)
+    )lua")
+                .code == ResultType::Code::Success);
+    for (const char* cmd : { "call two", "call line", "call raw \"\"", "call raw \"a\tb\"" }) {
+        INFO(cmd);
+        const ResultType r = db->execCmd(cmd);
+        REQUIRE(r.code == ResultType::Code::ScriptError);
+        REQUIRE(r.response.find("code 201") != std::string::npos);
+    }
+    REQUIRE(db->execCmd("count").response == "0");
+}
+
+TEST_CASE_METHOD(ScriptFixture, "a script cannot get around the instruction limit", "[scripts][sandbox]") {
+    REQUIRE(load("around", R"lua(
+        zest.register_function("catch", function()
+            while true do pcall(function() while true do end end) end
+        end)
+        zest.register_function("match", function(pattern)
+            return tostring(string.find(string.rep("a", 5000), pattern))
+        end)
+    )lua")
+                .code == ResultType::Code::Success);
+    REQUIRE(db->execCmd("call catch").code == ResultType::Code::ScriptLimitExceeded);
+    REQUIRE(db->execCmd("call match \"a*a*a*a*a*b\"").code == ResultType::Code::ScriptLimitExceeded);
+    REQUIRE(db->execCmd("call match \"^a+$\"").response == "1");
+}
+
+TEST_CASE_METHOD(ScriptFixture, "zest refuses a ttl too large for a date", "[scripts][zest]") {
+    REQUIRE(load("ttl", R"lua(
+        zest.register_function("set", function(ttl) zest.set("k", "new", tonumber(ttl)) end)
+        zest.register_function("expire", function(ttl) return zest.expire("k", tonumber(ttl)) end)
+    )lua")
+                .code == ResultType::Code::Success);
+    REQUIRE(db->set("k", "old").code == ResultType::Code::Success);
+    for (const char* ttl : { "4294967296", "18446744073709551", "9223372036854775807", "0", "-1" }) {
+        INFO(ttl);
+        REQUIRE(db->execCmd(std::format("call set \"{}\"", ttl)).code == ResultType::Code::ScriptError);
+        REQUIRE(db->execCmd(std::format("call expire \"{}\"", ttl)).code == ResultType::Code::ScriptError);
+        REQUIRE(db->get("k").response == "old");
+    }
+    REQUIRE(db->execCmd("call expire \"4294967295\"").response == "true");
+    REQUIRE(db->get("k").response == "old");
+}

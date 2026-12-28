@@ -34,14 +34,14 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | 103 | `MissingValue` | The command needs a value (or `script load` needs the code). |
 | 104 | `MissingPattern` | `delby` needs a mode and a pattern; `count` / `keys` got a mode without a pattern. |
 | 105 | `MissingArguments` | Not enough arguments (`jget`, `getby`, `observe`, `expire`, `scfg`, `restore`, `script`, `call`...). |
-| 106 | `InvalidMode` | `delby` mode is not `re`, `eq`, `sw`, `ct` or `ew`; `observe`: something other than `on set` or `on del` follows the pattern. |
-| 107 | `InvalidRegex` | `getby` / `setby` / `count` / `keys` / `observe`: invalid mode, or regex invalid, too complex or using back-references. |
-| 108 | `InvalidLimit` | `lim` is not followed by a whole number, or (`keys` / `getby`) something other than `lim <n>` or `after <key>` follows the pattern. |
+| 106 | `InvalidMode` | `delby`: the mode is not `re`, `eq`, `sw`, `ct` or `ew`, or the regex is invalid, too complex or uses back-references; `observe`: something other than `on set` or `on del` follows the pattern. |
+| 107 | `InvalidRegex` | `getby` / `setby` / `count` / `keys` / `observe`: invalid mode, or regex invalid, too complex or using back-references. `getby` / `setby` / `delby` / `count` / `keys`: regex too slow. |
+| 108 | `InvalidLimit` | `lim` is not followed by a whole number, or (`keys` / `getby`) something other than `lim <n>` or `after <key>` follows the pattern, or (`delby`) something other than `lim <n>`. |
 | 109 | `InvalidTtl` | The TTL is not a positive integer (`setex`, `expire`, `setexat`, `expireat`, `setnx` with `ex`). |
 | 110 | `MalformedBatch` | A command length in the batch frame does not match its content. |
-| 111 | `PayloadTooLarge` | The request exceeds 1 MiB before authentication or 64 MiB after; the connection is closed. |
+| 111 | `PayloadTooLarge` | The request exceeds 1 MiB before authentication or 64 MiB after; the connection is closed. Inside a batch: the replies before it exceed 64 MiB, so this command was not run; the connection stays open. Or the reply of this `getby`, `keys` or `multi` alone would exceed 64 MiB: nothing was changed, read [page by page](commands.md#reading-page-by-page). |
 | 112 | `InvalidIncrement` | The increment of `incr` / `decr` is not an integer. |
-| 113 | `InvalidValueFormat` | A value (or a `call` argument, or a quoted pointer) is not between double quotes, its closing quote is missing, or something other than `lim <n>` (for `setby`) or `ex <seconds>` (for `setnx`) follows it. |
+| 113 | `InvalidValueFormat` | A value (or a `call` argument, or a quoted pointer) is not between double quotes, its closing quote is missing, or something other than `lim <n>` (for `setby`) or `ex <seconds>` (for `setnx`) follows it. Or the command has more words than it takes (`del a b`): nothing was done. |
 | 114 | `InvalidPointer` | `jget` / `jset` / `jdel`: the JSON Pointer does not start with `/` or has a `~` not followed by `0` or `1`, or `jdel` was given the whole document. |
 
 ## 2xx - Key or value
@@ -49,10 +49,10 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | Code | Name | Meaning |
 | ---: | --- | --- |
 | 200 | `KeyNotFound` | The key does not exist, was deleted or has expired. |
-| 201 | `InvalidKey` | The key is longer than `MaxKeySize`. |
+| 201 | `InvalidKey` | The key is longer than `MaxKeySize`, or a script gave an empty key or one with a space, a tab or a line break. |
 | 202 | `InvalidValue` | The value is longer than `MaxValueSize`. |
 | 203 | `EmptyValue` | The value is empty. |
-| 204 | `JsonOnly` | `jsonOnly` is enabled, or the command is `jset`, and the value is not valid JSON. |
+| 204 | `JsonOnly` | `jsonOnly` is enabled, or the command is `jset`, and the value is not valid JSON. `jset` also refuses a value that starts with a byte order mark. |
 | 205 | `NotAnInteger` | `incr` / `decr`: the stored value is not a 64-bit integer; it is left unchanged. |
 | 206 | `IntegerOverflow` | `incr` / `decr`: the result would leave the 64-bit integer range; the value is left unchanged. |
 | 207 | `KeyExists` | `setnx`: the key already exists; its value is left unchanged. `check … absent`: the key exists. |
@@ -74,7 +74,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | 304 | `RateLimited` | The user's `rateLimit` or `bandwidthLimit` is exceeded: the command was not run. Retry later (see [rate limits](configuration.md#rate-limits)). |
 | 305 | `UserExists` | `user add`: a user of that name already exists. |
 | 306 | `UserNotFound` | `user passwd`, `role`, `prefix` or `del`: no user of that name. |
-| 307 | `InvalidUserName` | `user add`: the name is empty, longer than 64 characters, or holds a `.`, a space, a quote or a backslash. |
+| 307 | `InvalidUserName` | `user add`: the name is empty, longer than 64 characters, or holds a `.`, a space, a quote, a backslash or a non-ASCII character. `user del` / `user prefix`: more words than they take. |
 | 308 | `InvalidRole` | The role is not `read`, `write`, `admin` or `replica`, or it is `admin` or `replica` for a user that has a `keyPrefix`. |
 | 309 | `LastAdmin` | `user del` or `user role` would leave no admin. |
 | 310 | `ReplicaNotAllowed` | `replicate`: the replica's address does not match `allowedReplicas`. |
@@ -97,7 +97,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | ---: | --- | --- |
 | 500 | `InternalError` | The command raised an unexpected exception. |
 | 501 | `ReadFailed` | The value could not be read from its data segment, failed its checksum (corrupted on disk) or could not be decompressed. |
-| 502 | `WriteFailed` | The value could not be written to a data segment (for a `multi`, nothing was applied), or a script file could not be written or removed. |
+| 502 | `WriteFailed` | The value could not be written to a data segment (for a `multi`, nothing was applied; for a `setby`, `affectedRows` counts the keys that were written), or a script file could not be written or removed. Or `config.yaml` could not be written: a `user` command then changes nothing, and a `scfg` setting applies until the next restart. |
 | 503 | `WalWriteFailed` | The write was applied but could not be logged in the WAL. For `getdel` / `getset`, `response` still holds the previous value. |
 | 504 | `ArchiveFailed` | `save` could not create the archive (or an archive or a restore is already in progress). |
 | 505 | `RestoreFailed` | `restore` could not extract or swap the files, or an archive or a restore is already in progress. The database keeps its previous data. |

@@ -110,18 +110,17 @@ TEST_CASE_METHOD(ShardFixture, "Shard getBy with pattern", "[shard]") {
     REQUIRE(result.affectedRows == 2);
 }
 
-TEST_CASE_METHOD(ShardFixture, "Shard getBy with limit", "[shard]") {
+TEST_CASE_METHOD(ShardFixture, "Shard getBy stops once the reply is too large", "[shard]") {
     Shard shard(settings, 0);
     shard.set("a1", "v1");
     shard.set("a2", "v2");
-    shard.set("a3", "v3");
+    const std::string rows = R"({"a1":"v1"},{"a2":"v2"})";
+    std::atomic<size_t> replySize = MAX_REPLY_SIZE - rows.size();
     ValidationRule vr;
-    std::atomic<unsigned int> counter(0);
-    vr.func = [](std::string_view) { return true; };
-    vr.limit = 2;
-    vr.globalMatchCount = &counter;
-    auto result = shard.getBy(vr);
-    REQUIRE(result.affectedRows == 2);
+    vr.replySize = &replySize;
+    REQUIRE(shard.getBy(vr).response == "[" + rows + "]");
+    replySize = MAX_REPLY_SIZE - rows.size() + 1;
+    REQUIRE(shard.getBy(vr).code == ResultType::Code::PayloadTooLarge);
 }
 
 TEST_CASE_METHOD(ShardFixture, "Shard setBy updates matching keys", "[shard]") {

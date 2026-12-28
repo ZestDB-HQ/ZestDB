@@ -122,7 +122,8 @@ namespace Zest {
     private:
         friend class ObserverHub;
 
-        /// Reads the 4-byte length of the next request (or closes the session while draining).
+        /// Reads the 4-byte length of the next request (or closes the session while draining). Waits first until the client
+        /// has read enough of the earlier replies (MAX_UNSENT).
         void do_read_size();
         /// Reads a request of `size` bytes, runs each of its commands, syncs the WAL once, then sends all the replies.
         void do_read_command(uint32_t size);
@@ -156,6 +157,20 @@ namespace Zest {
 
         /// Pushes the inactivity deadline back (AuthTimeout before authentication, IdleTimeout after).
         void touch();
+
+        /// `condition`, the completion condition of a transfer, which also calls touch() at each piece while more are left:
+        /// a client that still sends or receives is not idle. Not before authentication, as AuthTimeout covers the whole
+        /// request, nor once the session must end.
+        auto touching(auto condition) {
+            return [this, condition](const std::error_code& ec, std::size_t done) mutable {
+                const std::size_t next = condition(ec, done);
+                if (done > 0 && (next > 0 || this->write_queue_.size() > 1) && this->authenticated_ && !this->draining_) {
+                    this->touch();
+                }
+                return next;
+            };
+        }
+
         /// Closes the session once the deadline passes; re-arms itself when touch() moved the deadline.
         void watch_deadline();
         /// Queues a reply and starts writing if no write is in progress (asio allows one write at a time per stream).
@@ -169,9 +184,9 @@ namespace Zest {
 
         static constexpr uint32_t MAX_UNAUTHENTICATED_PAYLOAD_SIZE = 1024 * 1024;
         static constexpr uint32_t MAX_PAYLOAD_SIZE = 64 * 1024 * 1024;
-        // shortcut: bounded in events, not bytes; with values near SegSize a frame can reach several hundred MB
-        static constexpr size_t MAX_EVENTS_PER_FRAME = 1024;
-        static constexpr size_t MAX_UNSENT = size_t{ 16 } * 1024 * 1024; // bytes waiting for a slow observer
+        static constexpr size_t MAX_EVENTS_PER_FRAME = 1024;             // fewer once they take 16 MiB, see ReplicationLog::since()
+        static constexpr size_t MAX_UNSENT = size_t{ 16 } * 1024 * 1024; // bytes waiting for a client that does not read them
+        static constexpr uint64_t MAX_REFUSALS = 1'000'000;              // replies to commands not run, before closing the connection
         static constexpr std::chrono::seconds HEARTBEAT_INTERVAL{ 1 };
         static constexpr size_t SNAPSHOT_CHUNK = size_t{ 1024 } * 1024;
 
@@ -216,7 +231,8 @@ namespace Zest {
         size_t unsent_ = 0;              // bytes of write_queue_
         bool closing_ = false;           // close once the queue is written
         bool waitingForRequest_ = false; // idle: waiting for the length of the next request
-        bool draining_ = false;          // the server is stopping
+        bool paused_ = false;            // no request is read until the queue gets shorter
+        bool draining_ = false;          // the server is stopping, or the user was revoked
     };
 
     /// The TCP server of `DBPort`. It runs one io_context per CPU core, each on its own thread; every new connection is

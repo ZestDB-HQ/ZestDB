@@ -55,7 +55,8 @@ namespace Zest {
     public:
         /// Opens (or creates) the INDEX file, loads it into memory, then compacts it.
         /// @param isStored  tells whether the value of an entry is in its segment: the records that point to a missing one are ignored.
-        IndexManager(Settings& set, const std::function<bool(const IndexEntry&)>& isStored = {});
+        /// @param syncLog   syncs the WAL, called before the file is written without a push() (see `pending`). False if it failed.
+        IndexManager(Settings& set, const std::function<bool(const IndexEntry&)>& isStored = {}, std::function<bool()> syncLog = {});
         ~IndexManager();
 
         /// Location of `key`, or an entry with `INVALID_SEGMENT_ID` if the key does not exist or has expired.
@@ -76,23 +77,30 @@ namespace Zest {
         /// Number of live keys that match `rule`, whatever its limit.
         size_t count(const ValidationRule& rule = {});
 
-        /// The first `rule.limit` live keys that match `rule`, in order.
+        /// The first `rule.limit` live keys that match `rule`, in order, or fewer if they do not fit in the reply.
         std::vector<std::string> keys(const ValidationRule& rule = {});
 
-        /// Calls `visit` with the live entries in key order, a page at a time. The index is only locked while a page is read,
-        /// so a key that changes meanwhile comes with its old location or the new one.
-        void forEachPage(const std::function<void(std::vector<IndexEntry>&)>& visit);
+        /// Calls `visit` with the live entries that match `rule`, whatever its limit, in key order and a page at a time, until it
+        /// returns false. The index is only locked while a page is read, so a key that changes meanwhile comes with its old
+        /// location or the new one.
+        void forEachPage(const std::function<bool(std::vector<IndexEntry>&)>& visit, ValidationRule rule = {});
 
         /// Rewrites the INDEX file with one record per live key, through `INDEX.tmp` and a rename, and drops expired keys from memory.
         /// The other calls go on meanwhile: what they change is added to the new file before the rename.
         /// @param syncValues  called before the new file is synced, with the segments it points to: their values must be on disk first.
+        /// @param settleWAL   called before the rename: syncs the WAL, and stops the writes as long as the lock it returns lives.
+        ///                    An empty lock if the sync failed.
         /// @return these segments, or nothing if the new file could not be written: the current one is then kept.
-        std::optional<std::unordered_set<uint32_t>> compact(const std::function<bool(const std::unordered_set<uint32_t>&)>& syncValues = {});
+        std::optional<std::unordered_set<uint32_t>> compact(const std::function<bool(const std::unordered_set<uint32_t>&)>& syncValues = {}, const std::function<std::unique_lock<std::mutex>()>& settleWAL = {});
 
         /// push(), then sync(). @return false if either failed.
         bool flush();
-        /// Writes the buffered records to the INDEX file, without waiting for the disk. @return false if the write failed.
+        /// Writes the pending records to the INDEX file, without waiting for the disk. The caller has synced the WAL and stops the
+        /// writes meanwhile. @return false if the write failed.
         bool push();
+        /// Bytes of the records that wait for a push(). From MAX_PENDING on, the next change writes them itself.
+        size_t pendingSize();
+        static constexpr size_t MAX_PENDING = 1048576;
         /// fsyncs the INDEX file, for the records pushed since the last sync. The other calls go on meanwhile.
         /// @return false if the sync failed.
         bool sync();
@@ -123,7 +131,10 @@ namespace Zest {
 
         KeyTree memoryTree;
 
-        bool canPush = false;                 // records were appended since the last push()
+        /// The records that are not in the file yet. The file must never be ahead of the WAL on disk: after a power cut, the
+        /// replay would apply an old record, such as an `expireat`, to a newer value that the WAL has lost.
+        std::string pending;
+        std::function<bool()> syncWAL;
         bool canSync = false;                 // records were pushed since the last fsync
         std::atomic<uint64_t> liveSize = 0;   // sum of the sizes in memoryTree, changed under `mtx`
         std::atomic<uint64_t> treeMemory = 0; // memoryTree.memory(), changed under `mtx`
@@ -145,8 +156,11 @@ namespace Zest {
         /// Sets `liveSize` and `treeMemory` from memoryTree; the caller holds `mtx`.
         void recomputeSizes();
 
-        /// Appends a record to the INDEX file; the caller holds `mtx`.
+        /// Adds a record to `pending`; the caller holds `mtx`.
         void append(const IndexEntry& entry);
+
+        /// Moves `pending` to the file; the caller holds `mtx`. After a failure, the next call writes all of it again.
+        bool writePending();
 
         /// Calls `visit(key, location)` in order for each live key that matches `rule`, until it returns false; the caller holds `mtx`.
         template <typename Visitor>

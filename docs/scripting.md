@@ -57,13 +57,13 @@ While a file is being loaded, it may only call `register_function` and `register
 | `zest.register_function(name, fn)` | Registers `fn` for `call name ...`. The arguments arrive as strings. The first return value becomes the response, converted with `tostring`; `nil` or no value gives an empty response. |
 | `zest.register_trigger{ name, phase, event, mode, pattern, fn }` | `phase`: `"before"` or `"after"`. `event`: `"set"` or `"del"`. `mode` and `pattern` go together and are optional; without them the trigger applies to every key. |
 | `zest.get(key)` | The value, or `nil` |
-| `zest.set(key, value [, ttl])` | Nothing; `ttl` is a positive number of seconds |
+| `zest.set(key, value [, ttl])` | Nothing; `ttl` is a number of seconds, from 1 to 4294967295 |
 | `zest.del(key)` | `true` if the key existed |
 | `zest.exists(key)` | `true` / `false` |
 | `zest.ttl(key)` | Seconds left, `-1` without a TTL, `-2` if the key does not exist |
-| `zest.expire(key, seconds)` / `zest.persist(key)` | `true` if the key exists |
+| `zest.expire(key, seconds)` / `zest.persist(key)` | `true` if the key exists; `seconds` as the `ttl` of `zest.set` |
 | `zest.incr(key [, n])` | The new value (a missing key counts as 0) |
-| `zest.setnx(key, value [, ttl])` | `true` if the key was created; `ttl` is a positive number of seconds |
+| `zest.setnx(key, value [, ttl])` | `true` if the key was created; `ttl` as in `zest.set` |
 | `zest.cas(key, expected, value)` | `true` if the value was replaced |
 | `zest.delif(key, expected)` | `true` if the key held `expected` and was deleted |
 | `zest.jget(key, pointer)` | The JSON text at a [JSON Pointer](commands.md#json-fields), or `nil` if the key or the field does not exist |
@@ -77,6 +77,8 @@ While a file is being loaded, it may only call `register_function` and `register
 | `zest.call(name, ...)` | Runs the function `name`, which another script may have registered, as `call name ...` does: the arguments are converted with `tostring`, and the result is the response, a string (`""` for `nil`). An unknown function fails with code `602`. Calls nested more than 16 levels stop with `604`. |
 | `zest.caller()` | The client that sent the command, as `{ user = "bob", role = "write" }`, or `nil` for a write the server makes on its own. Commands typed in the server's REPL come from `{ user = "ZestLocalAdmin", role = "admin" }`. It cannot be called while loading. |
 | `zest.log(message [, level])` / `print(...)` | Writes to the server log. The `level` is `debug`, `info` (default), `warning` or `error`; `print` logs at info. |
+
+A key may not be empty nor hold a space, a tab or a line break (code `201`).
 
 `mode` and `pattern` take the same modes as `getby`: `eq`, `sw`, `ct`, `ew` or `re`.
 
@@ -115,7 +117,7 @@ Some behaviours to know:
 
 - **When several triggers match a write**, they run in the order they were registered. Each `before` trigger receives the value returned by the previous one.
 - **The value a `before` trigger returns is checked again** like any value: it must not be empty, must fit in `MaxValueSize`, and must be valid JSON when `jsonOnly` is enabled.
-- **`setby` / `delby` write and log each key on its own while a trigger is loaded**, which is slower than one operation for all of them. They also do so once a replica or an observer has connected, and for a user limited to a key prefix.
+- **`setby` / `delby` write and log each key on its own while a trigger is loaded**, which is slower than one operation for all of them. They also do so once a replica or an observer has connected, for a user limited to a key prefix, and with a `lim`.
 - **A trigger without `mode` and `pattern`** runs Lua on every write of its event.
 - **Each write made by a trigger is logged in the WAL** as its own effect. When the WAL is replayed after a crash, the triggers are not run again.
 - **An `after` trigger cannot undo the write.** If it fails, the command returns its error, but the write stays.
@@ -124,11 +126,11 @@ Some behaviours to know:
 
 ## Limits and sandbox
 
-- **What scripts can use:** `string` (without `string.dump`), `table`, `math` and `utf8`, plus the base functions. They have no `io`, `os`, `package`, `require`, `debug`, `dofile`, `loadfile` or `collectgarbage`. `load` only accepts text, never bytecode.
+- **What scripts can use:** `string` (without `string.dump`), `table`, `math` and `utf8`, plus the base functions. They have no `io`, `os`, `package`, `require`, `debug`, `coroutine`, `dofile`, `loadfile` or `collectgarbage`. `load` only accepts text, never bytecode.
 - **No clock:** to measure time, use a key's TTL, as [`rate_limit.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/rate_limit.lua) does.
-- **Instructions:** each command may run about 20 million Lua instructions, shared by every function and trigger it runs, `zest.call` included.
-- **Memory:** each server thread's Lua state may use 64 MB.
-- **What happens past a limit:** the script stops with code `604`.
+- **Instructions:** each command may run about 20 million Lua instructions, shared by every function and trigger it runs, `zest.call` included. The steps of a pattern search (`string.find`, `string.match`, `string.gmatch`, `string.gsub`) count too.
+- **Memory:** each server thread's Lua state may use 64 MB, the arguments of a `call` and the value given to a trigger included.
+- **What happens past a limit:** the script stops with code `604`, and `pcall` cannot go past the instruction limit. A `call` with about a million arguments or more fails with code `600`.
 - **Global variables** are neither shared between server threads nor kept after a reload. Keep any state in the database.
 - **A user limited to a [key prefix](configuration.md#limiting-a-user-to-a-key-prefix) keeps this limit** in the functions it calls: another key raises an error with code `301`. Triggers are not limited.
 - **A procedure is not a transaction.** Each `zest.*` call is atomic on its own key, but another client can see the state between two calls, and an error or a crash leaves the writes already done. Group the writes that go together in one [`zest.multi`](#transactions).

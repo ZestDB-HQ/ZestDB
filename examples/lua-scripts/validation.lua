@@ -5,7 +5,8 @@
 -- write (code 603 TriggerRejected, nothing is written).
 -- A before-del trigger receives (key) and can only accept or reject.
 --
--- They run for s, setex, setnx, cas, setby and for zest.set from other scripts.
+-- They run for every command that writes a value (s, setex, setnx, cas, getset, jset,
+-- setby, multi...), and for the same calls from other scripts, such as zest.set.
 -- incr / decr only run "after" triggers: their value is computed under the shard lock.
 
 local function trim(s)

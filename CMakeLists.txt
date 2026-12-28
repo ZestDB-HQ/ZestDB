@@ -112,6 +112,16 @@ target_include_directories(asio SYSTEM INTERFACE ${ASIO_INCLUDE_DIR})
 # Lua ships no CMake: build the library from its sources, without the lua/luac programs
 file(GLOB LUA_SOURCES ${lua_SOURCE_DIR}/src/*.c)
 list(REMOVE_ITEM LUA_SOURCES ${lua_SOURCE_DIR}/src/lua.c ${lua_SOURCE_DIR}/src/luac.c)
+# A Lua pattern can take minutes inside a single string.find, where the instruction hook does not run: its steps are counted too
+file(READ ${lua_SOURCE_DIR}/src/lstrlib.c LSTRLIB)
+string(REPLACE "#include \"lualib.h\"" "#include \"lualib.h\"\nvoid zest_count_match(lua_State *L);" LSTRLIB_COUNTED "${LSTRLIB}")
+string(REPLACE "if (l_unlikely(ms->matchdepth-- == 0))" "zest_count_match(ms->L);\n  if (l_unlikely(ms->matchdepth-- == 0))" LSTRLIB_COUNTED "${LSTRLIB_COUNTED}")
+if(NOT LSTRLIB_COUNTED MATCHES "zest_count_match\\(ms->L\\)")
+    message(FATAL_ERROR "lstrlib.c changed: count the steps of match() another way")
+endif()
+file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/lua/lstrlib.c CONTENT "${LSTRLIB_COUNTED}" @ONLY)
+list(REMOVE_ITEM LUA_SOURCES ${lua_SOURCE_DIR}/src/lstrlib.c)
+list(APPEND LUA_SOURCES ${CMAKE_BINARY_DIR}/lua/lstrlib.c)
 # Built as C++ so a Lua error is a C++ exception that unwinds our frames (destructors run) instead of a longjmp over them
 set_source_files_properties(${LUA_SOURCES} PROPERTIES LANGUAGE CXX)
 add_library(lua STATIC ${LUA_SOURCES})

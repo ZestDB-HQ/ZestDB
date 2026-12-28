@@ -68,8 +68,9 @@ namespace Zest {
 
     } // namespace
 
-    IndexManager::IndexManager(Settings& set, const std::function<bool(const IndexEntry&)>& isStored)
-        : settings(set) {
+    IndexManager::IndexManager(Settings& set, const std::function<bool(const IndexEntry&)>& isStored, std::function<bool()> syncLog)
+        : settings(set),
+          syncWAL(std::move(syncLog)) {
         ZestLog(LogLevel::Info, "Opening INDEX file...");
         this->indexPath = set.IndexPath;
 
@@ -87,6 +88,7 @@ namespace Zest {
     }
 
     IndexManager::~IndexManager() {
+        this->push();
         if (this->index.is_open()) {
             this->index.close();
         }
@@ -108,9 +110,7 @@ namespace Zest {
         this->index.clear();
 
         if (data.empty()) {
-            this->index.seekp(0, std::ios::end);
-            this->index.write(INDEX_MAGIC.data(), static_cast<std::streamsize>(INDEX_MAGIC.size()));
-            this->canPush = true;
+            this->pending = INDEX_MAGIC;
         } else {
             if (!data.starts_with(INDEX_MAGIC)) {
                 ZestLog(LogLevel::Warning, std::format("IndexManager - {} has a damaged file header, reading its records anyway", this->indexPath.string()));
@@ -170,13 +170,26 @@ namespace Zest {
     }
 
     void IndexManager::append(const IndexEntry& entry) {
-        this->index.clear();
+        // The WAL already has the records of the pending changes, but not the one of this change
+        if (this->pending.size() >= MAX_PENDING && (!this->syncWAL || this->syncWAL())) {
+            this->writePending();
+        }
         const std::string record = encodeRecord(entry);
-        this->index.write(record.data(), static_cast<std::streamsize>(record.size()));
-        this->canPush = true;
+        this->pending += record;
         if (this->changes) {
             this->changes->records += record;
         }
+    }
+
+    bool IndexManager::writePending() {
+        this->index.clear();
+        this->index.write(this->pending.data(), static_cast<std::streamsize>(this->pending.size()));
+        if (!this->index.flush().good()) {
+            return false;
+        }
+        this->pending = std::string();
+        this->canSync = true;
+        return true;
     }
 
     template <typename Visitor>
@@ -293,23 +306,27 @@ namespace Zest {
             return res;
         }
         std::unique_lock<std::mutex> lock(this->mtx);
+        size_t size = 0;
         this->forEachMatching(rule, [&](std::string_view key, const Location&) {
             res.emplace_back(key);
-            return res.size() < rule.limit;
+            size += key.size() + 3; // its quotes and its comma
+            // By blocks: every shard changes the same counter
+            return res.size() < rule.limit && (size < 4096 || rule.fitsInReply(std::exchange(size, 0)));
         });
         return res;
     }
 
-    void IndexManager::forEachPage(const std::function<void(std::vector<IndexEntry>&)>& visit) {
-        ValidationRule rule;
+    void IndexManager::forEachPage(const std::function<bool(std::vector<IndexEntry>&)>& visit, ValidationRule rule) {
         rule.limit = PAGE_KEYS;
         for (std::vector<IndexEntry> page = this->findMatching(rule); !page.empty(); page = this->findMatching(rule)) {
             rule.startAfter(page.back().key);
-            visit(page);
+            if (!visit(page)) {
+                return;
+            }
         }
     }
 
-    std::optional<std::unordered_set<uint32_t>> IndexManager::compact(const std::function<bool(const std::unordered_set<uint32_t>&)>& syncValues) {
+    std::optional<std::unordered_set<uint32_t>> IndexManager::compact(const std::function<bool(const std::unordered_set<uint32_t>&)>& syncValues, const std::function<std::unique_lock<std::mutex>()>& settleWAL) {
         ZestLog(LogLevel::Debug, "Starting index compaction...");
         {
             std::scoped_lock lock(this->fileMtx, this->mtx);
@@ -326,6 +343,7 @@ namespace Zest {
                 tmp.write(record.data(), static_cast<std::streamsize>(record.size()));
                 used.insert(entry.segmentId);
             }
+            return true;
         });
         bool written = tmp.good() && (!syncValues || syncValues(used)) && flush_and_fsync(tmp, tmpPath);
 
@@ -343,6 +361,14 @@ namespace Zest {
             written = flush_and_fsync(tmp, tmpPath);
             lock.lock();
         }
+        // The new file also holds changes whose WAL record may not be on disk yet, see `pending`
+        std::unique_lock<std::mutex> noWrites;
+        if (written && settleWAL) {
+            lock.unlock();
+            noWrites = settleWAL();
+            written = noWrites.owns_lock();
+            lock.lock();
+        }
         const std::string added = std::exchange(this->changes, std::nullopt).value_or(Changes{}).records;
         if (written) {
             tmp.write(added.data(), static_cast<std::streamsize>(added.size()));
@@ -352,7 +378,7 @@ namespace Zest {
 
         std::error_code ec;
         if (!written) {
-            ZestLog(LogLevel::Error, "Compact failed: could not write INDEX.tmp, keeping the current INDEX");
+            ZestLog(LogLevel::Error, "Compact failed: could not write INDEX.tmp or the WAL, keeping the current INDEX");
             std::filesystem::remove(tmpPath, ec);
             return std::nullopt;
         }
@@ -366,7 +392,7 @@ namespace Zest {
             return std::nullopt;
         }
 
-        this->canPush = false;
+        this->pending = std::string(); // the new file has them
         this->canSync = !added.empty();
         std::vector<std::string> expired;
         this->memoryTree.scan("", [&expired, now = nowMs()](std::string_view key, const Location& loc) {
@@ -390,19 +416,19 @@ namespace Zest {
 
     bool IndexManager::push() {
         std::lock_guard<std::mutex> lock(this->mtx);
-        if (!this->canPush) {
-            return true;
-        }
-        if (!this->index.flush().good()) {
+        if (!this->pending.empty() && !this->writePending()) {
             ZestLog(LogLevel::Error, std::format("IndexManager::push - cannot write to {}", this->indexPath.string()));
             return false;
         }
-        this->canPush = false;
-        this->canSync = true;
         if (this->changes) {
             this->changes->pushed = this->changes->records.size();
         }
         return true;
+    }
+
+    size_t IndexManager::pendingSize() {
+        std::lock_guard<std::mutex> lock(this->mtx);
+        return this->pending.size();
     }
 
     bool IndexManager::sync() {

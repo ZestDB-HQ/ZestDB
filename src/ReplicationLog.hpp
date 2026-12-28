@@ -17,7 +17,7 @@ namespace Zest {
         std::string cmd;
     };
 
-    /// The last `capacity` writes, shared by every replica sender and observer, which each keep their own cursor.
+    /// The last `capacity` writes, or fewer past MAX_BYTES, shared by every replica sender and observer, which each keep their own cursor.
     ///
     /// Inactive (and free) until a replica or an observer needs it. Once active, every WAL record is kept here too, in sequence
     /// order: the caller holds lock() from the numbering of the record to push().
@@ -39,10 +39,10 @@ namespace Zest {
             return this->mtx;
         }
 
-        /// Keeps one event, dropping the oldest beyond the capacity; the caller holds lock().
+        /// Keeps one event, dropping the oldest beyond the capacity or MAX_BYTES; the caller holds lock().
         void push(uint64_t seq, std::string cmd);
 
-        /// Up to `max` events from sequence `from` on, appended to `out`.
+        /// Up to `max` events from sequence `from` on, appended to `out`. Fewer once they take MAX_BATCH_BYTES.
         /// @return false if the log cannot serve `from`: older events were dropped or never kept, or `from` is past the
         ///         last numbered write. The replica then needs a full sync.
         bool since(uint64_t from, std::vector<ReplicationEvent>& out, size_t max);
@@ -59,7 +59,11 @@ namespace Zest {
         void notify();
 
     private:
+        static constexpr size_t MAX_BYTES = size_t{ 256 } * 1024 * 1024;
+        static constexpr size_t MAX_BATCH_BYTES = size_t{ 16 } * 1024 * 1024; // copied under the lock, for each reader
+
         const size_t capacity;
+        size_t bytes = 0; // of the commands in `events`
         std::atomic<bool> isActive{ false };
         std::mutex mtx;
         std::deque<ReplicationEvent> events; // in sequence order; seqs may skip a number taken by a failed WAL write

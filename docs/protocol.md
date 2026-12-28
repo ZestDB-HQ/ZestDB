@@ -5,9 +5,9 @@ Clients talk to the TCP server (`DBPort`, default `7321`) using a length-prefixe
 ## Server
 
 - Custom asynchronous TCP server built on Asio, listening on IPv6 and IPv4 (IPv4 only where IPv6 is disabled), with one `io_context` per CPU core: each session stays on one thread, so requests are never handed between threads. Batched commands are acknowledged after a single WAL write (group commit).
-- Optional TLS/SSL (`useSSL`), for both the TCP server and the HTTP stats server.
-- Configurable IP allow-listing using a regular expression (`NetworkValidation`), applied to both servers.
-- Connection limits: `MaxConnections` simultaneous sessions, `AuthTimeout` to finish the TLS handshake and authenticate, `IdleTimeout` for authenticated sessions.
+- Optional TLS (`useSSL`), version 1.2 or later, for both the TCP server and the HTTP stats server.
+- Configurable IP allow-listing using a regular expression (`NetworkValidation`), applied to both servers. A refused TCP client gets the plain text `unauthorized`, not a JSON response, and the connection is closed.
+- Connection limits: `MaxConnections` simultaneous sessions (past it, a new connection is closed without a reply), `AuthTimeout` to finish the TLS handshake and authenticate, `IdleTimeout` for authenticated sessions.
 - Optional per-user rate limits (commands per second, request bytes per second); a refused command is answered with code `304` (see [rate limits](configuration.md#rate-limits)).
 
 ## Frame format
@@ -33,13 +33,18 @@ Authorization: <username>.<sha256(username+password)>
 ```
 The server replies with `{"code":0,...}` on success; on failure it replies with code `300` and closes the connection. Any other command sent before authentication gets the same answer: code `300`, then the connection is closed. With no user in `config.yaml`, no client can authenticate. Each user has a role, checked on every command (see [users and roles](configuration.md#users-and-roles)). Deleting a user, or changing its password or its key prefix (`user del`, `user passwd`, `user prefix`, or a `reload`), closes its open connections: an idle one at once, a busy one after its current command. If the user is gone or its password changed, the rest of the batch is answered with code `302`.
 
-A user is locked out for 60 seconds after 5 failed authentications in a row from the same address. The lock only holds for that user from that address: someone who knows a user name cannot lock its owner out, unless they share an address.
+A user is locked out for 60 seconds after 5 failed authentications in a row from the same address. The lock only holds for that user from that address: someone who knows a user name cannot lock its owner out, unless they share an address. Failures for a user name that does not exist are not counted.
 
 - IPv6 addresses are counted by `/64` network, since a client can usually take any address of its own.
 - Behind a proxy or a NAT (ngrok, some Docker setups), every client comes from the same address, so they share the lock.
 - An attacker with many addresses gets 5 attempts a minute from each: use long random passwords, and restrict the addresses with `NetworkValidation` where you can.
 
 Without `useSSL` the token travels in clear and a captured token can be replayed, so enable SSL outside a trusted network.
+
+## Size of the replies
+
+- **A client that sends several requests ahead must read the replies meanwhile.** Past 16 MiB of replies waiting to be read, the server stops reading its requests until it catches up. If it reads nothing, the connection ends with `IdleTimeout`.
+- **The replies of one request stop at about 64 MiB.** The commands that follow are not run, and each is answered with code `111`. The connection stays open, unless a million commands are refused this way. A `getby`, a `keys` or a `multi` whose own reply would be larger gets this code too, and changes nothing: [read page by page](commands.md#reading-page-by-page).
 
 ## Replication handshake
 
@@ -65,11 +70,11 @@ In `stream` mode, the primary pushes frames on the link, right after the handsha
 N bytes      events, each a 4-byte length followed by `<seq> <command>`
 ```
 
-- The events come in sequence order, from `fromSeq` on, up to 1024 per frame. The sequence numbers may skip a number, taken by a write whose WAL append failed.
+- The events come in sequence order, from `fromSeq` on, up to 1024 or about 16 MiB per frame. The sequence numbers may skip a number, taken by a write whose WAL append failed.
 - The commands are the WAL records: the effect of each write (`s`, `setexat`, `expireat`, `persist`, `d`), with one record per key for `setby` / `delby`, and a single one for a `multi`: the word `multi`, then one effect per line. A replica older than this command logs an error and misses those writes: upgrade the replicas before the primary.
 - An empty frame (length `0`) is a heartbeat, sent every second when there is nothing else: a replica that gets nothing for a few seconds can take the link as dead.
 - An event is sent once it is in the primary's WAL buffer, possibly before the batch's WAL sync. If the primary crashes in between, the replica may hold a write the primary lost; the primary's next run has a new `historyId`, so the replica then gets a full sync.
-- A replica that falls more than `historySize` writes behind is disconnected; at its next handshake it gets `fullsync`.
+- A replica that falls more than `historySize` writes (or 256 MB of them) behind is disconnected; at its next handshake it gets `fullsync`.
 
 ## Full sync
 
@@ -97,7 +102,7 @@ After a successful `observe` (see [observing keys](commands.md#observing-keys)),
 - `value` is always a string, even when it holds JSON (unlike the response of `get`). Bytes that are not valid UTF-8 are replaced, as in every response.
 - An empty line is a heartbeat, sent every second when there is nothing else: a client that gets nothing for a few seconds can take the link as dead.
 - The idle timeout no longer applies. The client sends nothing more: any request, even a second `observe`, closes the link. In the same batch, a second `observe` gets code `301`.
-- The server closes the link when events would be missing: the client has more than 16 MiB of events to read, the server itself fell more than `historySize` writes behind, or a `restore` (on a replica, a full sync) replaced the data. It closes it too when the user is deleted, or its password or key prefix changes, and on a `clients kill`.
+- The server closes the link when events would be missing: the client has more than 16 MiB of events to read, the server itself fell more than `historySize` writes (or 256 MB of them) behind, or a `restore` (on a replica, a full sync) replaced the data. It closes it too when the user is deleted, or its password or key prefix changes, and on a `clients kill`.
 - Under load, events are sent in groups, every 5 ms. As for replication, an event may be sent just before its write is synced to disk.
 
 ## Response format

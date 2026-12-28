@@ -116,7 +116,7 @@ namespace Zest {
             }
         };
         perOperation("zestdb_requests_total", "counter", "Requests handled, per shard and operation.", [](const Stats& s) { return s.nbRequests.load(); });
-        perOperation("zestdb_cache_misses_total", "counter", "Requests whose value was not in the cache and was read from disk.", [](const Stats& s) { return s.nbCacheMisses.load(); });
+        perOperation("zestdb_cache_misses_total", "counter", "get requests whose value was not in the cache, missing keys included.", [](const Stats& s) { return s.nbCacheMisses.load(); });
         perOperation("zestdb_request_latency_avg_seconds", "gauge", "Mean request latency since startup (avgLatencyMs of the JSON stats, in seconds).", [](const Stats& s) { return s.avgLatency() / 1000.0; });
         perOperation("zestdb_cache_miss_ratio", "gauge", "Share of requests that missed the cache since startup (avgCacheMissPercent of the JSON stats, from 0 to 1).", [](const Stats& s) { return s.avgCacheMissPercent() / 100.0; });
 

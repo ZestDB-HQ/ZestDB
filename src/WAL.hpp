@@ -29,6 +29,8 @@ namespace Zest {
     public:
         /// Opens (or creates) the WAL file in append mode.
         WAL(Settings& set, std::filesystem::path walPath);
+        /// Writes the records left, without an fsync.
+        ~WAL();
 
         /// Moves the file to `target` and goes on with an empty one, if it holds records. The moved records are as safe as after
         /// a sync(). @return false if they could not be synced or moved: they are then still in the current file.
@@ -66,10 +68,14 @@ namespace Zest {
         std::mutex mtx;
         bool hasRecords = false;         // the file holds records
         std::atomic<bool> dirty = false; // records were appended since the last sync
-        std::string record;              // the one being appended, kept to reuse its memory
+        std::string pending;             // the records not in the file yet, kept there until a write succeeds
+        std::uintmax_t writtenSize = 0;  // size of the file up to its last whole record
+        bool torn = false;               // a write failed (full disk): the file may end with a part of `pending`
 
-        /// Opens the file, and writes its header if it is new.
+        /// Opens the file, emptied if it has no whole header.
         void open();
+        /// Moves `pending` to the file. After a failure, the next call first cuts what the failed one left.
+        bool writePending();
         /// sync(), for a caller that holds `mtx`.
         bool syncLocked();
     };

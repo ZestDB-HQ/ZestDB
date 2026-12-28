@@ -312,7 +312,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "1 - sum by (node) (rate(zestdb_cache_misses_total[5m])) / sum by (node) (rate(zestdb_requests_total{op=~\"get|getby\"}[5m]))",
+          "expr": "1 - sum by (node) (rate(zestdb_cache_misses_total[5m])) / sum by (node) (rate(zestdb_requests_total{op=\"get\"}[5m]))",
           "legendFormat": "{{node}}"
         }
       ]

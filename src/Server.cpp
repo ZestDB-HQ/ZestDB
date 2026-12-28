@@ -145,6 +145,10 @@ namespace Zest {
             return;
         }
         this->touch();
+        if (this->unsent_ > MAX_UNSENT) {
+            this->paused_ = true; // do_write() calls this again once the client has read enough
+            return;
+        }
         this->waitingForRequest_ = true;
         auto self(this->shared_from_this());
         std::visit(
@@ -191,7 +195,7 @@ namespace Zest {
         auto self(this->shared_from_this());
         std::visit(
             [this, self, payload_size](auto& stream) {
-                asio::async_read(stream, this->buffer_, asio::transfer_exactly(payload_size), [this, self, payload_size](std::error_code ec, std::size_t length) {
+                asio::async_read(stream, this->buffer_, this->touching(asio::transfer_exactly(payload_size)), [this, self, payload_size](std::error_code ec, std::size_t length) {
                     if (ec || length != payload_size) {
                         this->close_stream();
                         return;
@@ -225,6 +229,7 @@ namespace Zest {
                         this->limiter_->addRefused(commands - allowed);
                     }
                     uint64_t used = 0;
+                    uint64_t tooLarge = 0; // commands not run because of the size of the replies before them
 
                     while (offset < payload_size && !should_close) {
                         if (offset + 4 > payload_size) {
@@ -237,14 +242,20 @@ namespace Zest {
                         cmd_size = ntohl(cmd_size);
                         offset += 4;
 
-                        if (offset + cmd_size > payload_size) {
+                        if (cmd_size > payload_size - offset) {
                             final_result += (final_result.empty() ? "" : "\r\n\r\n") + ZestDB::responseToJson({ ResultType::Code::MalformedBatch });
                             break;
                         }
 
                         const std::string command = payload.substr(offset, cmd_size);
                         used += this->limiter_ ? ZestDB::commandCost(command) : 1;
-                        std::string cmd_result = used <= allowed ? this->handle_command(command, should_close) : rateLimitedReply();
+                        std::string cmd_result;
+                        if (final_result.size() > MAX_REPLY_SIZE) {
+                            cmd_result = ZestDB::responseToJson({ ResultType::Code::PayloadTooLarge });
+                            should_close = ++tooLarge >= MAX_REFUSALS;
+                        } else {
+                            cmd_result = used <= allowed ? this->handle_command(command, should_close) : rateLimitedReply();
+                        }
                         offset += cmd_size;
 
                         if (!final_result.empty()) {
@@ -283,14 +294,17 @@ namespace Zest {
             const bool malformed = d.malformed || d.header != 0 || d.skip != 0;
             this->limiter_->addRefused(d.commands);
             std::string reply;
-            for (uint64_t i = 0; i < d.commands; i++) {
+            const bool tooMany = d.commands > MAX_REFUSALS;
+            for (uint64_t i = 0; i < std::min(d.commands, MAX_REFUSALS); i++) {
                 reply += (reply.empty() ? "" : "\r\n\r\n") + rateLimitedReply();
             }
             if (malformed) {
                 reply += (reply.empty() ? "" : "\r\n\r\n") + ZestDB::responseToJson({ ResultType::Code::MalformedBatch });
             }
-            this->queue_write(reply + '\n');
-            this->do_read_size();
+            this->queue_write(reply + '\n', tooMany);
+            if (!tooMany) {
+                this->do_read_size();
+            }
             return;
         }
 
@@ -298,7 +312,7 @@ namespace Zest {
         auto self(this->shared_from_this());
         std::visit(
             [this, self, chunk](auto& stream) {
-                asio::async_read(stream, this->buffer_, asio::transfer_exactly(chunk), [this, self, chunk](std::error_code ec, std::size_t length) {
+                asio::async_read(stream, this->buffer_, this->touching(asio::transfer_exactly(chunk)), [this, self, chunk](std::error_code ec, std::size_t length) {
                     if (ec || length != chunk) {
                         this->close_stream();
                         return;
@@ -337,7 +351,7 @@ namespace Zest {
             stream_);
     }
 
-    std::string Session::handle_command(const std::string& cmd, bool& should_close) {
+    std::string Session::handle_command(const std::string& cmd, bool& should_close) try {
         if (!this->authenticated_) {
             const std::string authPrefix = "Authorization: ";
             const size_t dotPos = cmd.find('.', authPrefix.size());
@@ -384,12 +398,11 @@ namespace Zest {
             return ZestDB::responseToJson(this->handle_observe(cmd, rights->role, rights->keyPrefix));
         }
 
-        try {
-            return ZestDB::responseToJson(this->db_.execCmd(cmd, rights->role, false, this->username_, rights->keyPrefix, this->remote_ip_));
-        } catch (const std::exception& e) {
-            ZestLog(LogLevel::Error, std::format("Session: command failed with an exception: {}", e.what()));
-            return ZestDB::responseToJson({ ResultType::Code::InternalError });
-        }
+        return ZestDB::responseToJson(this->db_.execCmd(cmd, rights->role, false, this->username_, rights->keyPrefix, this->remote_ip_));
+    } catch (const std::exception& e) {
+
+        ZestLog(LogLevel::Error, std::format("Session: command failed with an exception: {}", e.what()));
+        return ZestDB::responseToJson({ ResultType::Code::InternalError });
     }
 
     ResultType Session::handle_replicate(const std::string& cmd, Role role) {
@@ -670,7 +683,7 @@ namespace Zest {
         auto self(this->shared_from_this());
         std::visit(
             [this, self](auto& stream) {
-                asio::async_write(stream, asio::buffer(write_queue_.front()), [this, self](std::error_code ec, std::size_t) {
+                asio::async_write(stream, asio::buffer(write_queue_.front()), this->touching(asio::transfer_all()), [this, self](std::error_code ec, std::size_t) {
                     if (!ec) {
                         unsent_ -= write_queue_.front().size();
                         write_queue_.pop_front();
@@ -682,6 +695,10 @@ namespace Zest {
                             this->send_snapshot_chunk();
                         } else if (this->streaming_) {
                             this->send_events();
+                        }
+                        if (this->paused_ && this->unsent_ <= MAX_UNSENT) {
+                            this->paused_ = false;
+                            this->do_read_size();
                         }
                     } else {
                         this->close_stream();

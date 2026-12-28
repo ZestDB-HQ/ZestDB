@@ -40,7 +40,7 @@ docker run -dit --name zestdb \
 - **The container runs a REPL**:
   - `docker attach zestdb` gives you a `zestdb>` prompt with admin rights, and `Ctrl+P` `Ctrl+Q` detaches.
   - This needs `-it` (here `-dit`); without it the server runs but nothing reads the terminal.
-- **The server runs as user `zest` (uid 10001)**: files you mount must be readable by it.
+- **The server runs as user `zest` (uid 10001)**: files you mount must be readable by it, and `config.yaml` writable too for `scfg` and the `user` commands.
 
 ```
 zestdb> s name "Bob"
@@ -66,9 +66,11 @@ Compute the hash with:
 printf %s "$(printf %s "<user><password>" | sha256sum | cut -d' ' -f1)" | sha256sum | cut -d' ' -f1
 ```
 
+At startup, the server replaces it by [a hash that is slow to attack](https://github.com/ZestDB-HQ/ZestDB/blob/main/docs/configuration.md#password-hashes). If it cannot write the file, it logs a warning and the users can still log in.
+
 Clients then authenticate with `Authorization: alice.<sha256("alice" + password)>`. See [the protocol](https://github.com/ZestDB-HQ/ZestDB/blob/main/docs/protocol.md), and the official clients: [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py) for Python and [zestdb-js](https://github.com/ZestDB-HQ/zestdb-js) for JavaScript.
 
-The image's default configuration differs from the repository's:
+Three settings of the image's default configuration to know:
 
 | Setting | Value | Why |
 | --- | --- | --- |
@@ -107,7 +109,7 @@ The replica gets a full sync on its first link, then streams the primary's write
 
 ## Archives
 
-`save` writes a zip of `/data/db` to `/data/archive`, and `lsaves` lists them. `restore <archive.zip>` replaces the data with one of them; the scripts loaded at that moment are kept. See [operations](https://github.com/ZestDB-HQ/ZestDB/blob/main/docs/operations.md#archives).
+`save` writes a zip of the data and the scripts of `/data/db` to `/data/archive`, and `lsaves` lists them. `restore <archive.zip>` replaces the data with one of them; the scripts loaded at that moment are kept. See [operations](https://github.com/ZestDB-HQ/ZestDB/blob/main/docs/operations.md#archives).
 
 ## Stopping
 

@@ -195,7 +195,7 @@ namespace Zest {
         auto self(this->shared_from_this());
         std::visit(
             [this, self, payload_size](auto& stream) {
-                asio::async_read(stream, this->buffer_, asio::transfer_exactly(payload_size), [this, self, payload_size](std::error_code ec, std::size_t length) {
+                asio::async_read(stream, this->buffer_, this->touching(asio::transfer_exactly(payload_size)), [this, self, payload_size](std::error_code ec, std::size_t length) {
                     if (ec || length != payload_size) {
                         this->close_stream();
                         return;
@@ -312,7 +312,7 @@ namespace Zest {
         auto self(this->shared_from_this());
         std::visit(
             [this, self, chunk](auto& stream) {
-                asio::async_read(stream, this->buffer_, asio::transfer_exactly(chunk), [this, self, chunk](std::error_code ec, std::size_t length) {
+                asio::async_read(stream, this->buffer_, this->touching(asio::transfer_exactly(chunk)), [this, self, chunk](std::error_code ec, std::size_t length) {
                     if (ec || length != chunk) {
                         this->close_stream();
                         return;
@@ -684,7 +684,7 @@ namespace Zest {
         auto self(this->shared_from_this());
         std::visit(
             [this, self](auto& stream) {
-                asio::async_write(stream, asio::buffer(write_queue_.front()), [this, self](std::error_code ec, std::size_t) {
+                asio::async_write(stream, asio::buffer(write_queue_.front()), this->touching(asio::transfer_all()), [this, self](std::error_code ec, std::size_t) {
                     if (!ec) {
                         unsent_ -= write_queue_.front().size();
                         write_queue_.pop_front();

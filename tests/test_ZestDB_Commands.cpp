@@ -2201,17 +2201,17 @@ TEST_CASE("ZestDB refuses an invalid limit in config.yaml", "[commands][ratelimi
 }
 
 TEST_CASE("ZestDB reload updates the limits without resetting the buckets", "[commands][ratelimit]") {
-    const std::string base = "users:\n  - user: root\n    role: admin\n    password: r\n  - user: u\n    password: p\n    rateLimit: 10\n";
+    const std::string base = "users:\n  - user: root\n    role: admin\n    password: r\n  - user: u\n    password: p\n    rateLimit: 1\n    burst: 10\n";
     TempDbDir tmp("zestdb_test_limits_reload", base, 29597);
     ZestDB db;
     auto limiter = db.limiterOf("u");
     REQUIRE(limiter->allowCommands(8) == 8);
 
     tmp.writeConfig(std::format("DbPath: {}\nMaxKeySize: 255\nDBPort: 29597\nWebPort: 29598\nArchiveStoragePath: {}\nAutoArchiveSaving: false\n{}", (tmp.dir / "db").string(), (tmp.dir / "archive").string(),
-                                "users:\n  - user: root\n    role: admin\n    password: r\n  - user: u\n    password: p\n    rateLimit: 100\n"));
+                                "users:\n  - user: root\n    role: admin\n    password: r\n  - user: u\n    password: p\n    rateLimit: 2\n    burst: 100\n"));
     REQUIRE(db.execCmd("r", Role::Admin).code == ResultType::Code::Success);
     REQUIRE(db.limiterOf("u") == limiter);
-    REQUIRE(limiter->allowCommands(100) == 2);
+    REQUIRE(limiter->allowCommands(100) == 2); // a slow machine has 500 ms before the next one
 
     tmp.writeConfig(
         std::format("DbPath: {}\nMaxKeySize: 255\nDBPort: 29597\nWebPort: 29598\nArchiveStoragePath: {}\nAutoArchiveSaving: false\n{}", (tmp.dir / "db").string(), (tmp.dir / "archive").string(), base.substr(0, base.find("    rateLimit"))));

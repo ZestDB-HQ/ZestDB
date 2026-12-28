@@ -37,7 +37,7 @@ Configuration is provided through `config.yaml` in the working directory. The fi
 | `ArchiveRetention` | 10 | Number of archives kept, the oldest are deleted (`0` keeps all). |
 | `MaxConnections` | 1024 | Maximum number of simultaneous client connections. |
 | `AuthTimeout` | 10 | Seconds a client has to finish the TLS handshake and authenticate. |
-| `IdleTimeout` | 300 | Seconds of inactivity before an authenticated connection is closed. |
+| `IdleTimeout` | 300 | Seconds of inactivity before an authenticated connection is closed. One that is still sending a request or receiving a reply, even slowly, is not inactive. |
 | `rateLimit` | unlimited | Commands per second allowed to each user that sets no limit of its own (see [rate limits](#rate-limits)). |
 | `burst` | `rateLimit` | Commands each such user may send at once. |
 | `bandwidthLimit` | unlimited | Request bytes per second allowed to each such user. |

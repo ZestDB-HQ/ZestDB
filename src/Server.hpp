@@ -157,6 +157,20 @@ namespace Zest {
 
         /// Pushes the inactivity deadline back (AuthTimeout before authentication, IdleTimeout after).
         void touch();
+
+        /// `condition`, the completion condition of a transfer, which also calls touch() at each piece while more are left:
+        /// a client that still sends or receives is not idle. Not before authentication, as AuthTimeout covers the whole
+        /// request, nor once the session must end.
+        auto touching(auto condition) {
+            return [this, condition](const std::error_code& ec, std::size_t done) mutable {
+                const std::size_t next = condition(ec, done);
+                if (done > 0 && (next > 0 || this->write_queue_.size() > 1) && this->authenticated_ && !this->draining_) {
+                    this->touch();
+                }
+                return next;
+            };
+        }
+
         /// Closes the session once the deadline passes; re-arms itself when touch() moved the deadline.
         void watch_deadline();
         /// Queues a reply and starts writing if no write is in progress (asio allows one write at a time per stream).
@@ -220,7 +234,7 @@ namespace Zest {
         bool closing_ = false;           // close once the queue is written
         bool waitingForRequest_ = false; // idle: waiting for the length of the next request
         bool paused_ = false;            // no request is read until the queue gets shorter
-        bool draining_ = false;          // the server is stopping
+        bool draining_ = false;          // the server is stopping, or the user was revoked
     };
 
     /// The TCP server of `DBPort`. It runs one io_context per CPU core, each on its own thread; every new connection is

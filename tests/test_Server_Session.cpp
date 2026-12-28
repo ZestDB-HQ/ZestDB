@@ -279,6 +279,53 @@ TEST_CASE_METHOD(SessionFixture, "Session closes an idle authenticated client", 
     REQUIRE(c.send("g k").empty());
 }
 
+TEST_CASE_METHOD(SessionFixture, "A client that receives a large reply slowly is not idle", "[session]") {
+    REQUIRE(db->execCmd(std::format("s big \"{}\"", std::string(9900, 'x'))).code == ResultType::Code::Success);
+    Client c;
+    c.sock.set_option(asio::socket_base::receive_buffer_size(1 << 16)); // the reply waits in the server, not in the system
+    REQUIRE(login(c, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    std::string payload;
+    for (int i = 0; i < 3000; i++) { // 30 MB of replies
+        payload += be32(5) + "g big";
+    }
+    asio::write(c.sock, asio::buffer(be32(static_cast<uint32_t>(payload.size())) + payload));
+    std::string reply;
+    std::string buf(1 << 16, '\0');
+    std::error_code ec;
+    const auto start = std::chrono::steady_clock::now();
+    while (!ec && !reply.ends_with("}\n")) { // at 10 MB/s, so 3 s: IdleTimeout is 2 s
+        reply.append(buf, 0, c.sock.read_some(asio::buffer(buf), ec));
+        std::this_thread::sleep_until(start + std::chrono::milliseconds(reply.size() / 10'000));
+    }
+    REQUIRE(Client::countOf(reply, "\"code\":0") == 3000);
+}
+
+TEST_CASE_METHOD(SessionFixture, "A client that sends a request slowly is not idle once logged in", "[session]") {
+    const auto sendSlowly = [](Client& c, const std::string& cmd) { // a piece every 500 ms for 3 s, then the rest
+        const std::string request = be32(static_cast<uint32_t>(cmd.size() + 4)) + be32(static_cast<uint32_t>(cmd.size())) + cmd;
+        std::error_code ec; // the server may close meanwhile
+        for (size_t i = 0; i < 6; i++) {
+            asio::write(c.sock, asio::buffer(request.substr(i * 10, 10)), ec);
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+        return c.sendRaw(request.substr(60));
+    };
+    const std::string set = std::format("s slow \"{}\"", std::string(100, 'x'));
+    Client stranger;
+    Client revoked;
+    Client c;
+    REQUIRE(login(revoked, "limited", "l").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(login(c, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    auto strangerReply = std::async(std::launch::async, sendSlowly, std::ref(stranger), "Authorization: bob." + sha256("bobbob"));
+    auto revokedReply = std::async(std::launch::async, sendSlowly, std::ref(revoked), set);
+    auto reply = std::async(std::launch::async, sendSlowly, std::ref(c), set);
+    std::this_thread::sleep_for(std::chrono::milliseconds(250)); // the requests have begun
+    REQUIRE(db->execCmd("user passwd limited \"new\"").code == ResultType::Code::Success);
+    REQUIRE(strangerReply.get().empty()); // AuthTimeout is 1 s
+    REQUIRE(revokedReply.get().empty());  // IdleTimeout is 2 s
+    REQUIRE(reply.get().find(codeOf(ResultType::Code::Success)) != std::string::npos);
+}
+
 TEST_CASE_METHOD(SessionFixture, "Session locks a user out after repeated failed authentications, not the whole address", "[session]") {
     for (int i = 0; i < 5; i++) {
         Client c;

@@ -1,1 +1,3 @@
+# LF in the repository, whatever git commits: the one of WSL does not convert the line endings of Windows
+* text=auto
 *.sh text eol=lf

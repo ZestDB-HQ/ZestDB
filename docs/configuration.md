@@ -4,7 +4,7 @@ Configuration is provided through `config.yaml` in the working directory. The fi
 
 - `reload` / `r` reloads the file without restarting. The paths, ports, `useSSL` and the connection limits cannot change that way (code `402`): edit them and restart.
 - `scfg <param> <value>` changes most parameters at runtime and writes them back to `config.yaml` (see [`scfg` parameters](commands.md#scfg-parameters)).
-- `gcfg` returns the full active configuration as JSON.
+- `gcfg` returns the active configuration as JSON, without the users, the rate limits and the `replication` block.
 
 ## Settings
 
@@ -44,7 +44,18 @@ Configuration is provided through `config.yaml` in the working directory. The fi
 | `users` | empty | List of `{user, role, tokenHash}` entries (see below). |
 | `replication` | primary | Whether this instance is a primary or a replica, and how it replicates (see [replication](#replication)). |
 
-The server refuses to start when `MaxValueSize` is not smaller than `SegSize`, when an interval, a timeout or `MaxConnections` is `0`, when `DBPort` equals `WebPort`, when `useSSL` is set without `SSLCertPath` and `SSLKeyPath`, when a role is unknown, or when a rate limit or `CacheMemory` is not positive (`burst` must be at least 1). A `MaxKeySize` above 256 is lowered to 256.
+The server refuses to start when:
+
+- `MaxValueSize` is not smaller than `SegSize`.
+- An interval, a timeout or `MaxConnections` is `0`.
+- `DBPort` equals `WebPort`, or one of them is not between 1 and 65535.
+- `useSSL` is set without `SSLCertPath` and `SSLKeyPath`.
+- `NetworkValidation` or `allowedReplicas` is not a valid regex.
+- A role is unknown, or a [`keyPrefix`](#limiting-a-user-to-a-key-prefix) is empty, holds a space or belongs to an `admin` or a `replica`.
+- A rate limit, `CacheMemory` or `historySize` is not positive (`burst` must be at least 1).
+- A replica has no `primary`, `user` or `password`.
+
+A `MaxKeySize` above 256 is lowered to 256.
 
 The provided `config.yaml` contains a development account (`bob`/`bob`, admin) and only accepts local connections: replace the account before widening `NetworkValidation`.
 
@@ -131,7 +142,7 @@ user ls                           # [{"role":"write","user":"carol"}, ...]
 ```
 
 - The password is sent in clear, as a quoted value, and only its hash is kept: enable `useSSL` outside a trusted network. These commands are not written to the WAL.
-- A name has 1 to 64 printable characters, without `.` (it ends the name in the `Authorization` line), spaces, quotes or backslashes.
+- A name has 1 to 64 printable ASCII characters, without `.` (it ends the name in the `Authorization` line), spaces, quotes or backslashes.
 - `user del`, `user passwd` and `user prefix` close the user's open connections: an idle one at once; a busy one finishes its current command, answers `302` (`SessionRevoked`) to the rest of its batch, then closes. `user role` closes nothing, as the new role applies from the next command, except when it takes the `replica` role away. A `reload` that removes a user, changes its `tokenHash` or takes its `replica` role away closes its connections the same way.
 - The last admin cannot be deleted or lose the role (code `309`): the REPL stays admin, but remote administration would be lost.
 - `config.yaml` is rewritten through a temporary file and a rename, and keeps its permissions and its owner. If the file is mounted alone in a container, it cannot be renamed, so it is written in place. Each entry keeps its other fields (its rate limits and `keyPrefix`), a `password` field is replaced by the `tokenHash`, and new users are added at the end. Comments in the file are not kept.

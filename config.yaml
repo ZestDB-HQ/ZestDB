@@ -57,7 +57,7 @@ users:
 replication:
   role: primary # primary (the default) or replica
   allowedReplicas: '.*' # Primary: regex for the addresses allowed to replicate
-  historySize: 100000 # Primary: writes kept in memory for the replicas that reconnect; a replica further behind gets a full sync
+  historySize: 100000 # Writes kept in memory, 256 MB at most, for `observe` and the replicas that reconnect; a replica further behind gets a full sync
   # Replica only:
   # primary: 127.0.0.1:7321 # host:port of the primary's DBPort ([v6]:port for an IPv6 address)
   # user: repl # A user of the primary with the replica role

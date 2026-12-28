@@ -148,8 +148,8 @@ With `useSSL`, set `scheme: HTTPS` in Kubernetes; the Compose line only works wi
 
 - A separate HTTP server (`WebPort`, default `1237`) exposes live per-shard performance statistics under `/`, as JSON: `{"stats": {"shard0": {...}, "shard1": {...}, ...}}`. It uses TLS when `useSSL` is set and the `NetworkValidation` allow-list.
 - Statistics include request counts, cache misses, average latency and cache-miss percentage for each operation type (`get`, `set`, `del`, `getby`, `setby`, `delby`, `exists`, `count`, `keys`) plus an aggregate total.
-  - `exists`, `count` and `keys` only read the in-memory index, so they never record a cache miss.
-  - `count` and `keys` are counted once per shard, `exists` on the key's shard only.
+  - Only `get` records cache misses, and a key that does not exist counts as one. `getby` never does, even when it reads the disk.
+  - `getby`, `setby`, `delby`, `count` and `keys` are counted once per shard, the others on the key's shard only. With `lim`, `setby` and `delby` count as one `set` or `del` per key.
 - The counters are per-shard, lock-free atomics, and can be used to observe hot spots or cache efficiency.
 
 ## Prometheus metrics
@@ -159,7 +159,7 @@ The same HTTP server serves every statistic at `/metrics`, in the Prometheus tex
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
 | `zestdb_requests_total` | counter | `shard`, `op` | Requests handled (`nbRequests` of `/`). |
-| `zestdb_cache_misses_total` | counter | `shard`, `op` | Requests whose value was read from disk (`nbCacheMisses`). |
+| `zestdb_cache_misses_total` | counter | `shard`, `op` | `get` whose value was not in the cache, missing keys included (`nbCacheMisses`). |
 | `zestdb_request_duration_seconds` | histogram | `shard`, `op`, `le` | Request latency, with buckets from 0.1 ms to 1 s. |
 | `zestdb_request_latency_avg_seconds` | gauge | `shard`, `op` | Mean latency since startup (`avgLatencyMs`, in seconds). |
 | `zestdb_cache_miss_ratio` | gauge | `shard`, `op` | Share of cache misses since startup (`avgCacheMissPercent`, from 0 to 1). |
@@ -191,7 +191,7 @@ Some queries:
 ```promql
 sum by (op) (rate(zestdb_requests_total[1m]))                                            # operations per second
 histogram_quantile(0.99, sum by (le, op) (rate(zestdb_request_duration_seconds_bucket[5m])))  # p99 latency
-sum(rate(zestdb_cache_misses_total[5m])) / sum(rate(zestdb_requests_total[5m]))          # cache miss ratio
+sum(rate(zestdb_cache_misses_total[5m])) / sum(rate(zestdb_requests_total{op="get"}[5m]))     # cache miss ratio of get
 1 - sum(zestdb_live_bytes) / sum(zestdb_stored_bytes)                                    # share of dead data
 ```
 

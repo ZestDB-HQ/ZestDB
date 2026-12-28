@@ -184,8 +184,7 @@ namespace Zest {
 
         static constexpr uint32_t MAX_UNAUTHENTICATED_PAYLOAD_SIZE = 1024 * 1024;
         static constexpr uint32_t MAX_PAYLOAD_SIZE = 64 * 1024 * 1024;
-        // shortcut: bounded in events, not bytes; with values near SegSize a frame can reach several hundred MB
-        static constexpr size_t MAX_EVENTS_PER_FRAME = 1024;
+        static constexpr size_t MAX_EVENTS_PER_FRAME = 1024;             // fewer once they take 16 MiB, see ReplicationLog::since()
         static constexpr size_t MAX_UNSENT = size_t{ 16 } * 1024 * 1024; // bytes waiting for a client that does not read them
         static constexpr uint64_t MAX_REFUSALS = 1'000'000;              // replies to commands not run, before closing the connection
         static constexpr std::chrono::seconds HEARTBEAT_INTERVAL{ 1 };

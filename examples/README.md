@@ -45,6 +45,8 @@ docker compose down -v           # removes the containers and their data
 
 `docker compose attach <service>` opens the server's REPL, where commands run as admin (`Ctrl+P` `Ctrl+Q` detaches). The accounts are for local tests only: replace them before publishing a port.
 
+Each `config.yaml` is mounted read-only, except on the primary of [`full/`](#full). The server then refuses the `user` commands (code `502`), and warns at each start that it cannot replace the [password hashes](../docs/configuration.md#password-hashes).
+
 ## app
 
 A link shortener: `link:<code>` holds the URL, `clicks:<code>` counts the redirects (`incr`). A transaction writes both keys at once, only if the code is free, so a link never exists without its counter; they share the same TTL.

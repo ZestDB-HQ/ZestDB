@@ -35,7 +35,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | 104 | `MissingPattern` | `delby` needs a mode and a pattern; `count` / `keys` got a mode without a pattern. |
 | 105 | `MissingArguments` | Not enough arguments (`jget`, `getby`, `observe`, `expire`, `scfg`, `restore`, `script`, `call`...). |
 | 106 | `InvalidMode` | `delby`: the mode is not `re`, `eq`, `sw`, `ct` or `ew`, or the regex is invalid, too complex or uses back-references; `observe`: something other than `on set` or `on del` follows the pattern. |
-| 107 | `InvalidRegex` | `getby` / `setby` / `count` / `keys` / `observe`: invalid mode, or regex invalid, too complex, too slow or using back-references. `delby`: regex too slow. |
+| 107 | `InvalidRegex` | `getby` / `setby` / `count` / `keys` / `observe`: invalid mode, or regex invalid, too complex or using back-references. `getby` / `setby` / `delby` / `count` / `keys`: regex too slow. |
 | 108 | `InvalidLimit` | `lim` is not followed by a whole number, or (`keys` / `getby`) something other than `lim <n>` or `after <key>` follows the pattern, or (`delby`) something other than `lim <n>`. |
 | 109 | `InvalidTtl` | The TTL is not a positive integer (`setex`, `expire`, `setexat`, `expireat`, `setnx` with `ex`). |
 | 110 | `MalformedBatch` | A command length in the batch frame does not match its content. |
@@ -74,7 +74,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | 304 | `RateLimited` | The user's `rateLimit` or `bandwidthLimit` is exceeded: the command was not run. Retry later (see [rate limits](configuration.md#rate-limits)). |
 | 305 | `UserExists` | `user add`: a user of that name already exists. |
 | 306 | `UserNotFound` | `user passwd`, `role`, `prefix` or `del`: no user of that name. |
-| 307 | `InvalidUserName` | `user add`: the name is empty, longer than 64 characters, or holds a `.`, a space, a quote or a backslash. |
+| 307 | `InvalidUserName` | `user add`: the name is empty, longer than 64 characters, or holds a `.`, a space, a quote, a backslash or a non-ASCII character. `user del` / `user prefix`: more words than they take. |
 | 308 | `InvalidRole` | The role is not `read`, `write`, `admin` or `replica`, or it is `admin` or `replica` for a user that has a `keyPrefix`. |
 | 309 | `LastAdmin` | `user del` or `user role` would leave no admin. |
 | 310 | `ReplicaNotAllowed` | `replicate`: the replica's address does not match `allowedReplicas`. |
@@ -97,7 +97,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | ---: | --- | --- |
 | 500 | `InternalError` | The command raised an unexpected exception. |
 | 501 | `ReadFailed` | The value could not be read from its data segment, failed its checksum (corrupted on disk) or could not be decompressed. |
-| 502 | `WriteFailed` | The value could not be written to a data segment (for a `multi`, nothing was applied; for a `setby`, `affectedRows` counts the keys that were written), or a script file could not be written or removed. For `scfg`, `config.yaml` could not be written: the setting applies until the next restart. |
+| 502 | `WriteFailed` | The value could not be written to a data segment (for a `multi`, nothing was applied; for a `setby`, `affectedRows` counts the keys that were written), or a script file could not be written or removed. Or `config.yaml` could not be written: a `user` command then changes nothing, and a `scfg` setting applies until the next restart. |
 | 503 | `WalWriteFailed` | The write was applied but could not be logged in the WAL. For `getdel` / `getset`, `response` still holds the previous value. |
 | 504 | `ArchiveFailed` | `save` could not create the archive (or an archive or a restore is already in progress). |
 | 505 | `RestoreFailed` | `restore` could not extract or swap the files, or an archive or a restore is already in progress. The database keeps its previous data. |

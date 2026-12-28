@@ -2,7 +2,7 @@
 --
 -- session:<token> = <user>, with a TTL. setnx refuses a token that is already
 -- in use, expire implements a sliding expiration. Keys removed by their TTL do
--- not fire "del" triggers: only d / delby / zest.del do.
+-- not fire "del" triggers: only the commands that delete them do (d, getdel, delby...).
 --
 --   call session_open "tok-123" "alice" "1800"   -> "session:tok-123"
 --   call session_user "tok-123"                  -> "alice"

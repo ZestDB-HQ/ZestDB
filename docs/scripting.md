@@ -126,7 +126,7 @@ Some behaviours to know:
 
 ## Limits and sandbox
 
-- **What scripts can use:** `string` (without `string.dump`), `table`, `math` and `utf8`, plus the base functions. They have no `io`, `os`, `package`, `require`, `debug`, `dofile`, `loadfile` or `collectgarbage`. `load` only accepts text, never bytecode.
+- **What scripts can use:** `string` (without `string.dump`), `table`, `math` and `utf8`, plus the base functions. They have no `io`, `os`, `package`, `require`, `debug`, `coroutine`, `dofile`, `loadfile` or `collectgarbage`. `load` only accepts text, never bytecode.
 - **No clock:** to measure time, use a key's TTL, as [`rate_limit.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/rate_limit.lua) does.
 - **Instructions:** each command may run about 20 million Lua instructions, shared by every function and trigger it runs, `zest.call` included. The steps of a pattern search (`string.find`, `string.match`, `string.gmatch`, `string.gsub`) count too.
 - **Memory:** each server thread's Lua state may use 64 MB, the arguments of a `call` and the value given to a trigger included.

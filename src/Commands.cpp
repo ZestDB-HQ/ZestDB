@@ -1359,7 +1359,7 @@ namespace Zest {
         oss << "restore <archive.zip>                  - Replace the database with an archive of ArchiveStoragePath" << "\n";
         oss << "lsaves                                 - List the archives of ArchiveStoragePath, oldest first" << "\n";
         oss << "info (or stats)                        - Number of keys, size on disk, cache hit ratio, last archive" << "\n";
-        oss << "user add <name> \"<password>\" [role [prefix]] - Create a user (role: read, write (default) or admin), limited to a key prefix" << "\n";
+        oss << "user add <name> \"<password>\" [role [prefix]] - Create a user (role: read, write (default), admin or replica), limited to a key prefix" << "\n";
         oss << "user prefix <name> [<prefix>]          - Limit a user to the keys that start with a prefix, or lift the limit" << "\n";
         oss << "user passwd <name> \"<password>\"        - Change a password and close the user's connections" << "\n";
         oss << "user role <name> <role>                - Change the role of a user" << "\n";
@@ -1413,7 +1413,7 @@ namespace Zest {
             << "\n";
         oss << "\n";
         oss << "Shortcuts: g=get, s=set, d=del, gb=getby, sb=setby, db=delby, "
-               "f=flush, r=reload, scfg=setconfig, h=help"
+               "f=flush, r=reload, h=help"
             << "\n";
         return oss.str();
     }

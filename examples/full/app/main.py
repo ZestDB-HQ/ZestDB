@@ -26,7 +26,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 from zestdb import ConnectionError as ZestConnectionError
-from zestdb import FunctionNotFoundError, Match, ScriptingError, TransactionConflictError, ZestError
+from zestdb import EventType, FunctionNotFoundError, Match, ScriptingError, TransactionConflictError, ZestError
 
 from zest import Node, trace
 
@@ -140,7 +140,7 @@ def follow_changes(loop: asyncio.AbstractEventLoop) -> None:
     """Runs in a thread: one observer on the primary feeds every page."""
     while True:
         try:
-            with shop.observe(Match.REGEX, LIVE_KEYS) as stream:
+            with shop.observe(Match.REGEX, LIVE_KEYS, on=list(EventType)) as stream:
                 for event in stream:
                     loop.call_soon_threadsafe(publish, json.dumps(dataclasses.asdict(event)))
         except ZestConnectionError:

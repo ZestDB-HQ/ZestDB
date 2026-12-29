@@ -27,6 +27,7 @@ namespace Zest {
         for (int i = 0; i < this->numShards; ++i) {
             this->shards.push_back(std::make_unique<Shard>(baseSettings, i));
         }
+        this->chooseHash();
     }
 
     ShardManager::~ShardManager() {
@@ -34,8 +35,32 @@ namespace Zest {
     }
 
     int ShardManager::getShardId(const std::string& key) const {
-        auto hash = this->hashFunction(key);
-        return static_cast<int>(hash % static_cast<unsigned int>(this->numShards));
+        return static_cast<int>(this->hashKey(key) % static_cast<unsigned int>(this->numShards));
+    }
+
+    void ShardManager::chooseHash() {
+        size_t fewest = SIZE_MAX;
+        for (const KeyHash hash : KEY_HASHES) {
+            std::vector<std::future<size_t>> futures;
+            for (auto& shard : this->shards) {
+                const auto isMisplaced = [this, hash, id = shard->getShardId()](const std::string& key) { return static_cast<int>(hash(key) % static_cast<unsigned int>(this->numShards)) != id; };
+                futures.push_back(this->threadPool->enqueue([isMisplaced, rawShard = shard.get()]() { return rawShard->countKeys(isMisplaced); }));
+            }
+            size_t misplaced = 0;
+            for (auto& future : futures) {
+                misplaced += future.get();
+            }
+            if (misplaced < fewest) {
+                fewest = misplaced;
+                this->hashKey = hash;
+            }
+            if (misplaced == 0) {
+                return;
+            }
+        }
+        ZestLog(LogLevel::Error, std::format("{} keys are in a shard where get, set and del do not look for them: an older version has probably written to this "
+                                             "database on another system than the one that created it, or NUM_SHARDS has changed",
+                                             fewest));
     }
 
     ResultType ShardManager::get(const std::string& key) {

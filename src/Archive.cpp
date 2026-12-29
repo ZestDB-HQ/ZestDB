@@ -229,7 +229,7 @@ namespace Zest {
             fs::create_directories(out.parent_path());
             std::ofstream file(out, std::ios::binary | std::ios::trunc);
             if (out.filename() == "WAL") {
-                if (entry.getSize() > 0) {
+                if (entry.getSize() > WAL::HEADER_SIZE) {
                     ZestLog(LogLevel::Warning, std::format("Restore: {} is not empty and is not replayed", name.generic_string()));
                 }
             } else if (entry.readContent(file) != LIBZIPPP_OK || !file.flush()) {

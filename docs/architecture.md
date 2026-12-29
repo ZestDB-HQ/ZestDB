@@ -44,7 +44,8 @@ ZestDB follows a layered design where each layer is independently testable:
 
 ## Sharding
 
-- Data is partitioned over 32 shards using `std::hash` on the key. The number is fixed at compile time (`NUM_SHARDS` in `src/Settings.hpp`): changing it makes an existing database unreadable, since keys would map to other shards.
+- Data is partitioned over 32 shards using a hash of the key (`src/KeyHash.hpp`), the same on every system. The versions before 1.0.1 used the `std::hash` of their compiler: on startup and after a `restore`, the server compares the keys with their shard to find which hash the database uses, and keeps it.
+- The number of shards is fixed at compile time (`NUM_SHARDS` in `src/Settings.hpp`). Changing it makes an existing database unreadable, since keys would map to other shards, and the server does not always notice it: from 32 to 16, it starts without an error and half of the keys are missing.
 - Each shard owns its own index, storage segments, LRU cache, WAL and performance counters, allowing independent background maintenance.
 - Parallel bulk operations are dispatched through an internal thread pool sized to the number of hardware threads.
 

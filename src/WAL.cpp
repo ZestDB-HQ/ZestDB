@@ -13,9 +13,9 @@
 namespace Zest {
 
     namespace {
-        constexpr std::string_view WAL_MAGIC("ZWAL\x01", 5); // file header: format name and version
-        constexpr size_t MAX_PENDING = 262144;               // more records are written before the sync
-        constexpr size_t MAX_KEPT_BUFFER = 65536;            // a larger buffer is freed: there is one per shard
+        constexpr std::string_view WAL_MAGIC("ZWAL\x01", WAL::HEADER_SIZE); // file header: format name and version
+        constexpr size_t MAX_PENDING = 262144;                              // more records are written before the sync
+        constexpr size_t MAX_KEPT_BUFFER = 65536;                           // a larger buffer is freed: there is one per shard
 
         uint32_t recordCrc(uint32_t size, std::string_view cmd, uint64_t seq) {
             uint32_t crc = crc32Of(std::string_view(reinterpret_cast<const char*>(&size), sizeof(size)));

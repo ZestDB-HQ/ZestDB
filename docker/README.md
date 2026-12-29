@@ -118,10 +118,11 @@ The replica gets a full sync on its first link, then streams the primary's write
 ## Tags
 
 - `latest`: the last release (branch `main`).
+- `<version>`, such as `1.0.0`: a given release. Each merge into `main` publishes the next one.
 - `sha-<commit>`: a given commit of `main` (7 characters).
 - `dev`: the development version (branch `dev`), for testing what comes next.
 - `dev-sha-<commit>`: a given commit of `dev`.
 
-Each tag is published when a pull request is merged, once its tests passed on Linux and Windows.
+Each tag is published when a pull request is merged, once its tests passed on Linux and Windows. `docker run --rm benahmedadam/zestdb --version` prints the version of an image.
 
 Docker Compose examples (an app, TLS, Prometheus and Grafana, replication, and most of them together) are in [`examples/`](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples).

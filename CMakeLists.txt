@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(ZestDB LANGUAGES C CXX)
+# Change it for the next minor or major version. The last number is not here: docker.yml takes the next one on each push to
+# main, and gives the whole version in ZESTDB_VERSION. Any other build is a <VERSION>-dev.
+project(ZestDB VERSION 1.0 LANGUAGES C CXX)
+set(ZESTDB_VERSION "" CACHE STRING "Version that `zestdb --version` prints, instead of ${PROJECT_VERSION}-dev")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -183,6 +186,8 @@ endif()
 
 add_executable(zestdb src/main.cpp)
 target_link_libraries(zestdb PRIVATE zestcore)
+# On main.cpp only: another version does not compile the rest again
+target_compile_definitions(zestdb PRIVATE ZESTDB_VERSION="$<IF:$<BOOL:${ZESTDB_VERSION}>,${ZESTDB_VERSION},${PROJECT_VERSION}-dev>")
 # $<0:> stops multi-config generators (Visual Studio) from adding a bin/<Config>/ subfolder
 set_target_properties(zestdb PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/bin/$<0:>)
 
@@ -200,6 +205,8 @@ if(ZESTDB_BUILD_TESTS)
     list(APPEND CMAKE_MODULE_PATH ${catch2_SOURCE_DIR}/extras)
     include(Catch)
     catch_discover_tests(zestdb_tests)
+    add_test(NAME version COMMAND zestdb --version)
+    set_tests_properties(version PROPERTIES PASS_REGULAR_EXPRESSION "^ZestDB [0-9]+\\.[0-9]+" TIMEOUT 10)
     if(UNIX)
         add_test(NAME shutdown COMMAND bash ${CMAKE_SOURCE_DIR}/tests/shutdown.sh $<TARGET_FILE:zestdb>)
     endif()

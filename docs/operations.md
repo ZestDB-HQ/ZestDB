@@ -25,9 +25,17 @@ After a crash, the server needs free disk space to replay the WAL. If the disk i
 
 If the disk fills up while the server runs, the writes cannot be confirmed: the server closes the connections, new ones included. Once there is space again, clients can reconnect without a restart.
 
+### Moving to another system
+
+A database folder (once the server is stopped) or an archive can go from Windows to Linux, or the other way. The versions before 1.0.1 opened it without an error but did not find most of its keys: they are still there, and 1.0.1 finds them.
+
+If such a version also wrote to it after the move, the keys are split in two groups. The server keeps the larger one readable, and logs at startup how many keys `get`, `set` and `del` do not find. `keys` still lists them.
+
 ### Going back to an older version
 
 Stop the server gracefully first, then check that the folder `shards/flushing/` of `DbPath` is gone. After a crash, it can hold confirmed writes, and the versions from before 24 December 2026 ignore it. If it is still there, start the current version again and stop it gracefully: it replays these writes.
+
+On Windows, the versions before 1.0.1 do not find most keys of a database that 1.0.1 or later created.
 
 ## Connections
 

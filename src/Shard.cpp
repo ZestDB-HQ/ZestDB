@@ -171,6 +171,15 @@ namespace Zest {
         return this->indexManager->size();
     }
 
+    size_t Shard::countKeys(const std::function<bool(const std::string& key)>& matches) {
+        size_t count = 0;
+        this->indexManager->forEachPage([&](const std::vector<IndexEntry>& page) {
+            count += static_cast<size_t>(std::ranges::count_if(page, matches, &IndexEntry::key));
+            return true;
+        });
+        return count;
+    }
+
     uint64_t Shard::liveBytes() {
         return this->indexManager->liveBytes();
     }

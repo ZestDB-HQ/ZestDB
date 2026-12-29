@@ -707,10 +707,12 @@ public:
         return text;
     }
 
-    /// The next event of an observer, skipping the heartbeats.
+    /// The next event of an observer, skipping the heartbeats, which would hide an event that never comes.
     nlohmann::json event() {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
         std::optional<std::string> text;
         do {
+            REQUIRE(std::chrono::steady_clock::now() < deadline);
             text = line();
             REQUIRE(text.has_value());
         } while (text->empty());
@@ -1151,8 +1153,9 @@ TEST_CASE_METHOD(SessionFixture, "An observer that asks for it is told when a ke
     REQUIRE(second["key"] == "s:after");
     REQUIRE(second["seq"] > first["seq"]);
 
-    // A restore changes every date: the next observer has those of the restored data
-    REQUIRE(db->execCmd("setexat s:saved " + std::to_string(nowMs() + 4000) + " \"v\"").code == ResultType::Code::Success);
+    // A restore changes every date: the next observer has those of the restored data. It takes 3 s on a busy machine, and
+    // the key must not expire before that observer comes
+    REQUIRE(db->execCmd("setexat s:saved " + std::to_string(nowMs() + 8000) + " \"v\"").code == ResultType::Code::Success);
     REQUIRE(db->execCmd("save", Role::Admin).code == ResultType::Code::Success);
     REQUIRE(db->execCmd("setexat s:lost " + std::to_string(nowMs() + 2000) + " \"v\"").code == ResultType::Code::Success);
     const std::string zipname = nlohmann::json::parse(db->execCmd("lsaves", Role::Admin).response).at(0);

@@ -27,6 +27,9 @@ namespace Zest {
     /// `uint64 sequence`; the CRC-32 covers the length, the command and the sequence.
     class WAL {
     public:
+        /// Size of a WAL without any record: `ZWAL` and the version byte.
+        static constexpr size_t HEADER_SIZE = 5;
+
         /// Opens (or creates) the WAL file in append mode.
         WAL(Settings& set, std::filesystem::path walPath);
         /// Writes the records left, without an fsync.

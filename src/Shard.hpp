@@ -97,6 +97,8 @@ namespace Zest {
         uint64_t deadBytes();
         /// Number of keys, expired ones included until the next compaction (see IndexManager::size()).
         size_t keyCount();
+        /// Number of live keys for which `matches` returns true.
+        size_t countKeys(const std::function<bool(const std::string& key)>& matches);
         /// Bytes of segment data the live keys point to.
         uint64_t liveBytes();
         /// Bytes written to the segments, live or dead.

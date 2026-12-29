@@ -80,6 +80,7 @@ The project ships a test suite built with Catch2, covering every subsystem:
 | ZestDB utilities | `tests/test_ZestDB_Utils.cpp` |
 | ZestDB validation | `tests/test_ZestDB_Validation.cpp` |
 | Lua scripting, including every file of `examples/lua-scripts/` | `tests/test_ScriptEngine.cpp` |
+| `zestdb --version` | `CMakeLists.txt` (test `version`) |
 | Stopping the real server: `SIGTERM`, `quit`, end of input (not on Windows) | `tests/shutdown.sh` |
 
 ```bash
@@ -151,7 +152,7 @@ In CI, the summary is shown on the run's page and the HTML report is attached as
 
 ### Version
 
-`zestdb --version` prints the version. Each push to `main` takes the next one: `docker.yml` adds one to the last number (`1.0.0`, `1.0.1`...), puts the git tag `v<version>` on the commit, then builds the image with this version. Nothing has to be edited.
+`zestdb --version` prints the version. Each push to `main` takes the next one: `docker.yml` adds one to the last number published (`1.0.0`, `1.0.1`...), puts the git tag `v<version>` on the commit, then builds the image with this version. Nothing has to be edited.
 
 For a new minor or major version, change `project(ZestDB VERSION 1.0 ...)` in `CMakeLists.txt` in a pull request: the last number starts again at 0.
 
@@ -215,6 +216,7 @@ The branch must be up to date with its target, and only merge commits are allowe
 │   ├── ShardManager.{hpp,cpp}    # shard routing and parallel bulk ops
 │   ├── Shard.{hpp,cpp}           # per-shard storage engine + compactor
 │   ├── IndexManager.{hpp,cpp}    # key index, in memory and in the INDEX file
+│   ├── KeyHash.hpp               # hashes that give a key its shard
 │   ├── KeyTree.{hpp,cpp}         # B+tree of the keys, used by the index
 │   ├── StorageManager.{hpp,cpp}  # segment lifecycle management
 │   ├── DataSegment.{hpp,cpp}     # append-only value segments

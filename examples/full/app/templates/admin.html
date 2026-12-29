@@ -43,7 +43,7 @@
 <section id="live">
   <div class="card">
     <p class="muted">Every change of the shop's keys, pushed by <code>observe</code> from the primary, then to this page by server-sent events (<span id="liveState">connecting</span>).
-      Leave this tab open and change a price, restock or place an order in another window. A sale that expires sends no event.</p>
+      Leave this tab open and change a price, restock or place an order in another window. A sale that ends shows up as <code>expire</code>.</p>
     <table><thead><tr><th>Time</th><th>seq</th><th>Event</th><th>Key</th><th>Value</th></tr></thead><tbody id="liveRows"></tbody></table>
   </div>
 </section>

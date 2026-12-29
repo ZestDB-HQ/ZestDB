@@ -2,6 +2,7 @@
 
     python watch.py sw sensor:              # every change of the keys starting with sensor:
     python watch.py eq user:1 --on del      # only the deletions of one key
+    python watch.py sw session: --on set expire
 """
 import argparse
 import os
@@ -15,7 +16,7 @@ warnings.filterwarnings("ignore", category=zestdb.InsecureConnectionWarning)
 parser = argparse.ArgumentParser()
 parser.add_argument("match", choices=[m.value for m in zestdb.Match])
 parser.add_argument("pattern")
-parser.add_argument("--on", choices=[e.value for e in zestdb.EventType])
+parser.add_argument("--on", nargs="+", choices=[e.value for e in zestdb.EventType], help="set and del by default")
 args = parser.parse_args()
 
 with (
@@ -28,6 +29,6 @@ with (
             if event.type is zestdb.EventType.SET:
                 print(f"#{event.seq} {event.key} = {event.value!r}", flush=True)
             else:
-                print(f"#{event.seq} {event.key} deleted", flush=True)
+                print(f"#{event.seq} {event.key} {'expired' if event.type is zestdb.EventType.EXPIRE else 'deleted'}", flush=True)
     except KeyboardInterrupt:
         pass

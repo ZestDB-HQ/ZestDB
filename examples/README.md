@@ -65,7 +65,7 @@ uvicorn main:app --reload        # ZEST_HOST, ZEST_PORT, ZEST_USER and ZEST_PASS
 
 ## observe
 
-Python scripts (3.11+) for `observe`, through [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py). They need a server that has the command, on `127.0.0.1:7321` with the user `bob`/`bob` of the repository's [`config.yaml`](../config.yaml) (`ZEST_HOST`, `ZEST_PORT`, `ZEST_USER` and `ZEST_PASSWORD` override them).
+Python scripts (3.11+) for `observe`, through [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py). They need ZestDB 1.0.0 or later, on `127.0.0.1:7321` with the user `bob`/`bob` of the repository's [`config.yaml`](../config.yaml) (`ZEST_HOST`, `ZEST_PORT`, `ZEST_USER` and `ZEST_PASSWORD` override them).
 
 ```bash
 cd observe
@@ -76,8 +76,8 @@ python mirror.py                 # answers from a local copy of the config: keys
 
 Then change some keys from the server's REPL, such as `s config:theme "dark"`.
 
-- [`watch.py`](observe/watch.py): the basic loop. `--on set` or `--on del` keeps one kind of event.
-- [`mirror.py`](observe/mirror.py): a thread keeps a `dict` up to date, so reads cost no round trip. It observes before it reads the keys, and does both again after a lost connection, because the changes made meanwhile are not sent again.
+- [`watch.py`](observe/watch.py): the basic loop. `--on` chooses the events, among `set`, `del` and `expire` (the end of a TTL).
+- [`mirror.py`](observe/mirror.py): a thread keeps a `dict` up to date, so reads cost no round trip. It observes before it reads the keys, so that it misses no change, and does both again after a lost connection. For a large copy, `resume` asks for the changes made meanwhile instead (see [the guide of the client](https://zestdb-hq.github.io/zestdb-py/guide/#following-changes)).
 
 The admin panel of [`full/`](#full) shows the same thing in a web app.
 
@@ -178,7 +178,7 @@ The shop writes to the primary as `shop` (role `write`) and reads its catalog fr
 - **Shop:** accounts (`setnx`), sessions renewed on every page (`expire`), a cart of counters (`incr`, `decr`, `persist`, `delby`), sales that expire (`setex`, `ttl`). Orders go through [`shop.lua`](full/app/shop.lua): `call checkout` takes the stock, writes the order and empties the cart in one transaction (`zest.multi`), and its triggers check prices and sales, delete a product's keys with it, and audit each order.
 - **Admin panel** (`/admin`):
   - Replication: the state of each node, refreshed every second (role, link, `nextSeq`, lag). A test writes 1, 1000 or 10000 keys on the primary (or 1 key 20 times), then shows how long each replica took to catch up.
-  - A live feed of every change of the products, prices, stocks, sales and orders: one `observe` on the primary, sent on to each open page as server-sent events.
+  - A live feed of every change of the products, prices, stocks, sales (their end included) and orders: one `observe` on the primary, sent on to each open page as server-sent events.
   - A console that sends any command to any node, as admin. A write on a replica gives code `312`.
   - A key browser by node and prefix (`keys`, `count`), with values and TTLs.
   - The connections (`clients`, `clients kill`) and the slow commands (`slowlog`) of the primary, which also writes an audit log.

@@ -1,7 +1,7 @@
 """A local copy of some keys that follows the database: reading it costs no round trip.
 
 Good for settings or feature flags, read often and changed rarely. Run it, then change `config:` keys from another client.
-Keys that expire stay in the copy, since `observe` only sends the expiries on request: do not mirror keys with a TTL.
+A key that expires leaves the copy too, within about 50 ms.
 """
 import os
 import threading
@@ -32,7 +32,7 @@ class Mirror:
         while True:
             try:
                 # Observe first, then read: a write made in between is seen twice instead of being missed
-                with self._client.observe(Match.PREFIX, self._prefix) as stream:
+                with self._client.observe(Match.PREFIX, self._prefix, on=list(EventType)) as stream:
                     self._data = self._client.get_by(Match.PREFIX, self._prefix)
                     self._loaded.set()
                     for event in stream:
@@ -41,7 +41,7 @@ class Mirror:
                         else:
                             self._data.pop(event.key, None)
             except zestdb.ConnectionError:
-                time.sleep(1)  # the changes made meanwhile are lost: start over with a full read
+                time.sleep(1)  # then start over with a full read (`resume` would avoid it, for a large copy)
 
 
 if __name__ == "__main__":

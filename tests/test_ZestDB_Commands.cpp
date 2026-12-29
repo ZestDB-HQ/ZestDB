@@ -6,6 +6,7 @@
 #include <format>
 #include <fstream>
 #include <future>
+#include <iostream>
 #include <libzippp/libzippp.h>
 #include <map>
 #include <regex>
@@ -1732,6 +1733,25 @@ TEST_CASE("ZestDB restore brings the database back to the archived state", "[com
     ZestDB reopened;
     REQUIRE(reopened.get("a").response == "1");
     REQUIRE(reopened.get("d").response == "after");
+}
+
+TEST_CASE("ZestDB restore only warns about a WAL that holds records", "[commands][restore]") {
+    TempDbDir tmp("zestdb_test_restore_wal", "", 29749);
+    fs::create_directories(tmp.dir / "archive");
+    const std::string header("ZWAL\x01", 5);
+    writeZip(tmp.dir / "archive" / "a.zip", { { "shards/0/WAL", header }, { "shards/1/WAL", header + "record" } });
+
+    std::ostringstream captured;
+    auto* old = std::cout.rdbuf(captured.rdbuf()); // for the whole life of the database, whose threads log too
+    ResultType::Code code{};
+    {
+        ZestDB db;
+        code = db.execCmd("restore a.zip").code;
+    }
+    std::cout.rdbuf(old);
+    REQUIRE(code == ResultType::Code::Success);
+    REQUIRE(captured.str().find("shards/0/WAL is not empty") == std::string::npos);
+    REQUIRE(captured.str().find("shards/1/WAL is not empty") != std::string::npos);
 }
 
 TEST_CASE("ZestDB restore only accepts archive names from ArchiveStoragePath", "[commands][restore]") {

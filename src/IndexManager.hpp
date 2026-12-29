@@ -151,7 +151,7 @@ namespace Zest {
 
         /// Replays the INDEX file into memory. A record whose checksum fails is skipped up to the next valid one,
         /// and an unreadable tail (a record cut by a crash) is truncated. A crash can also keep a record but not its value:
-        /// the key then keeps its previous record.
+        /// the key then keeps its previous record, which also replaces the other one in the file.
         void loadIndexIntoMemory(const std::function<bool(const IndexEntry&)>& isStored, bool cleanStop);
 
         /// Sets `liveSize` and `treeMemory` from memoryTree; the caller holds `mtx`.

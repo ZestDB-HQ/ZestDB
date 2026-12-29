@@ -224,6 +224,31 @@ TEST_CASE_METHOD(IndexManagerFixture, "IndexManager keeps the current INDEX when
     REQUIRE(reloaded.size() == 3);
 }
 
+TEST_CASE_METHOD(IndexManagerFixture, "IndexManager forgets the records whose value is not on disk, even if it cannot rewrite the file", "[indexmanager][compaction]") {
+    settings.IndexPath = testDir / "index" / "INDEX"; // apart from DbPath, where the constructor deletes INDEX.tmp
+    fs::create_directories(settings.IndexPath.parent_path());
+    {
+        IndexManager im(settings);
+        im.insert(makeEntry("changed", 1));
+        im.insert(makeEntry("changed", 2));
+        im.insert(makeEntry("new", 2));
+        im.insert(makeEntry("other", 1));
+    }
+    const auto before = fs::file_size(settings.IndexPath);
+    fs::create_directories(testDir / "index" / "INDEX.tmp" / "full"); // the INDEX cannot be rewritten, as on a full disk
+    {
+        IndexManager im(settings, [](const IndexEntry& entry) { return entry.segmentId == 1; });
+        REQUIRE(im.search("changed").segmentId == 1);
+        REQUIRE(im.size() == 2);
+    }
+    REQUIRE(fs::file_size(settings.IndexPath) == before);
+
+    IndexManager next(settings); // as if other values now took the place of the missing ones
+    REQUIRE(next.search("changed").segmentId == 1);
+    REQUIRE(next.search("new").segmentId == INVALID_SEGMENT_ID);
+    REQUIRE(next.search("other").segmentId == 1);
+}
+
 TEST_CASE_METHOD(IndexManagerFixture, "IndexManager flush with changes", "[indexmanager]") {
     IndexManager im(settings);
     im.insert(makeEntry("a", 1, 0));

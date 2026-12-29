@@ -140,6 +140,14 @@ namespace Zest {
                 } else if (cleanStop || !isStored || isStored(entry)) {
                     this->memoryTree.put(entry.key, toLocation(entry));
                 } else {
+                    // Replaced in place by what the key had before, which takes no space: on a full disk, compact() cannot
+                    // rewrite the file, and the next values could take the place that this record points to
+                    const std::optional<Location> old = this->memoryTree.find(entry.key);
+                    IndexEntry previous = old ? toEntry(entry.key, *old) : entry;
+                    previous.isTombstone = !old;
+                    const std::string record = encodeRecord(previous);
+                    this->index.seekp(static_cast<std::streamoff>(pos));
+                    this->index.write(record.data(), static_cast<std::streamsize>(record.size()));
                     missing++;
                 }
                 pos = next;
@@ -163,6 +171,9 @@ namespace Zest {
                 ZestLog(LogLevel::Error, std::format("IndexManager - Skipped {} corrupted bytes in {}: the records they held are lost", skipped, this->indexPath.string()));
             }
             if (missing > 0) {
+                if (!flush_and_fsync(this->index, this->indexPath)) {
+                    throw std::runtime_error(std::format("cannot remove the records of {} whose value is not on disk", this->indexPath.string()));
+                }
                 ZestLog(LogLevel::Warning, std::format("IndexManager - Ignored {} records of {} whose value is not on disk", missing, this->indexPath.string()));
             }
             if (goodEnd < data.size()) {

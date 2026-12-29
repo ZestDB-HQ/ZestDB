@@ -8,7 +8,10 @@ WORKDIR /src
 COPY CMakeLists.txt ./
 COPY src ./src
 RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DZESTDB_BUILD_TESTS=OFF \
-    && cmake --build build --target zestdb --parallel 6
+    && cmake --build build --target zestcore --parallel 6
+# After the long step, which stays in the cache when only the version changes
+ARG VERSION=
+RUN cmake -B build -DZESTDB_VERSION="$VERSION" && cmake --build build --target zestdb
 
 FROM ubuntu:26.04
 

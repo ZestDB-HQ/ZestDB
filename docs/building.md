@@ -144,10 +144,18 @@ In CI, the summary is shown on the run's page and the HTML report is attached as
   - The Linux builds keep their ccache between the pushes of a pull request, so only its first run compiles everything.
 - `docs.yml` runs when the documentation changes: it builds [the site](#documentation-site) on a pull request, and publishes it from `main`. It needs *Settings > Pages > Source* set to *GitHub Actions*.
 - `docker.yml` runs on each push to `main` or `dev` (a merged pull request), builds the image and pushes it to Docker Hub:
-  - from `main`: `latest` and `sha-<commit>`;
+  - from `main`: `latest`, `<version>` and `sha-<commit>`;
   - from `dev`: `dev` and `dev-sha-<commit>`.
 
   It needs the `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` repository secrets.
+
+### Version
+
+`zestdb --version` prints the version. Each push to `main` takes the next one: `docker.yml` adds one to the last number (`1.0.0`, `1.0.1`...), puts the git tag `v<version>` on the commit, then builds the image with this version. Nothing has to be edited.
+
+For a new minor or major version, change `project(ZestDB VERSION 1.0 ...)` in `CMakeLists.txt` in a pull request: the last number starts again at 0.
+
+The other builds print `1.0-dev`, and the image of `dev` prints `1.0-dev-<commit>`. To build a given version yourself: `cmake -DZESTDB_VERSION=1.0.0 ...`, or `docker build --build-arg VERSION=1.0.0 .`
 
 ## Documentation site
 

@@ -106,9 +106,13 @@ static int run(int argc, char** argv) {
     return 0;
 }
 
-/// Runs the server; a startup failure (missing config.yaml, invalid setting, port in use...) is logged instead of
-/// ending in std::terminate.
+/// Prints the version (`--version`) or runs the server; a startup failure (missing config.yaml, invalid setting, port in
+/// use...) is logged instead of ending in std::terminate.
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--version") {
+        std::cout << "ZestDB " ZESTDB_VERSION "\n";
+        return 0;
+    }
     try {
         const int code = run(argc, argv);
         std::cout.flush();

@@ -76,12 +76,8 @@ namespace Zest {
 
         std::filesystem::remove(this->settings.DbPath / "INDEX.tmp");
 
+        close_file(open_file(this->indexPath)); // creates it, or throws: compact() would replace an INDEX it could not read by an empty one
         this->index.open(this->indexPath, std::ios::in | std::ios::out | std::ios::binary);
-        if (!this->index.is_open()) {
-            this->index.open(this->indexPath, std::ios::out | std::ios::binary);
-            this->index.close();
-            this->index.open(this->indexPath, std::ios::in | std::ios::out | std::ios::binary);
-        }
 
         this->loadIndexIntoMemory(isStored);
         this->compact();
@@ -107,6 +103,9 @@ namespace Zest {
         this->index.clear();
         this->index.seekg(0, std::ios::beg);
         const std::string data((std::istreambuf_iterator<char>(this->index)), std::istreambuf_iterator<char>());
+        if (data.size() != std::filesystem::file_size(this->indexPath)) {
+            throw std::runtime_error("cannot read the whole of " + this->indexPath.string());
+        }
         this->index.clear();
 
         if (data.empty()) {

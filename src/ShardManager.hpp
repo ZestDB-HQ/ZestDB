@@ -82,7 +82,7 @@ namespace Zest {
         /// Blocks the compaction of every shard for as long as the returned locks live (used while an archive copies the files).
         std::vector<std::shared_lock<std::shared_mutex>> pauseCompaction();
         /// Reads the WAL of every shard, with those that an unfinished flush left, replays all the records through `execCmdFunc` in sequence order, then flushes.
-        /// If `execCmdFunc` throws, the WALs stay as they are, for the next start.
+        /// If `execCmdFunc` throws or a WAL cannot be opened, this throws and the WALs stay as they are, for the next start.
         void replayAllWAL(const std::function<std::string(const std::string&)>& execCmdFunc);
         /// `stored` is the result of a read: Success if its value equals `expected`, KeyNotFound or ValueMismatch
         /// otherwise. With a null `expected`, Success if the key does not exist, KeyExists otherwise.
@@ -118,7 +118,7 @@ namespace Zest {
         void chooseHash();
 
         Settings settings;
-        bool keepWAL = false;               // the replay did not end: the WALs still hold writes that no shard has
+        bool keepWAL = false;               // the replay has not ended: the WALs still hold writes that no shard has
         std::filesystem::path flushingPath; // where flush() moves the WALs, in a folder named after the next sequence number
         std::mutex flushMtx;                // held by a whole flush()
         int numShards;

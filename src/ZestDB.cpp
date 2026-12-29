@@ -20,6 +20,7 @@
 #include <thread>
 #include <unordered_set>
 
+#include "File.hpp"
 #include "IndexManager.hpp"
 #include "JsonPointer.hpp"
 #include "Logger.hpp"
@@ -289,6 +290,7 @@ namespace Zest {
         if (!fs::exists(this->settings.DbPath)) {
             fs::create_directories(this->settings.DbPath);
         }
+        this->folderLock = std::make_unique<FolderLock>(this->settings.DbPath); // before anything reads or moves its files
         // A crash between the two renames of a restore: the data is only there
         const fs::path previous = this->settings.DbPath / ".restore-previous";
         if (fs::exists(previous) && !fs::exists(this->settings.DbPath / "shards")) {

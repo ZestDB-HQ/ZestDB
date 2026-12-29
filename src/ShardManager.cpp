@@ -485,10 +485,12 @@ namespace Zest {
     }
 
     void ShardManager::replayAllWAL(const std::function<std::string(const std::string&)>& execCmdFunc) {
+        this->keepWAL = true;             // until the end: anything below may throw
         std::vector<fs::path> unfinished; // the oldest flush first
-        std::error_code ec;
-        for (auto it = fs::directory_iterator(this->flushingPath, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
-            unfinished.push_back(it->path());
+        if (fs::exists(this->flushingPath)) {
+            for (const auto& entry : fs::directory_iterator(this->flushingPath)) {
+                unfinished.push_back(entry.path());
+            }
         }
         std::sort(unfinished.begin(), unfinished.end());
 
@@ -514,7 +516,6 @@ namespace Zest {
             WAL::advanceSequence(allWalEntries.back().seq + 1);
         }
 
-        this->keepWAL = true;
         for (const auto& entry : allWalEntries) {
             ZestLog(LogLevel::Debug, std::format("WAL replay command: {}", entry.cmd));
             std::string result = execCmdFunc(entry.cmd);

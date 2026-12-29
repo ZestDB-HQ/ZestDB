@@ -122,6 +122,20 @@ TEST_CASE_METHOD(WALFixture, "WAL writes again a header cut by a crash", "[wal]"
     REQUIRE(wal.getCmds().size() == 1);
 }
 
+TEST_CASE_METHOD(WALFixture, "WAL keeps the records of a file it cannot read", "[wal]") {
+    {
+        WAL wal(settings, walPath);
+        REQUIRE(wal.append("one"));
+    }
+    fs::permissions(walPath, fs::perms::owner_write); // Windows and root can still read it
+    {
+        const WAL unreadable(settings, walPath);
+    }
+    fs::permissions(walPath, fs::perms::owner_read | fs::perms::owner_write);
+    WAL wal(settings, walPath);
+    REQUIRE(wal.getCmds().size() == 1);
+}
+
 TEST_CASE_METHOD(WALFixture, "WAL preserves command with newlines", "[wal]") {
     WAL wal(settings, walPath);
     wal.append("line1\nline2");

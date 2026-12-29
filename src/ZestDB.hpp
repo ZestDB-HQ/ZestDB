@@ -28,6 +28,8 @@ namespace httplib {
 
 namespace Zest {
 
+    class FolderLock;
+
     /// A change as the observers see it: a key got a value, was deleted, or expired.
     struct KeyEvent {
         enum class Type {
@@ -429,7 +431,7 @@ namespace Zest {
         /// Checks a write: read-only mode, key and value sizes, empty value, jsonOnly. Most checks are skipped during the
         /// WAL replay, so a stricter configuration does not drop data that was accepted before.
         ResultType checkWrite(const std::string& key, const std::string& value) const;
-        /// Loads config.yaml and creates DbPath.
+        /// Loads config.yaml, then creates DbPath and locks it. Throws if another server uses it.
         void boot();
         /// Every method that takes a key calls it, so the limit of a user holds for the commands and for the scripts it
         /// calls: PermissionDenied for a key outside the caller's prefix, InvalidKey for a key longer than MaxKeySize.
@@ -479,6 +481,7 @@ namespace Zest {
 
         // Declared first so they are built before, and destroyed after, everything that uses them
         Settings settings;
+        std::unique_ptr<FolderLock> folderLock; // on DbPath
         asio::io_context ioCtx;
         std::unique_ptr<httplib::Server> srv;
 

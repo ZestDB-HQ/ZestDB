@@ -2835,6 +2835,45 @@ TEST_CASE("A crash in the middle of a restore keeps the previous data", "[comman
     REQUIRE(db.get("a").response == "1");
 }
 
+TEST_CASE("ZestDB does not start without one of its files, and loses nothing", "[commands]") {
+    TempDbDir tmp("zestdb_test_unusable_file", "fsyncOnWrite: false\n", testPort());
+    const fs::path shard = tmp.dir / "db" / "shards" / "0";
+    {
+        ZestDB db;
+        for (int i = 0; i < 100; i++) {
+            REQUIRE(db.set(std::format("k{}", i), "v").code == ResultType::Code::Success);
+        }
+    }
+    Settings s;
+    s.fsyncOnWrite = false;
+    REQUIRE(WAL(s, shard / "WAL").append(R"(s replayed "v")"));
+
+    for (const char* name : { "INDEX", "seg/1.seg", "WAL" }) {
+        INFO(name);
+        fs::rename(shard / name, tmp.dir / "aside");
+        fs::create_directory(shard / name); // nobody can open a folder as a file, not even root
+        REQUIRE_THROWS_WITH(ZestDB(), Catch::Matchers::ContainsSubstring(fs::path(name).filename().string()));
+        fs::remove(shard / name);
+        fs::rename(tmp.dir / "aside", shard / name);
+    }
+    fs::rename(shard / "INDEX", tmp.dir / "aside");
+    REQUIRE_THROWS_WITH(ZestDB(), Catch::Matchers::ContainsSubstring("INDEX is missing"));
+    fs::rename(tmp.dir / "aside", shard / "INDEX");
+    ZestDB db;
+    REQUIRE(db.execCmd("count").response == "101");
+}
+
+TEST_CASE("Only one ZestDB can use a folder", "[commands]") {
+    TempDbDir tmp("zestdb_test_lock", "", testPort());
+    {
+        ZestDB db;
+        REQUIRE(db.set("k", "v").code == ResultType::Code::Success);
+        REQUIRE_THROWS_WITH(ZestDB(), Catch::Matchers::ContainsSubstring("another ZestDB"));
+    }
+    ZestDB db;
+    REQUIRE(db.get("k").response == "v");
+}
+
 TEST_CASE("Writing config.yaml keeps its permissions and reports a failure", "[commands][config]") {
     TempDbDir tmp("zestdb_test_config_write", "users:\n  - user: root\n    role: admin\n    password: r\n", testPort());
     const fs::path config = tmp.dir / "config.yaml";

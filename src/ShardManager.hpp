@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "KeyHash.hpp"
 #include "Settings.hpp"
 #include "Shard.hpp"
 #include "ThreadPool.hpp"
@@ -113,6 +114,8 @@ namespace Zest {
     private:
         /// Index of the shard that owns `key`.
         int getShardId(const std::string& key) const;
+        /// Sets `hashKey` to the hash that finds the keys already in the shards.
+        void chooseHash();
 
         Settings settings;
         bool keepWAL = false;               // the replay did not end: the WALs still hold writes that no shard has
@@ -122,8 +125,7 @@ namespace Zest {
         std::vector<std::unique_ptr<Shard>> shards;
         std::unique_ptr<ThreadPool> threadPool;
         ThreadPool syncPool; // for syncWAL(): the pattern commands of `threadPool` must not wait for the disk, nor make it wait
-
-        static constexpr auto hashFunction = std::hash<std::string>{};
+        KeyHash hashKey = KEY_HASHES.front();
     };
 
 } // namespace Zest

@@ -7,6 +7,7 @@
 #include <mutex>
 #include <thread>
 
+#include "KeyHash.hpp"
 #include "ShardManager.hpp"
 
 using namespace Zest;
@@ -282,6 +283,70 @@ TEST_CASE_METHOD(ShardManagerFixture, "ShardManager routing consistency", "[shar
     auto r1 = sm.get("consistent_key");
     auto r2 = sm.get("consistent_key");
     REQUIRE(r1.response == r2.response);
+}
+
+TEST_CASE("The hashes of the keys are the same on every system", "[shardmanager]") {
+    // Changing one of these values loses the keys of the existing databases
+    const std::string key = "user:42:\xC3\xA9t\xC3\xA9"; // one block, then a tail with bytes over 127
+    CHECK(murmurHash("") == 0x553e93901e462a6e);
+    CHECK(murmurHash("12345678") == 0x8c5b90a33a04dca5);
+    CHECK(murmurHash(key) == 0x1a8fc43d548bef5);
+    CHECK(fnv1aHash("") == 0xcbf29ce484222325);
+    CHECK(fnv1aHash("a") == 0xaf63dc4c8601ec8c);
+    CHECK(fnv1aHash(key) == 0x94993d6e168240f4);
+
+    // The databases created before used std::hash
+    std::string text;
+    for (int size = 0; size < 40; ++size) {
+#if defined(__GLIBCXX__)
+        CHECK(murmurHash(text) == std::hash<std::string>{}(text));
+#elif defined(_MSC_VER)
+        CHECK(fnv1aHash(text) == std::hash<std::string>{}(text));
+#endif
+        text += static_cast<char>(200 + size);
+    }
+}
+
+TEST_CASE_METHOD(ShardManagerFixture, "ShardManager reads a database whatever the system that created it", "[shardmanager]") {
+    const KeyHash hash = GENERATE(&murmurHash, &fnv1aHash);
+    const auto key = [](int i) { return "key" + std::to_string(i); };
+    {
+        std::vector<std::unique_ptr<Shard>> shards;
+        for (int i = 0; i < 4; ++i) {
+            shards.push_back(std::make_unique<Shard>(settings, i));
+        }
+        for (int i = 0; i < 100; ++i) {
+            shards[hash(key(i)) % 4]->set(key(i), "old");
+        }
+    }
+    for (int start = 0; start < 2; ++start) { // the new keys must go with the others: the second start finds them all too
+        ShardManager sm(settings, 4);
+        for (int i = 0; i < 100 + (start * 100); ++i) {
+            CAPTURE(hash == &murmurHash, start, i);
+            REQUIRE(sm.get(key(i)).code == ResultType::Code::Success);
+        }
+        for (int i = 50; i < 200; ++i) {
+            sm.set(key(i), "new");
+        }
+        REQUIRE(sm.count(ValidationRule{}).affectedRows == 200);
+    }
+}
+
+TEST_CASE_METHOD(ShardManagerFixture, "ShardManager keeps the hash that finds the most keys", "[shardmanager]") {
+    {
+        std::vector<std::unique_ptr<Shard>> shards;
+        for (int i = 0; i < 4; ++i) {
+            shards.push_back(std::make_unique<Shard>(settings, i));
+        }
+        for (int i = 0; i < 100; ++i) { // created on Windows, then an older version wrote a few keys on Linux
+            const std::string key = "key" + std::to_string(i);
+            shards[(i < 90 ? fnv1aHash(key) : murmurHash(key)) % 4]->set(key, "value");
+        }
+    }
+    ShardManager sm(settings, 4);
+    for (int i = 0; i < 90; ++i) {
+        REQUIRE(sm.get("key" + std::to_string(i)).code == ResultType::Code::Success);
+    }
 }
 
 TEST_CASE_METHOD(ShardManagerFixture, "ShardManager refuses a reply over MAX_REPLY_SIZE", "[shardmanager]") {

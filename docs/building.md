@@ -215,6 +215,7 @@ The branch must be up to date with its target, and only merge commits are allowe
 │   ├── ShardManager.{hpp,cpp}    # shard routing and parallel bulk ops
 │   ├── Shard.{hpp,cpp}           # per-shard storage engine + compactor
 │   ├── IndexManager.{hpp,cpp}    # key index, in memory and in the INDEX file
+│   ├── KeyHash.hpp               # hashes that give a key its shard
 │   ├── KeyTree.{hpp,cpp}         # B+tree of the keys, used by the index
 │   ├── StorageManager.{hpp,cpp}  # segment lifecycle management
 │   ├── DataSegment.{hpp,cpp}     # append-only value segments

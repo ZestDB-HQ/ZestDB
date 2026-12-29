@@ -76,6 +76,7 @@ namespace Zest {
         this->watch_deadline();
         if (std::holds_alternative<asio::ssl::stream<tcp::socket>>(stream_)) {
             auto& ssl_stream = std::get<asio::ssl::stream<tcp::socket>>(stream_);
+            this->waitingForRequest_ = true;
             ssl_stream.async_handshake(asio::ssl::stream_base::server, [self = this->shared_from_this()](std::error_code ec) {
                 if (ec) {
                     self->close_stream();
@@ -113,7 +114,7 @@ namespace Zest {
 
     void Session::drain() {
         this->draining_ = true;
-        // A request or the handshake is in progress: do_read_size() closes the session once it is answered
+        // A request is in progress: do_read_size() closes the session once it is answered
         if (!this->waitingForRequest_) {
             return;
         }
@@ -993,7 +994,7 @@ namespace Zest {
     void Server::do_accept() {
         const size_t index = this->nextWorker_++ % this->workers_.size();
         this->acceptor_.async_accept(this->workers_[index]->get_executor(), [this, index](std::error_code ec, tcp::socket socket) {
-            if (ec == asio::error::operation_aborted) {
+            if (ec == asio::error::operation_aborted || this->stopped_) { // stop() would not drain this session
                 return;
             }
             if (ec) {

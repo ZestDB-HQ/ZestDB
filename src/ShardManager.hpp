@@ -36,7 +36,8 @@ namespace Zest {
     /// Single-key methods return their shard's result unchanged; see Shard for what each one does.
     class ShardManager {
     public:
-        /// Opens `numShardsCount` shards under `<DbPath>/shards/` and a thread pool with one thread per hardware thread.
+        /// Opens `numShardsCount` shards under `<DbPath>/shards/` and a thread pool with one thread per hardware thread. Throws
+        /// if a file of a shard is missing (see Shard) or cannot be opened.
         ShardManager(Settings& baseSettings, int numShardsCount);
         /// Flushes and stops every shard.
         ~ShardManager();
@@ -76,8 +77,9 @@ namespace Zest {
         /// Moves the WALs to `<DbPath>/shards/flushing/`, flushes every shard in parallel, then deletes the moved WALs. The
         /// requests go on meanwhile: the writes only wait while the WALs are moved. If a step fails, all the moved WALs are kept
         /// until the next flush that succeeds, since the replay needs every shard's records to keep their global order.
-        void flush();
-        /// flush(), then stops every shard.
+        /// @return false if the WALs were kept.
+        bool flush();
+        /// flush(), then stops every shard and writes `shards/CLEAN`.
         void stop();
         /// Blocks the compaction of every shard for as long as the returned locks live (used while an archive copies the files).
         std::vector<std::shared_lock<std::shared_mutex>> pauseCompaction();
@@ -120,6 +122,7 @@ namespace Zest {
         Settings settings;
         bool keepWAL = false;               // the replay has not ended: the WALs still hold writes that no shard has
         std::filesystem::path flushingPath; // where flush() moves the WALs, in a folder named after the next sequence number
+        std::filesystem::path cleanPath;    // `shards/CLEAN`, there from a stop that left everything on disk to the next start
         std::mutex flushMtx;                // held by a whole flush()
         int numShards;
         std::vector<std::unique_ptr<Shard>> shards;

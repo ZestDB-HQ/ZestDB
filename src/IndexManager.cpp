@@ -68,7 +68,7 @@ namespace Zest {
 
     } // namespace
 
-    IndexManager::IndexManager(Settings& set, const std::function<bool(const IndexEntry&)>& isStored, std::function<bool()> syncLog)
+    IndexManager::IndexManager(Settings& set, const std::function<bool(const IndexEntry&)>& isStored, std::function<bool()> syncLog, bool cleanStop)
         : settings(set),
           syncWAL(std::move(syncLog)) {
         ZestLog(LogLevel::Info, "Opening INDEX file...");
@@ -79,7 +79,7 @@ namespace Zest {
         close_file(open_file(this->indexPath)); // creates it, or throws: compact() would replace an INDEX it could not read by an empty one
         this->index.open(this->indexPath, std::ios::in | std::ios::out | std::ios::binary);
 
-        this->loadIndexIntoMemory(isStored);
+        this->loadIndexIntoMemory(isStored, cleanStop);
         this->compact();
     }
 
@@ -98,7 +98,7 @@ namespace Zest {
         return { entry.offset, entry.segmentId, entry.size, entry.expiresAt, entry.valueCrc };
     }
 
-    void IndexManager::loadIndexIntoMemory(const std::function<bool(const IndexEntry&)>& isStored) {
+    void IndexManager::loadIndexIntoMemory(const std::function<bool(const IndexEntry&)>& isStored, bool cleanStop) {
         std::unique_lock<std::mutex> lock(this->mtx);
         this->index.clear();
         this->index.seekg(0, std::ios::beg);
@@ -107,6 +107,12 @@ namespace Zest {
             throw std::runtime_error("cannot read the whole of " + this->indexPath.string());
         }
         this->index.clear();
+        const auto refuse = [](const std::filesystem::path& file) {
+            throw std::runtime_error(std::format("{} is missing or cut: is this copy of the database complete? If the file is lost, delete shards/CLEAN to start without its keys", file.string()));
+        };
+        if (cleanStop && data.size() < INDEX_MAGIC.size()) {
+            refuse(this->indexPath);
+        }
 
         if (data.empty()) {
             this->pending = INDEX_MAGIC;
@@ -131,13 +137,26 @@ namespace Zest {
                 pendingSkip = 0;
                 if (entry.isTombstone) {
                     this->memoryTree.erase(entry.key);
-                } else if (!isStored || isStored(entry)) {
+                } else if (cleanStop || !isStored || isStored(entry)) {
                     this->memoryTree.put(entry.key, toLocation(entry));
                 } else {
                     missing++;
                 }
                 pos = next;
                 goodEnd = next;
+            }
+            if (cleanStop && goodEnd < data.size()) {
+                refuse(this->indexPath);
+            }
+            if (cleanStop && isStored) {
+                // Only the last record of each key counts: a compaction may have deleted the segments of the others
+                this->memoryTree.scan("", [&](std::string_view, const Location& loc) {
+                    const IndexEntry entry = toEntry("", loc);
+                    if (!entry.isExpired() && !isStored(entry)) {
+                        refuse(this->indexPath.parent_path() / "seg" / std::format("{}.seg", loc.segmentId));
+                    }
+                    return true;
+                });
             }
 
             if (skipped > 0) {

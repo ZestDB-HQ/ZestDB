@@ -40,17 +40,17 @@ namespace Zest {
         }
     }
 
-    Shard::Shard(Settings& baseSettings, int shardIdNum)
+    Shard::Shard(Settings& baseSettings, int shardIdNum, bool cleanStop)
         : settings(baseSettings),
           shardId(shardIdNum) {
-        this->boot();
+        this->boot(cleanStop);
     }
 
     Shard::~Shard() {
         this->stop();
     }
 
-    void Shard::boot() {
+    void Shard::boot(bool cleanStop) {
         fs::path shardPath = this->settings.DbPath / "shards" / std::to_string(shardId);
         fs::path indexPath = shardPath / "INDEX";
         fs::path walPath = shardPath / "WAL";
@@ -100,7 +100,7 @@ namespace Zest {
         this->settings.WalPath = walPath;
 
         this->storageManager = std::make_unique<StorageManager>(this->settings);
-        this->indexManager = std::make_unique<IndexManager>(this->settings, [this](const IndexEntry& entry) { return this->storageManager->contains(entry); }, [this] { return this->wal->sync(); });
+        this->indexManager = std::make_unique<IndexManager>(this->settings, [this](const IndexEntry& entry) { return this->storageManager->contains(entry); }, [this] { return this->wal->sync(); }, cleanStop);
 
         this->cache = std::make_unique<LRUCache>(this->settings.CacheSize, this->settings.CacheMemory / NUM_SHARDS);
 

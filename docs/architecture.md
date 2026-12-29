@@ -117,6 +117,7 @@ ZestDB follows a layered design where each layer is independently testable:
 - A flush thread periodically syncs in-memory changes (index and segments) to disk at a configurable `FlushInterval`. The commands go on during the syncs: the writes only wait while the WALs are moved, which takes a few milliseconds (more with `fsyncOnWrite`, as their last records must be synced first). The commands that need the server for themselves (`reload`, `scfg`, `user`, `save` and `restore`) wait for the flush to end, and the others go on meanwhile.
 - A compactor thread per shard checks every second how much of its segment data is dead (overwritten or deleted values). It compacts the index and the segments once half of the data is dead, or after `CompactingInterval` seconds at most, which also drops the expired keys. Only one shard compacts at a time, to spare the disk. Its commands go on meanwhile: they only wait for short steps in memory, a few milliseconds each on 1 million keys, and never for its disk syncs (with `fsyncOnWrite`, the writes wait once for the sync of the last WAL records). A slow disk that these syncs keep busy can still delay their own writes.
 - On boot, an index record whose value did not reach the disk before a crash is ignored: its key keeps its previous value, then the WAL replays the writes it holds. A file that exists but cannot be opened stops the server instead, as its keys would be dropped for good. So does a missing `INDEX` whose shard still holds values.
+- A graceful stop leaves everything on disk, then creates the file `CLEAN`. The next start deletes it once every shard is open. While it is there, no crash can explain a missing or cut `INDEX` or segment: it stops the server too, before the `INDEX` is rewritten without its keys.
 
 ## Data storage model
 
@@ -129,6 +130,7 @@ The database directory (`DbPath`) is organized as follows:
   scripts/
     <name>.lua     # Lua scripts, loaded at startup
   shards/
+    CLEAN          # there from a graceful stop to the next start
     <shard_id>/
       INDEX        # binary index of key -> (segment, offset, size)
       WAL          # write-ahead log of mutating commands

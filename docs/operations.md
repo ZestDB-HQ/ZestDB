@@ -14,7 +14,7 @@ It logs the reason and stops at once, without losing anything, when:
 
 - **Another ZestDB uses the same `DbPath`.** The server holds a lock on the file `LOCK` of that folder. The system releases it when the process ends, even after a crash, so there is no file to delete. On a network share without locks, the server only logs a warning.
 - **A data file (`INDEX`, `WAL` or `.seg`) cannot be opened**: wrong permissions, too many open files or, on Windows, another program that holds it. Fix the cause, then start the server again.
-- **The `INDEX` of a shard is missing, but not its values**: the folder is an incomplete copy.
+- **An `INDEX` or a `.seg` is missing or cut since a graceful stop**: the folder is an incomplete copy. Copy it again. If the file is lost, delete `shards/CLEAN` in `DbPath` to start without its keys; for a missing `INDEX`, delete the folder of its shard too. After a crash, only an `INDEX` that is missing while its shard still holds values stops the server, as the crash can explain the rest.
 
 ## Stopping
 
@@ -23,7 +23,7 @@ It logs the reason and stops at once, without losing anything, when:
 1. The server stops accepting connections.
 2. Idle sessions are closed at once.
 3. A session processing a request finishes it, runs every command of the batch and sends the reply, then closes. Sessions still busy after 5 seconds are closed without their reply.
-4. Every shard is flushed to disk.
+4. Every shard is flushed to disk. The file `shards/CLEAN` then tells the next start that nothing may be missing.
 
 A client that loses its connection without a reply cannot know whether its last request was applied. The writes of a request that ran are in the WAL either way, so retry it only if it is safe to apply twice.
 

@@ -54,7 +54,7 @@ The server refuses to start when:
 - A role is unknown, or a [`keyPrefix`](#limiting-a-user-to-a-key-prefix) is empty, holds a space or belongs to an `admin` or a `replica`.
 - A rate limit, `CacheMemory` or `historySize` is not positive (`burst` must be at least 1).
 - A replica has no `primary`, `user` or `password`.
-- Another ZestDB uses `DbPath`, a data file cannot be opened, or an `INDEX` is missing (see [running the server](operations.md#running-the-server)).
+- Another ZestDB uses `DbPath`, or a data file cannot be opened, is missing or is cut (see [running the server](operations.md#running-the-server)).
 
 A `MaxKeySize` above 256 is lowered to 256.
 

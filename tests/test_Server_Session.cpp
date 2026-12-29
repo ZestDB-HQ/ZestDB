@@ -460,6 +460,25 @@ TEST_CASE_METHOD(SessionFixture, "Stopping the server closes idle sessions witho
     REQUIRE(unauthenticated.send("Authorization: bob." + sha256("bobbob")).empty());
 }
 
+TEST_CASE_METHOD(SessionFixture, "Stopping the server does not wait for the connections it is accepting", "[session][shutdown]") {
+    REQUIRE(db->loadScript("slow", "zest.register_function('slow', function() for i = 1, 4000000 do end return 'done' end)").code == ResultType::Code::Success);
+    Client first; // on the thread that accepts the connections, so the others have to wait
+    REQUIRE(login(first, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    const auto busy = std::async(std::launch::async, [&first] { return first.sendBatch(std::vector<std::string>(10, "call slow")); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Client next;
+    asio::io_context io;
+    std::vector<asio::ip::tcp::socket> waiting;
+    for (int i = 0; i < 100; i++) {
+        waiting.emplace_back(io).connect({ asio::ip::address_v4::loopback(), TEST_DB_PORT });
+    }
+    REQUIRE_FALSE(next.send("g k").empty()); // the server is now accepting those behind it
+
+    const auto start = std::chrono::steady_clock::now();
+    db->stop();
+    REQUIRE(std::chrono::steady_clock::now() - start < std::chrono::seconds(3));
+}
+
 TEST_CASE_METHOD(SessionFixture, "Session runs the first commands of a batch that exceeds the rate limit and refuses the rest", "[session][ratelimit]") {
     Client c;
     REQUIRE(c.send("Authorization: limited." + sha256("limitedl")).find(codeOf(ResultType::Code::Success)) != std::string::npos);

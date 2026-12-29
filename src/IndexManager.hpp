@@ -56,7 +56,8 @@ namespace Zest {
         /// Opens (or creates) the INDEX file, loads it into memory, then compacts it. Throws if the file cannot be opened or read.
         /// @param isStored  tells whether the value of an entry is in its segment: the records that point to a missing one are ignored.
         /// @param syncLog   syncs the WAL, called before the file is written without a push() (see `pending`). False if it failed.
-        IndexManager(Settings& set, const std::function<bool(const IndexEntry&)>& isStored = {}, std::function<bool()> syncLog = {});
+        /// @param cleanStop the last stop left everything on disk: throws, before any change, if the INDEX is cut or a value missing.
+        IndexManager(Settings& set, const std::function<bool(const IndexEntry&)>& isStored = {}, std::function<bool()> syncLog = {}, bool cleanStop = false);
         ~IndexManager();
 
         /// Location of `key`, or an entry with `INVALID_SEGMENT_ID` if the key does not exist or has expired.
@@ -151,7 +152,7 @@ namespace Zest {
         /// Replays the INDEX file into memory. A record whose checksum fails is skipped up to the next valid one,
         /// and an unreadable tail (a record cut by a crash) is truncated. A crash can also keep a record but not its value:
         /// the key then keeps its previous record.
-        void loadIndexIntoMemory(const std::function<bool(const IndexEntry&)>& isStored);
+        void loadIndexIntoMemory(const std::function<bool(const IndexEntry&)>& isStored, bool cleanStop);
 
         /// Sets `liveSize` and `treeMemory` from memoryTree; the caller holds `mtx`.
         void recomputeSizes();

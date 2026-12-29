@@ -30,6 +30,7 @@ expect_exit() {
         if ! kill -0 $pid 2>/dev/null; then
             wait $pid; code=$?
             [ $code = 0 ] || fail "$1: exit code $code"
+            [ -f db/shards/CLEAN ] || fail "$1: the stop was not clean"
             exec 3>&-
             return
         fi

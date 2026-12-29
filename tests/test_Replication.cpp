@@ -326,6 +326,15 @@ TEST_CASE("Replication over TLS checks the primary's certificate", "[replication
         // A certificate its CA did not sign: the handshake fails, and nothing is replicated
         CHECK_FALSE(wary.db->getReplicator()->connected());
         CHECK(wary.db->execCmd("g a").code == ResultType::Code::KeyNotFound);
+
+        // A client that never starts its handshake does not hold the stop
+        asio::io_context io;
+        asio::ip::tcp::socket silent(io);
+        silent.connect({ asio::ip::address_v4::loopback(), 29661 });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        const auto start = std::chrono::steady_clock::now();
+        primary.stop();
+        CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(3));
     }
     fs::remove_all(root);
 }

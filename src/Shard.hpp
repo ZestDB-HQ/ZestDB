@@ -26,7 +26,9 @@ namespace Zest {
     class Shard {
     public:
         /// Opens or creates the shard's files, checks the index against the segments, warms the cache and starts the compactor.
-        Shard(Settings& baseSettings, int shardIdNum);
+        /// Throws if the INDEX is missing but not the values. With `cleanStop` (the last stop left everything on disk, so no crash
+        /// can explain it), also throws if the INDEX or a segment is missing or cut.
+        Shard(Settings& baseSettings, int shardIdNum, bool cleanStop = false);
         /// Stops the compactor and flushes the data.
         ~Shard();
 
@@ -172,7 +174,7 @@ namespace Zest {
 
     private:
         /// Creates the folder and files if needed, opens the components and starts the compactor thread.
-        void boot();
+        void boot(bool cleanStop);
         /// Warms the cache with up to `CacheSize` values on startup.
         void fillCache();
         /// First half of compact(): copies the live values of the segments before `current` that are less than half live to the

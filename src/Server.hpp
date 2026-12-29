@@ -249,7 +249,7 @@ namespace Zest {
         std::deque<std::string> write_queue_;
         size_t unsent_ = 0;              // bytes of write_queue_
         bool closing_ = false;           // close once the queue is written
-        bool waitingForRequest_ = false; // idle: waiting for the length of the next request
+        bool waitingForRequest_ = false; // idle: waiting for the TLS handshake, or for the length of the next request
         bool paused_ = false;            // no request is read until the queue gets shorter
         bool draining_ = false;          // the server is stopping, or the user was revoked
     };

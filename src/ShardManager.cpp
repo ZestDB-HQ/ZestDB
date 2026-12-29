@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <format>
+#include <fstream>
 #include <future>
 #include <map>
 #include <regex>
@@ -21,12 +22,21 @@ namespace Zest {
     ShardManager::ShardManager(Settings& baseSettings, int numShardsCount)
         : settings(baseSettings),
           flushingPath(baseSettings.DbPath / "shards" / "flushing"),
+          cleanPath(baseSettings.DbPath / "shards" / "CLEAN"),
           numShards(numShardsCount),
           threadPool(std::make_unique<ThreadPool>(std::thread::hardware_concurrency() > 0 ? std::thread::hardware_concurrency() : 8)),
           syncPool(static_cast<size_t>(numShardsCount)) {
+        // `CLEAN` can be out of date, as the older versions leave it there. If the server has crashed since, there is something to replay
+        std::error_code ec;
+        bool cleanStop = fs::exists(this->cleanPath) && !fs::exists(this->flushingPath);
         for (int i = 0; i < this->numShards; ++i) {
-            this->shards.push_back(std::make_unique<Shard>(baseSettings, i));
+            const std::uintmax_t walSize = fs::file_size(baseSettings.DbPath / "shards" / std::to_string(i) / "WAL", ec);
+            cleanStop = cleanStop && (ec || walSize <= WAL::HEADER_SIZE);
         }
+        for (int i = 0; i < this->numShards; ++i) {
+            this->shards.push_back(std::make_unique<Shard>(baseSettings, i, cleanStop));
+        }
+        fs::remove(this->cleanPath, ec); // only now, so that a start that failed fails again
         this->chooseHash();
     }
 
@@ -290,9 +300,9 @@ namespace Zest {
         return reply;
     }
 
-    void ShardManager::flush() {
+    bool ShardManager::flush() {
         if (this->keepWAL) {
-            return;
+            return false;
         }
         std::lock_guard<std::mutex> turn(this->flushMtx);
         this->syncWAL(); // so that little is left to sync under the locks
@@ -319,7 +329,7 @@ namespace Zest {
         }
         if (!ok) {
             ZestLog(LogLevel::Error, "ShardManager - a shard failed to flush, keeping every WAL");
-            return;
+            return false;
         }
         // Renamed first: a crash during the deletion must not leave a part of the records
         const fs::path flushed = this->flushingPath.parent_path() / "flushed";
@@ -332,12 +342,16 @@ namespace Zest {
             }
             fs::remove_all(flushed, ec);
         }
+        return true;
     }
 
     void ShardManager::stop() {
-        this->flush();
+        const bool flushed = this->flush();
         for (auto& shard : this->shards) {
             shard->stop();
+        }
+        if (flushed) {
+            std::ofstream(this->cleanPath) << "The last stop was clean, so no file may be missing at the next start.\n";
         }
     }
 

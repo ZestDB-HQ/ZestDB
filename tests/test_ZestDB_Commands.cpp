@@ -2863,6 +2863,52 @@ TEST_CASE("ZestDB does not start without one of its files, and loses nothing", "
     REQUIRE(db.execCmd("count").response == "101");
 }
 
+TEST_CASE("ZestDB does not start on an incomplete copy of its folder, and loses nothing", "[commands]") {
+    TempDbDir tmp("zestdb_test_incomplete_copy", "fsyncOnWrite: false\n", testPort());
+    const fs::path shards = tmp.dir / "db" / "shards";
+    const fs::path whole = tmp.dir / "whole";
+    {
+        ZestDB db;
+        for (int i = 0; i < 100; i++) {
+            REQUIRE(db.set(std::format("k{}", i), "v").code == ResultType::Code::Success);
+        }
+        REQUIRE_FALSE(fs::exists(shards / "CLEAN")); // after a crash, a value may be missing
+    }
+    fs::copy(shards / "1", whole, fs::copy_options::recursive);
+    const auto refuses = [&](const std::string& name) {
+        INFO(name);
+        for (int i = 0; i < 2; i++) { // the first start changes nothing for the second one
+            REQUIRE_THROWS_WITH(ZestDB(), Catch::Matchers::ContainsSubstring(fs::path(name).filename().string() + " is missing"));
+        }
+        fs::copy(whole, shards / "1", fs::copy_options::recursive | fs::copy_options::overwrite_existing);
+    };
+    for (const char* name : { "INDEX", "seg/1.seg" }) {
+        const fs::path file = shards / "1" / name;
+        fs::resize_file(file, fs::file_size(file) - 1);
+        refuses(name);
+        fs::resize_file(file, 0);
+        refuses(name);
+        fs::remove(file);
+        refuses(name);
+    }
+    fs::remove_all(shards / "1");
+    refuses("INDEX");
+    {
+        ZestDB db;
+        REQUIRE(db.execCmd("count").response == "100");
+    }
+
+    // Without `CLEAN`, or with records that a crash of an older version left, a value may be missing
+    fs::remove(shards / "1" / "seg" / "1.seg");
+    fs::remove(shards / "CLEAN");
+    REQUIRE(std::stoi(ZestDB().execCmd("count").response) < 100);
+    fs::remove(shards / "2" / "seg" / "1.seg");
+    Settings s;
+    s.fsyncOnWrite = false;
+    REQUIRE(WAL(s, shards / "0" / "WAL").append(R"(s replayed "v")"));
+    REQUIRE(ZestDB().execCmd("exists replayed").response == "true");
+}
+
 TEST_CASE("Only one ZestDB can use a folder", "[commands]") {
     TempDbDir tmp("zestdb_test_lock", "", testPort());
     {

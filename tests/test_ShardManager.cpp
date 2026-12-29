@@ -183,6 +183,19 @@ TEST_CASE_METHOD(ShardManagerFixture, "ShardManager keeps the moved WALs until a
     REQUIRE(sm.getShards()[1]->getWAL().getCmds().empty());
 }
 
+TEST_CASE_METHOD(ShardManagerFixture, "ShardManager calls a stop clean only once everything is on disk", "[shardmanager][wal]") {
+    const fs::path shards = testDir / "shards";
+    {
+        ShardManager sm(settings, 1);
+        REQUIRE(sm.getShards()[0]->getWAL().append("kept"));
+        std::ofstream(shards / "flushing") << "in the way of the folder of the moved WALs";
+    }
+    REQUIRE_FALSE(fs::exists(shards / "CLEAN"));
+    fs::remove(shards / "flushing");
+    ShardManager(settings, 1);
+    REQUIRE(fs::exists(shards / "CLEAN"));
+}
+
 // A `multi` is logged in one shard only: if the shards moved their WAL in turn, one that stays could be older than one that goes
 TEST_CASE_METHOD(ShardManagerFixture, "ShardManager moves no WAL while a write is in progress on any shard", "[shardmanager][wal]") {
     ShardManager sm(settings, 2);

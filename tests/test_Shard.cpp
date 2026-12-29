@@ -545,7 +545,7 @@ TEST_CASE_METHOD(ShardFixture, "Shard compaction frees the dead segments even if
         check(shard);
     }
     fs::remove_all(tmpPath);
-    Shard reopened(settings, 0);
+    Shard reopened(settings, 0, true); // the old records of the INDEX point to deleted segments: no value is missing
     check(reopened);
 }
 

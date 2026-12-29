@@ -226,7 +226,7 @@ The branch must be up to date with its target, and only merge commits are allowe
 │   ├── PerfMonitoring.{hpp,cpp}  # statistics counters
 │   ├── ThreadPool.{hpp,cpp}      # parallel task execution
 │   ├── Logger.{hpp,cpp}          # multi-level colored logging
-│   ├── File.hpp                  # fsync helper
+│   ├── File.hpp                  # open, lock and fsync helpers
 │   ├── Checksum.hpp              # CRC-32 helper (zlib)
 │   ├── main.cpp                  # entry point, REPL, signal handling
 │   └── lib/                      # vendored third-party headers

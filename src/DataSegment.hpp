@@ -16,7 +16,7 @@ namespace Zest {
     /// A segment is full once its size reaches `SegSize`, and the StorageManager then opens the next one.
     class DataSegment {
     public:
-        /// Opens (or creates) the segment file and positions the write offset at its end.
+        /// Opens (or creates) the segment file and positions the write offset at its end. Throws a std::system_error if it cannot.
         DataSegment(Settings& set, uint32_t segmentId);
         /// Writes what is still in memory and closes the file.
         ~DataSegment();
@@ -51,7 +51,7 @@ namespace Zest {
         std::atomic<unsigned long> currentOffset;
         Settings& settings;
         std::filesystem::path path;
-        std::intptr_t file = -1; // the file descriptor, or the HANDLE on Windows; -1 (INVALID_HANDLE_VALUE) if it could not be opened
+        std::intptr_t file; // the file descriptor, or the HANDLE on Windows
 
         std::mutex syncMtx;                       // held for a whole flush(): a second one waits until the data is on disk
         std::mutex mtx;                           // guards the writes and `pending`

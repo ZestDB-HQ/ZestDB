@@ -95,6 +95,29 @@ TEST_CASE_METHOD(StorageManagerFixture, "StorageManager copies stored values and
     REQUIRE(sm.read(entry).empty());
 }
 
+TEST_CASE_METHOD(StorageManagerFixture, "StorageManager keeps a segment it cannot delete until the next compaction", "[storagemanager][compaction]") {
+    StorageManager sm(settings);
+    const auto entry = sm.append("value");
+    const fs::path segment = testDir / "seg" / "1.seg";
+    fs::rename(segment, testDir / "aside");
+    fs::create_directories(segment / "x"); // on Windows, a program that reads the segment is enough
+    REQUIRE_NOTHROW(sm.removeUnusedSegments({}));
+    REQUIRE(sm.read(entry) == "value");
+    fs::remove(segment / "x");
+    sm.removeUnusedSegments({});
+    REQUIRE(sm.read(entry).empty());
+}
+
+TEST_CASE_METHOD(StorageManagerFixture, "StorageManager refuses the values as long as it cannot create a segment", "[storagemanager]") {
+    settings.SegSize = 10;
+    StorageManager sm(settings);
+    REQUIRE(sm.append("1234567890").segmentId == 1);
+    fs::create_directory(testDir / "seg" / "2.seg"); // nobody can open a folder as a file, not even root
+    REQUIRE(sm.append("new").segmentId == INVALID_SEGMENT_ID);
+    fs::remove(testDir / "seg" / "2.seg");
+    REQUIRE(sm.append("new").segmentId == 2);
+}
+
 TEST_CASE_METHOD(StorageManagerFixture, "StorageManager flush", "[storagemanager]") {
     StorageManager sm(settings);
     sm.append("test");

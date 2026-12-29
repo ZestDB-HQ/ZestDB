@@ -56,6 +56,11 @@ namespace Zest {
         fs::path walPath = shardPath / "WAL";
 
         if (!fs::exists(indexPath)) {
+            // With a new INDEX, the next compaction would delete the segments as unused
+            const auto holdsValues = [](const fs::directory_entry& segment) { return segment.is_regular_file() && segment.file_size() > 0; };
+            if (fs::exists(shardPath / "seg") && std::ranges::any_of(fs::directory_iterator(shardPath / "seg"), holdsValues)) {
+                throw std::runtime_error(std::format("{} is missing, but its shard holds values: is this copy of the database complete?", indexPath.string()));
+            }
             ZestLog(LogLevel::Info, std::format("Creating INDEX for shard {} at {}", shardId, indexPath.string()));
 
             if (auto parent = indexPath.parent_path(); !fs::exists(parent)) {
@@ -145,7 +150,11 @@ namespace Zest {
                 if (!turn.owns_lock()) {
                     continue; // another shard is compacting: try again at the next check
                 }
-                this->compact();
+                try {
+                    this->compact();
+                } catch (const std::exception& e) { // which would end the whole server
+                    ZestLog(LogLevel::Error, std::format("Compactor - shard {} was not compacted: {}", this->shardId, e.what()));
+                }
                 turn.unlock();
                 lastCompaction = std::chrono::steady_clock::now();
                 deadAfterLast = this->deadBytes();

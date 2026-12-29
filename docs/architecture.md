@@ -56,7 +56,7 @@ ZestDB follows a layered design where each layer is independently testable:
 - Small writes are grouped in memory, up to 8 KB per segment, before they go to the file; the WAL covers them until the next flush. A read takes its value from there if it is not in the file yet. Otherwise it reads the file at the value's offset, without a lock, so several threads can read the same segment at once.
 - When a segment reaches the configured capacity (`SegSize`), a new segment is automatically created (segment rotation).
 - Deletes are implemented as tombstones rather than physical removal, keeping the append-only model.
-- Unused (fully obsolete) segments are physically removed during compaction.
+- Unused (fully obsolete) segments are physically removed during compaction. One that cannot be deleted (on Windows, another program may be reading it) stays until the next compaction.
 
 ## In-memory index
 
@@ -116,7 +116,7 @@ ZestDB follows a layered design where each layer is independently testable:
 
 - A flush thread periodically syncs in-memory changes (index and segments) to disk at a configurable `FlushInterval`. The commands go on during the syncs: the writes only wait while the WALs are moved, which takes a few milliseconds (more with `fsyncOnWrite`, as their last records must be synced first). The commands that need the server for themselves (`reload`, `scfg`, `user`, `save` and `restore`) wait for the flush to end, and the others go on meanwhile.
 - A compactor thread per shard checks every second how much of its segment data is dead (overwritten or deleted values). It compacts the index and the segments once half of the data is dead, or after `CompactingInterval` seconds at most, which also drops the expired keys. Only one shard compacts at a time, to spare the disk. Its commands go on meanwhile: they only wait for short steps in memory, a few milliseconds each on 1 million keys, and never for its disk syncs (with `fsyncOnWrite`, the writes wait once for the sync of the last WAL records). A slow disk that these syncs keep busy can still delay their own writes.
-- On boot, an index record whose value did not reach the disk before a crash is ignored: its key keeps its previous value, then the WAL replays the writes it holds.
+- On boot, an index record whose value did not reach the disk before a crash is ignored: its key keeps its previous value, then the WAL replays the writes it holds. A file that exists but cannot be opened stops the server instead, as its keys would be dropped for good. So does a missing `INDEX` whose shard still holds values.
 
 ## Data storage model
 
@@ -124,6 +124,7 @@ The database directory (`DbPath`) is organized as follows:
 
 ```
 <DbPath>/
+  LOCK               # empty, locked by the server that uses the folder
   replication.state  # on a replica: its position in the primary's writes
   scripts/
     <name>.lua     # Lua scripts, loaded at startup

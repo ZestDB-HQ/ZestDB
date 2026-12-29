@@ -17,7 +17,8 @@ namespace Zest {
     /// It knows nothing about keys; the IndexManager maps each key to the location this class returns.
     class StorageManager {
     public:
-        /// Opens every `<DbPath>/seg/<id>.seg` file, or creates segment 1 in an empty folder.
+        /// Opens every `<DbPath>/seg/<id>.seg` file, or creates segment 1 in an empty folder. Throws if one cannot be opened:
+        /// its keys would be dropped from the index, as if their values had been lost.
         StorageManager(Settings& set);
 
         /// Writes `value` to the current segment, zstd-compressed when that makes it smaller, opening a new segment when it is full.
@@ -37,7 +38,8 @@ namespace Zest {
         /// True if `entry` points inside the written part of an existing segment (used to drop index entries left by a crash).
         bool contains(const IndexEntry& entry) const;
 
-        /// Closes and deletes every segment before `end` whose id is not in `used` (called by compaction).
+        /// Closes and deletes every segment before `end` whose id is not in `used` (called by compaction). One that cannot be
+        /// deleted stays open, for the next call: on Windows, another program may be reading it.
         void removeUnusedSegments(const std::unordered_set<uint32_t>& used, uint32_t end = INVALID_SEGMENT_ID);
 
         /// fsyncs every segment that was written to, or only those of `ids`. @return false if one of them failed.
@@ -55,6 +57,10 @@ namespace Zest {
 
         /// Writes the already compressed bytes to the current segment, opening a new one when they do not fit, if `mayOpen`.
         IndexEntry appendStored(const std::string& value, bool mayOpen);
+
+        /// Makes a new segment the current one; the caller holds `mtx`. Null if its file cannot be created (too many open
+        /// files...): the write is then refused, and the next one tries again.
+        DataSegment* openNextSegment();
 
         /// The bytes at `entry`'s location, or an empty string if they cannot be read or do not match `entry.valueCrc`.
         std::string readStored(const IndexEntry& entry);

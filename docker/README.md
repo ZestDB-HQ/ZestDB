@@ -37,6 +37,7 @@ docker run -dit --name zestdb \
 | `/data/config.yaml` | Configuration |
 
 - **Use named volumes** (`-v name:/data/db`): without them Docker creates anonymous volumes that a new `docker run` does not reuse.
+- **One container per `/data/db` volume**: a second one stops at once with `another ZestDB is using /data/db`.
 - **The container runs a REPL**:
   - `docker attach zestdb` gives you a `zestdb>` prompt with admin rights, and `Ctrl+P` `Ctrl+Q` detaches.
   - This needs `-it` (here `-dit`); without it the server runs but nothing reads the terminal.

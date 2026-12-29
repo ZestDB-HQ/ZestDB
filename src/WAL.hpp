@@ -55,7 +55,8 @@ namespace Zest {
 
         /// Reads every record of the file up to the first one that is cut by a crash or fails its checksum.
         std::vector<WalEntry> getCmds();
-        /// Adds the records of the file at `path` to `entries`, as getCmds() does. A missing file has none.
+        /// Adds the records of the file at `path` to `entries`, as getCmds() does. A missing file has none. Throws if it cannot
+        /// be opened: going on without its records would lose them.
         /// @return false if the reading stopped before the end of the file.
         static bool read(const std::filesystem::path& path, std::vector<WalEntry>& entries);
 
@@ -77,7 +78,7 @@ namespace Zest {
         std::uintmax_t writtenSize = 0;  // size of the file up to its last whole record
         bool torn = false;               // a write failed (full disk): the file may end with a part of `pending`
 
-        /// Opens the file, emptied if it has no whole header.
+        /// Opens the file, emptied if it has no whole header. If it cannot, `wal` stays closed.
         void open();
         /// Moves `pending` to the file. After a failure, the next call first cuts what the failed one left.
         bool writePending();

@@ -42,17 +42,19 @@ namespace Zest {
         std::string head(WAL_MAGIC.size(), '\0');
         std::ifstream in(this->WalPath, std::ios::binary);
         in.read(head.data(), static_cast<std::streamsize>(head.size()));
-        // A header cut by a crash is written again, or the records after it would be unreadable
-        const bool isNew = in.gcount() < static_cast<std::streamsize>(head.size());
-        this->hasRecords = !isNew && in.peek() != std::ifstream::traits_type::eof();
         in.close();
+        std::error_code ec;
+        const std::uintmax_t size = std::filesystem::file_size(this->WalPath, ec);
+        // A header cut by a crash is written again, or the records after it would be unreadable. By the size of the file: one
+        // that cannot be read now may hold records
+        const bool isNew = ec || size < head.size();
+        this->hasRecords = !isNew && size > head.size();
 
         if (isNew) {
             std::ofstream(this->WalPath, std::ios::binary | std::ios::trunc) << WAL_MAGIC;
-        } else if (head != WAL_MAGIC) {
+        } else if (in && head != WAL_MAGIC) {
             ZestLog(LogLevel::Warning, std::format("WAL - {} has a damaged file header, reading its records anyway", this->WalPath.string()));
         }
-        std::error_code ec;
         this->writtenSize = std::filesystem::file_size(this->WalPath, ec);
         this->wal.open(this->WalPath, std::ios::in | std::ios::out | std::ios::binary | std::ios::app);
         if (ec || !this->wal.is_open() || this->writtenSize < WAL_MAGIC.size()) {
@@ -188,11 +190,14 @@ namespace Zest {
     }
 
     bool WAL::read(const std::filesystem::path& path, std::vector<WalEntry>& entries) {
-        std::ifstream in(path, std::ios::binary | std::ios::ate);
-        if (!in) {
-            return !std::filesystem::exists(path);
+        if (!std::filesystem::exists(path)) {
+            return true;
         }
-        std::streamoff left = in.tellg() - static_cast<std::streamoff>(WAL_MAGIC.size());
+        std::streamoff left = static_cast<std::streamoff>(std::filesystem::file_size(path)) - static_cast<std::streamoff>(WAL_MAGIC.size());
+        std::ifstream in(path, std::ios::binary);
+        if (!in) {
+            throw open_error(path);
+        }
 
         in.seekg(static_cast<std::streamoff>(WAL_MAGIC.size()), std::ios::beg);
         uint32_t size;

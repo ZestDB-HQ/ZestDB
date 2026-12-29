@@ -10,6 +10,12 @@ make run            # or ./bin/zestdb
 
 The process also starts the HTTP monitoring server and an interactive REPL. Type `q` / `quit` to exit gracefully.
 
+It logs the reason and stops at once, without losing anything, when:
+
+- **Another ZestDB uses the same `DbPath`.** The server holds a lock on the file `LOCK` of that folder. The system releases it when the process ends, even after a crash, so there is no file to delete. On a network share without locks, the server only logs a warning.
+- **A data file (`INDEX`, `WAL` or `.seg`) cannot be opened**: wrong permissions, too many open files or, on Windows, another program that holds it. Fix the cause, then start the server again.
+- **The `INDEX` of a shard is missing, but not its values**: the folder is an incomplete copy.
+
 ## Stopping
 
 `q` in the REPL, `Ctrl+C` (`SIGINT`) and `SIGTERM` all stop the server gracefully:
@@ -72,11 +78,11 @@ docker run -it -p 7321:7321 -p 1237:1237 \
 - Automatic archiving at a configurable `ArchiveCreationDelay` (in seconds), resuming from the most recent archive on restart. It can be disabled entirely with `AutoArchiveSaving`.
 - Manual archiving on demand via the `save` command (admin role).
 - Commands are blocked only while the last writes are flushed and the file sizes recorded: a first flush runs before that, without blocking them. Compaction is paused while the flushed files are copied to a snapshot, and the zip is built from that copy.
-- `ArchiveRetention` keeps the N most recent archives and deletes the older ones.
+- `ArchiveRetention` keeps the N most recent archives and deletes the older ones, once the new one is on disk.
 - `lsaves` (admin role) lists the available archives, oldest first.
 - `restore <archive.zip>` (admin role) replaces the database with an archive of `ArchiveStoragePath`.
   - The archive is extracted first while the database keeps serving; commands are then blocked only while the shards are closed, swapped and reopened.
-  - If anything fails, the previous data is kept. If the server stops in the middle, the next start goes back to it.
+  - If anything fails, the previous data is kept. If the server stops in the middle, the next start goes back to it. The restored files are on disk before the previous ones are deleted, so a power cut leaves one of the two, whole.
   - The archive's WAL is not replayed (archives are taken right after a flush, so it is empty).
   - Only the data is restored: the scripts currently loaded are kept.
 

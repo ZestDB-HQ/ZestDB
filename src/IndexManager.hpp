@@ -53,7 +53,7 @@ namespace Zest {
     /// Lookups and scans only read memory. Expired keys stay in memory until the next compaction, but every read skips them.
     class IndexManager {
     public:
-        /// Opens (or creates) the INDEX file, loads it into memory, then compacts it.
+        /// Opens (or creates) the INDEX file, loads it into memory, then compacts it. Throws if the file cannot be opened or read.
         /// @param isStored  tells whether the value of an entry is in its segment: the records that point to a missing one are ignored.
         /// @param syncLog   syncs the WAL, called before the file is written without a push() (see `pending`). False if it failed.
         IndexManager(Settings& set, const std::function<bool(const IndexEntry&)>& isStored = {}, std::function<bool()> syncLog = {});

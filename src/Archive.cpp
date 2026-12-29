@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -17,6 +18,7 @@
 #include <thread>
 #include <unordered_set>
 
+#include "File.hpp"
 #include "IndexManager.hpp"
 #include "Logger.hpp"
 #include "ZestDB.hpp"
@@ -73,6 +75,10 @@ namespace Zest {
         }
 
         std::error_code ec;
+        if (!sync_to_disk(written)) { // the older ones, deleted below, may be the only good archives left
+            fs::remove(written, ec);
+            return false;
+        }
         if (retention > 0) {
             std::vector<fs::path> archives;
             for (const auto& entry : fs::directory_iterator(archivePath, ec)) {
@@ -227,12 +233,12 @@ namespace Zest {
                 continue;
             }
             fs::create_directories(out.parent_path());
-            std::ofstream file(out, std::ios::binary | std::ios::trunc);
+            std::fstream file(out, std::ios::out | std::ios::binary | std::ios::trunc);
             if (out.filename() == "WAL") {
                 if (entry.getSize() > WAL::HEADER_SIZE) {
                     ZestLog(LogLevel::Warning, std::format("Restore: {} is not empty and is not replayed", name.generic_string()));
                 }
-            } else if (entry.readContent(file) != LIBZIPPP_OK || !file.flush()) {
+            } else if (entry.readContent(file) != LIBZIPPP_OK || !flush_and_fsync(file, out)) { // the previous data is deleted soon after
                 archive.close();
                 return ResultType::Code::RestoreFailed;
             }
@@ -317,7 +323,13 @@ namespace Zest {
                         fs::rename(previous, dbPath / "shards", ec);
                     }
                     restored = false;
-                    this->shardManager = std::make_unique<ShardManager>(this->settings, NUM_SHARDS);
+                    try {
+                        this->shardManager = std::make_unique<ShardManager>(this->settings, NUM_SHARDS);
+                    } catch (const std::exception& reason) {
+                        ZestLog(LogLevel::Critical, std::format("Restore: the previous data cannot be opened either, ZestDB stopped: {}", reason.what()));
+                        std::cout.flush();
+                        std::_Exit(1); // every other thread needs the shards
+                    }
                 }
                 // The dates are those of the previous data: the next observer that wants the expiries reads them again
                 std::lock_guard<std::mutex> logLock(this->replicationLog->lock());

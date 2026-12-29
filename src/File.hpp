@@ -6,17 +6,87 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <stdexcept>
+#include <system_error>
 
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 
 #include "Logger.hpp"
 
 namespace Zest {
+
+    /// To throw when a file of the database cannot be opened, with the reason that the system just gave.
+    inline std::system_error open_error(const std::filesystem::path& path) {
+#ifdef _WIN32
+        const int code = static_cast<int>(GetLastError());
+#else
+        const int code = errno;
+#endif
+        return { code, std::system_category(), "cannot open " + path.string() };
+    }
+
+    /// Opens the file at `path` to read and write it, or creates it. Throws if it cannot.
+    /// @return its file descriptor, or its HANDLE on Windows.
+    inline std::intptr_t open_file(const std::filesystem::path& path) {
+#ifdef _WIN32
+        const auto file = reinterpret_cast<std::intptr_t>(CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+#else
+        const std::intptr_t file = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+#endif
+        if (file == -1) { // INVALID_HANDLE_VALUE too
+            throw open_error(path);
+        }
+        return file;
+    }
+
+    inline void close_file(std::intptr_t file) {
+#ifdef _WIN32
+        CloseHandle(reinterpret_cast<HANDLE>(file));
+#else
+        ::close(static_cast<int>(file));
+#endif
+    }
+
+    /// Keeps every other server out of a folder as long as it lives, with a lock on its file `LOCK`. The system releases the
+    /// lock when the process ends, even killed.
+    class FolderLock {
+    public:
+        /// Throws if another server holds the lock.
+        explicit FolderLock(const std::filesystem::path& folder)
+            : file(open_file(folder / "LOCK")) {
+#ifdef _WIN32
+            // Past the end of the file: no other program can read a locked byte, and a backup reads the whole file
+            const bool locked = LockFile(reinterpret_cast<HANDLE>(this->file), 0, 1, 1, 0) != 0;
+            const bool taken = !locked && GetLastError() == ERROR_LOCK_VIOLATION;
+#else
+            const bool locked = ::flock(static_cast<int>(this->file), LOCK_EX | LOCK_NB) == 0;
+            const bool taken = !locked && errno == EWOULDBLOCK;
+#endif
+            if (taken) {
+                close_file(this->file);
+                throw std::runtime_error(std::format("another ZestDB is using {}", folder.string()));
+            }
+            if (!locked) { // some network file systems have no locks
+                ZestLog(LogLevel::Warning, std::format("{} cannot be locked: make sure that no other ZestDB uses it", folder.string()));
+            }
+        }
+
+        ~FolderLock() {
+            close_file(this->file);
+        }
+
+        FolderLock(const FolderLock&) = delete;
+        FolderLock& operator=(const FolderLock&) = delete;
+
+    private:
+        std::intptr_t file;
+    };
 
     /// Forces the data of an open file (a file descriptor, or a HANDLE on Windows) from the OS cache to the disk:
     /// `FlushFileBuffers` on Windows, `fsync` on macOS, `fdatasync` elsewhere (the data without the metadata, which is enough

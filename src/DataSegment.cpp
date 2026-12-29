@@ -15,14 +15,6 @@ namespace Zest {
         // Reads and writes at an explicit offset, so that several threads can use the same file at once
 
 #ifdef _WIN32
-        std::intptr_t openFile(const std::filesystem::path& path) {
-            return reinterpret_cast<std::intptr_t>(CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
-        }
-
-        void closeFile(std::intptr_t file) {
-            CloseHandle(reinterpret_cast<HANDLE>(file));
-        }
-
         OVERLAPPED at(uint64_t offset) {
             OVERLAPPED position{};
             position.Offset = static_cast<DWORD>(offset);
@@ -47,14 +39,6 @@ namespace Zest {
             return WriteFile(reinterpret_cast<HANDLE>(file), data, static_cast<DWORD>(std::min<size_t>(size, 1U << 30)), &done, &position) ? static_cast<int64_t>(done) : -1;
         }
 #else
-        std::intptr_t openFile(const std::filesystem::path& path) {
-            return ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0666);
-        }
-
-        void closeFile(std::intptr_t file) {
-            ::close(static_cast<int>(file));
-        }
-
         /// Bytes read, 0 at the end of the file, -1 on an error.
         int64_t readSome(std::intptr_t file, char* data, size_t size, uint64_t offset) {
             ssize_t done = 0;
@@ -80,13 +64,13 @@ namespace Zest {
           currentOffset(0),
           settings(set),
           path(set.DbPath / "seg" / std::format("{}.seg", id)),
-          file(openFile(path)),
+          file(open_file(path)),
           pendingOffset(0) {
         std::error_code ec;
         const std::uintmax_t size = std::filesystem::file_size(this->path, ec);
-        if (this->file == -1 || ec) {
-            ZestLog(LogLevel::Error, std::format("DataSegment::DataSegment - failed to open segment: {}", this->path.string()));
-            return;
+        if (ec) {
+            close_file(this->file); // no destructor after a throw
+            throw std::system_error(ec, "cannot read the size of " + this->path.string());
         }
         this->currentOffset = static_cast<unsigned long>(size);
         this->pendingOffset = static_cast<unsigned long>(size);
@@ -94,9 +78,7 @@ namespace Zest {
 
     DataSegment::~DataSegment() {
         this->writePending();
-        if (this->file != -1) {
-            closeFile(this->file);
-        }
+        close_file(this->file);
     }
 
     unsigned long DataSegment::getWritePosition() const {

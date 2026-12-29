@@ -500,6 +500,7 @@ namespace Zest {
 
     ResultType ZestDB::changeUsers(const std::string& name, bool revoke, const std::function<ResultType(std::unordered_map<std::string, UserEntry>&)>& change) {
         {
+            const std::unique_lock<std::shared_mutex> alone = this->lockAlone(); // `reload` and `scfg` use config.yaml too
             std::unique_lock<std::shared_mutex> usersLock(this->usersMtx);
             std::unordered_map<std::string, UserEntry> updated = this->users;
             ResultType result = change(updated);

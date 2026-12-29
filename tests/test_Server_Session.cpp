@@ -476,7 +476,7 @@ TEST_CASE_METHOD(SessionFixture, "Stopping the server closes idle sessions witho
 
 TEST_CASE_METHOD(SessionFixture, "Stopping the server does not wait for the connections it is accepting", "[session][shutdown]") {
     REQUIRE(db->loadScript("slow", "zest.register_function('slow', function() for i = 1, 4000000 do end return 'done' end)").code == ResultType::Code::Success);
-    Client first; // on the thread that accepts the connections, so the others have to wait
+    Client first;
     REQUIRE(login(first, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
     const auto busy = std::async(std::launch::async, [&first] { return first.sendBatch(std::vector<std::string>(10, "call slow")); });
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -491,6 +491,97 @@ TEST_CASE_METHOD(SessionFixture, "Stopping the server does not wait for the conn
     const auto start = std::chrono::steady_clock::now();
     db->stop();
     REQUIRE(std::chrono::steady_clock::now() - start < std::chrono::seconds(3));
+}
+
+TEST_CASE_METHOD(SessionFixture, "A slow command does not hold the other clients of its thread, nor the new ones", "[session]") {
+    REQUIRE(db->loadScript("slow", R"lua(
+        local function spin() for i = 1, 4000000 do end return "done" end
+        zest.register_function("slow", spin)
+        zest.register_trigger{ name = "slow", phase = "after", event = "set", mode = "eq", pattern = "slow", fn = spin }
+    )lua")
+                .code == ResultType::Code::Success);
+    Client first;
+    REQUIRE(login(first, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    for (unsigned int i = 1; i < std::max(1u, std::thread::hardware_concurrency()); i++) { // the threads take the clients in turn
+        REQUIRE_FALSE(Client().send("Authorization: nobody.").empty());
+    }
+    Client second;
+    REQUIRE(login(second, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+
+    auto busy = std::async(std::launch::async, [&first] { return first.sendBatch(std::vector<std::string>(20, "call slow")); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    REQUIRE_FALSE(second.send("g k").empty());
+    REQUIRE(busy.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout);
+    REQUIRE(Client::countOf(busy.get(), "\"response\":\"done\"") == 20);
+
+    // A trigger still runs on the thread of its client, which must not be the one that accepts the connections
+    busy = std::async(std::launch::async, [&first] { return first.sendBatch(std::vector<std::string>(20, R"(s slow "v")")); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Client third;
+    REQUIRE(login(third, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(busy.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout);
+    REQUIRE(Client::countOf(busy.get(), codeOf(ResultType::Code::Success)) == 20);
+}
+
+TEST_CASE_METHOD(SessionFixture, "Session answers a batch in order, the slow commands included", "[session]") {
+    REQUIRE(db->loadScript("quick", "zest.register_function('quick', function() return zest.get('a') end)").code == ResultType::Code::Success);
+    REQUIRE(db->runsAside("call quick"));
+    REQUIRE(db->runsAside(" GETBY sw a"));
+    REQUIRE(db->runsAside("multi\nset a \"1\"")); // it waits for the disk
+    REQUIRE_FALSE(db->runsAside("get a"));
+
+    Client c;
+    const std::string auth = "Authorization: bob." + sha256("bobbob");
+    std::string reply = c.sendBatch({ auth, R"(s a "1")", "call quick", R"(s a "2")", "getby sw a", "call missing", R"(s a "3")", "call quick" });
+    size_t pos = 0;
+    for (const char* expected : { R"("code":0,"response":"")", R"("code":0,"response":"")", R"("response":"1")", R"("code":0,"response":"")", R"("response":[{"a":"2"}])", R"("code":602)", R"("code":0,"response":"")", R"("response":"3")" }) {
+        INFO(reply);
+        pos = reply.find(expected, pos);
+        REQUIRE(pos != std::string::npos);
+        pos++;
+    }
+    for (int i = 0; i < 10 && db->runsAside("call quick"); i++) { // the first call of a thread also loads the scripts
+        c.send("call quick");
+    }
+    REQUIRE_FALSE(db->runsAside("call quick"));
+
+    // The reply to `observe` comes before the events, even with a slow command after it
+    reply = c.sendBatch({ "observe sw a", "count" });
+    REQUIRE(reply.starts_with("{\"affectedRows\""));
+    REQUIRE(reply.find("historyId") < reply.find(R"("response":"1")"));
+}
+
+TEST_CASE_METHOD(SessionFixture, "A request that only reads does not wait for the writes of the others", "[session][wal]") {
+    const auto logged = [this] {
+        std::uintmax_t size = 0;
+        for (const auto& shard : fs::directory_iterator(testDir / "db" / "shards")) {
+            if (fs::exists(shard.path() / "WAL")) {
+                size += fs::file_size(shard.path() / "WAL");
+            }
+        }
+        return size;
+    };
+    Client c;
+    REQUIRE(login(c, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    const auto before = logged();
+    REQUIRE(db->execCmd(R"(s k "v")", Role::Admin, false).code == ResultType::Code::Success); // not synced yet
+    REQUIRE(c.send("g k").find(R"("response":"v")") != std::string::npos);
+    REQUIRE(c.send("getby sw k").find(R"("k":"v")") != std::string::npos);
+    REQUIRE(logged() == before);
+    REQUIRE(c.send("del missing").find(codeOf(ResultType::Code::KeyNotFound)) != std::string::npos); // a write waits for all of them
+    REQUIRE(logged() > before);
+}
+
+TEST_CASE_METHOD(SessionFixture, "Changing a password does not block the other commands", "[session]") {
+    auto changed = std::async(std::launch::async, [this] { return db->execCmd("user passwd bob \"new\"").code; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    int reads = 0;
+    while (changed.wait_for(std::chrono::seconds(0)) == std::future_status::timeout) {
+        db->execCmd("g k");
+        reads++;
+    }
+    REQUIRE(changed.get() == ResultType::Code::Success);
+    REQUIRE(reads > 10);
 }
 
 TEST_CASE_METHOD(SessionFixture, "Session runs the first commands of a batch that exceeds the rate limit and refuses the rest", "[session][ratelimit]") {

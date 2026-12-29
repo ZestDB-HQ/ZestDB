@@ -7,6 +7,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <memory>
@@ -18,6 +19,7 @@
 #include <vector>
 
 #include "Settings.hpp"
+#include "ThreadPool.hpp"
 
 namespace Zest {
 
@@ -90,8 +92,8 @@ namespace Zest {
     /// One client connection. It reads length-prefixed batches, runs their commands with ZestDB::execCmd and writes back
     /// one JSON reply per command.
     ///
-    /// A session lives on one IO thread: its handlers never run concurrently, so its members need no lock. It keeps
-    /// itself alive through the shared_ptr captured by each pending asynchronous operation, and is destroyed once none is left.
+    /// A session lives on one IO thread: its handlers never run concurrently, so its members need no lock. Only the slow
+    /// commands and the syncs run on other threads (see run_aside()). It keeps itself alive through the shared_ptr captured by each pending asynchronous operation, and is destroyed once none is left.
     class Session : public std::enable_shared_from_this<Session> {
     public:
         /// How long a client may stay silent: before authenticating, then once authenticated.
@@ -100,8 +102,15 @@ namespace Zest {
             std::chrono::seconds idleTimeout;
         };
 
+        /// The threads that do what would hold an IO thread, and so its other sessions. Apart, so that the writes do not wait for
+        /// the slow commands.
+        struct Aside {
+            ThreadPool commands;
+            ThreadPool syncs;
+        };
+
         /// `activeSessions` counts the open sessions for MaxConnections; this session adds itself and removes itself.
-        Session(ZestStream stream, ZestDB& db, Limits limits, std::shared_ptr<std::atomic<size_t>> activeSessions, std::shared_ptr<ObserverHub> hub);
+        Session(ZestStream stream, ZestDB& db, Limits limits, std::shared_ptr<std::atomic<size_t>> activeSessions, std::shared_ptr<ObserverHub> hub, Aside& aside);
         ~Session();
         /// Checks the client's address, starts the inactivity timer, runs the TLS handshake if needed, then reads.
         void start();
@@ -136,8 +145,18 @@ namespace Zest {
         /// Reads the 4-byte length of the next request (or closes the session while draining). Waits first until the client
         /// has read enough of the earlier replies (MAX_UNSENT).
         void do_read_size();
-        /// Reads a request of `size` bytes, runs each of its commands, syncs the WAL once, then sends all the replies.
+        /// Reads a request of `size` bytes, then runs it with run_batch().
         void do_read_command(uint32_t size);
+        /// Runs the commands left in `batch_`, syncs the WAL once, then calls finish_batch(). Stops at a slow command, and goes on
+        /// once it has run on another thread.
+        void run_batch();
+        /// Runs `work` in `pool`, then `next` on the IO thread. Closes the session without acknowledging the batch if `work`
+        /// returns false: its writes could not be synced.
+        void run_aside(ThreadPool& pool, std::function<bool()> work, std::function<void()> next);
+        /// Sends the replies of the batch, then reads the next request.
+        void finish_batch();
+        /// Closes the session, for a batch whose writes could not be synced.
+        void refuse_batch();
         /// Reads and drops a request of `size` bytes that the bandwidth limit refused, a chunk at a time without
         /// allocating it, then answers `RateLimited` to each of its commands.
         void discard_request(uint32_t size);
@@ -246,6 +265,21 @@ namespace Zest {
             bool malformed = false; // a command length goes past the end of the request
         } discard_;
 
+        /// The request being run.
+        struct Batch {
+            std::string payload;
+            size_t offset = 0; // of the next command
+            std::string reply;
+            uint64_t allowed = UINT64_MAX; // commands within the rate limit
+            uint64_t used = 0;
+            uint64_t tooLarge = 0;  // commands not run because of the size of the replies before them
+            bool observing = false; // since an earlier request
+            bool close = false;     // after the reply
+        } batch_;
+
+        Aside& pools_;
+        bool aside_ = false; // the batch goes on in another thread
+
         std::deque<std::string> write_queue_;
         size_t unsent_ = 0;              // bytes of write_queue_
         bool closing_ = false;           // close once the queue is written
@@ -255,7 +289,7 @@ namespace Zest {
     };
 
     /// The TCP server of `DBPort`. It runs one io_context per CPU core, each on its own thread; every new connection is
-    /// given to the next one in turn and stays on it.
+    /// given to the next one in turn and stays on it. One more thread only accepts the connections.
     class Server {
     public:
         /// Binds the port, loads the TLS certificate when `useSSL` is set, then starts accepting on the IO threads.
@@ -282,15 +316,17 @@ namespace Zest {
     private:
         /// Accepts the next connection on the next IO thread, refusing it above MaxConnections; retries after an error.
         void do_accept();
-        /// One io_context per hardware thread.
+        /// One io_context per hardware thread, then the one that accepts the connections.
         static std::vector<std::unique_ptr<asio::io_context>> makeWorkers();
+        /// One hub for each of `workers` that serves sessions.
+        static std::vector<std::shared_ptr<ObserverHub>> makeHubs(const std::vector<std::unique_ptr<asio::io_context>>& workers, ZestDB& db);
         /// Listens on `port` for IPv6 and IPv4 clients, or IPv4 only where dualStackAvailable() is false.
         static tcp::acceptor listenOn(asio::io_context& io, uint16_t port);
 
         static constexpr std::chrono::seconds DRAIN_TIMEOUT{ 5 };
 
         std::vector<std::unique_ptr<asio::io_context>> workers_;
-        std::vector<std::shared_ptr<ObserverHub>> hubs_; // one per worker
+        std::vector<std::shared_ptr<ObserverHub>> hubs_; // one per worker, except the last one
         std::vector<asio::executor_work_guard<asio::io_context::executor_type>> workGuards_;
         std::vector<std::thread> workerThreads_;
         std::vector<std::future<void>> workersDone_; // ready once a worker's run() returned
@@ -308,6 +344,7 @@ namespace Zest {
         size_t maxConnections_;
         Session::Limits limits_;
         std::shared_ptr<std::atomic<size_t>> activeSessions_ = std::make_shared<std::atomic<size_t>>(0);
+        Session::Aside aside_{ ThreadPool(hubs_.size()), ThreadPool(hubs_.size()) };
     };
 
 } // namespace Zest

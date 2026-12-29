@@ -129,8 +129,9 @@ Some behaviours to know:
 - **What scripts can use:** `string` (without `string.dump`), `table`, `math` and `utf8`, plus the base functions. They have no `io`, `os`, `package`, `require`, `debug`, `coroutine`, `dofile`, `loadfile` or `collectgarbage`. `load` only accepts text, never bytecode.
 - **No clock:** to measure time, use a key's TTL, as [`rate_limit.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/rate_limit.lua) does.
 - **Instructions:** each command may run about 20 million Lua instructions, shared by every function and trigger it runs, `zest.call` included. The steps of a pattern search (`string.find`, `string.match`, `string.gmatch`, `string.gsub`) count too.
+- **Time:** each command may run scripts for 10 seconds, shared in the same way. The limit is checked every 1,000 instructions and at each `zest.*` call: a call that has started always ends.
 - **Memory:** each server thread's Lua state may use 64 MB, the arguments of a `call` and the value given to a trigger included.
-- **What happens past a limit:** the script stops with code `604`, and `pcall` cannot go past the instruction limit. A `call` with about a million arguments or more fails with code `600`.
+- **What happens past a limit:** the script stops with code `604`, and `pcall` cannot go past the instruction and time limits. A `call` with about a million arguments or more fails with code `600`.
 - **Global variables** are neither shared between server threads nor kept after a reload. Keep any state in the database.
 - **A user limited to a [key prefix](configuration.md#limiting-a-user-to-a-key-prefix) keeps this limit** in the functions it calls: another key raises an error with code `301`. Triggers are not limited.
 - **A procedure is not a transaction.** Each `zest.*` call is atomic on its own key, but another client can see the state between two calls, and an error or a crash leaves the writes already done. Group the writes that go together in one [`zest.multi`](#transactions).
@@ -176,4 +177,4 @@ The full list is in [return codes](return-codes.md).
 | 601 | `ScriptNotFound` | `script del` / `script reload` of an unknown script |
 | 602 | `FunctionNotFound` | `call` of an unknown function |
 | 603 | `TriggerRejected` | A `before` trigger refused the write |
-| 604 | `ScriptLimitExceeded` | The instruction, memory or recursion limit was reached |
+| 604 | `ScriptLimitExceeded` | The instruction, time, memory or recursion limit was reached |

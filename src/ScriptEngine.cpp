@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <climits>
 #include <cstdlib>
 #include <format>
@@ -76,6 +77,12 @@ namespace Zest {
         struct Limits {
             uint64_t instructions = 0; // since the start of the current command
             size_t memory = 0;         // bytes allocated by the state
+            std::chrono::steady_clock::time_point deadline;
+
+            /// The message of the error to raise once the command used maxTime, null before.
+            const char* late() const {
+                return std::chrono::steady_clock::now() > this->deadline ? "too much time" : nullptr;
+            }
         };
 
         /// Lua allocator (lua_Alloc) that refuses to grow the state past MAX_MEMORY: Lua then raises a memory error,
@@ -112,10 +119,14 @@ namespace Zest {
             }
         }
 
-        /// Count hook called every HOOK_STEP instructions: raises a Lua error once the command used MAX_INSTRUCTIONS,
+        /// Count hook called every HOOK_STEP instructions: raises a Lua error once the command used MAX_INSTRUCTIONS or maxTime,
         /// which ends an infinite loop. The state's Limits pointer is stored in the state's extra space.
         void countHook(lua_State* L, lua_Debug*) {
             countSteps(L, static_cast<uint64_t>(lua_gethookcount(L)));
+            if (const char* late = (*static_cast<Limits**>(lua_getextraspace(L)))->late()) {
+                lua_sethook(L, &countHook, LUA_MASKCOUNT, 1);
+                luaL_error(L, "%s: %s", LIMIT_MARK, late);
+            }
         }
 
         /// Turns the failed result of a ZestDB call made by a script into a Lua error (sol2 converts the exception).
@@ -183,15 +194,16 @@ namespace Zest {
         sol::protected_function tostring; // the original tostring, which a script cannot replace for call()
         int depth = 0;
 
-        void resetInstructions() {
+        void restartLimits() {
             this->limits.instructions = 0;
+            this->limits.deadline = std::chrono::steady_clock::now() + maxTime;
             lua_sethook(this->lua.lua_state(), &countHook, LUA_MASKCOUNT, HOOK_STEP);
         }
 
-        /// Opens one nesting level; the instruction count restarts with each top-level command. False past MAX_DEPTH.
+        /// Opens one nesting level; the instructions and the time restart with each top-level command. False past MAX_DEPTH.
         bool enter() {
             if (this->depth == 0) {
-                this->resetInstructions();
+                this->restartLimits();
             }
             return ++this->depth <= MAX_DEPTH;
         }
@@ -199,7 +211,7 @@ namespace Zest {
         /// Runs a script's top-level code (text only, never bytecode), named `<name>.lua` in error messages.
         sol::protected_function_result run(const std::string& name, const std::string& code) {
             this->script = name;
-            this->resetInstructions();
+            this->restartLimits();
             return this->lua.safe_script(code, sol::script_pass_on_error, "@" + name + ".lua", sol::load_mode::text);
         }
     };
@@ -630,6 +642,10 @@ namespace Zest {
         auto requireRun = [&ctx](const char* what) {
             if (ctx.mode != LuaContext::Mode::Run) {
                 throw std::runtime_error(std::format("zest.{} cannot be called while the script loads", what));
+            }
+            // Here too: a few slow calls take long before the count hook runs again
+            if (const char* late = ctx.limits.late()) {
+                throw std::runtime_error(std::format("{}: {}", LIMIT_MARK, late));
             }
         };
         // An optional TTL in seconds as an absolute date, 0 without one

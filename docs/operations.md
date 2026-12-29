@@ -29,7 +29,7 @@ A client that loses its connection without a reply cannot know whether its last 
 
 After a crash, the server needs free disk space to replay the WAL. If the disk is full, it logs `the WAL cannot be replayed` or `a file of shards/flushing is damaged`, and does not start. The WAL is kept: free some space, then start it again.
 
-If the disk fills up while the server runs, the writes cannot be confirmed: the server closes the connections, new ones included. Once there is space again, clients can reconnect without a restart.
+If the disk fills up while the server runs, the writes cannot be confirmed: the server closes the connections that write. The others can still read. Once there is space again, clients can write without a restart.
 
 ### Moving to another system
 

@@ -4,7 +4,7 @@ Clients talk to the TCP server (`DBPort`, default `7321`) using a length-prefixe
 
 ## Server
 
-- Custom asynchronous TCP server built on Asio, listening on IPv6 and IPv4 (IPv4 only where IPv6 is disabled), with one `io_context` per CPU core: each session stays on one thread, so requests are never handed between threads. Batched commands are acknowledged after a single WAL write (group commit).
+- Custom asynchronous TCP server built on Asio, listening on IPv6 and IPv4 (IPv4 only where IPv6 is disabled), with one `io_context` per CPU core: each session stays on one thread, and only its slow commands and its disk syncs run on another one (see [threading model](architecture.md#threading-model)). The commands of a batch run in order, and are acknowledged after a single WAL write (group commit).
 - Optional TLS (`useSSL`), version 1.2 or later, for both the TCP server and the HTTP stats server.
 - Configurable IP allow-listing using a regular expression (`NetworkValidation`), applied to both servers. A refused TCP client gets the plain text `unauthorized`, not a JSON response, and the connection is closed.
 - Connection limits: `MaxConnections` simultaneous sessions (past it, a new connection is closed without a reply), `AuthTimeout` to finish the TLS handshake and authenticate, `IdleTimeout` for authenticated sessions.

@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <thread>
 #include <unordered_map>
@@ -216,6 +217,14 @@ namespace Zest {
         ResultType execCmd(const std::string& command, Role role = Role::Admin, bool syncWal = true, const std::string& user = "", const std::string& keyPrefix = "", const std::string& ip = "");
         /// Syncs the WAL of every shard. @return false if one failed, in which case the batch must not be acknowledged.
         bool syncWAL();
+        /// True if execCmd() ran a write command on this thread since the last call, and a WAL is not synced: syncWAL() must then
+        /// run before the reply. A request that only reads does not wait for the disk. A write waits for every shard, not only
+        /// its own: it may depend on a value that it has read.
+        bool takeUnsyncedWrites();
+        /// The fsyncOnWrite setting: true if syncWAL() waits for the disk.
+        bool waitsForDisk();
+        /// True if `command` can take long: a Session runs it on another thread than its IO thread, which serves other clients.
+        bool runsAside(std::string_view command);
         /// True if `token` is valid for `username`.
         bool validateToken(const std::string& username, const std::string& token);
         /// The role of `username` if `token` is valid (compared in constant time), nullopt otherwise. The first login of a user
@@ -329,7 +338,7 @@ namespace Zest {
         };
 
         /// How a command holds `writeMtx`: shared by most, exclusive to replace the settings, not at all for the
-        /// commands that take it themselves (flush, save, restore).
+        /// commands that take it themselves (flush, save, restore, user).
         enum class Locking {
             Shared,
             Exclusive,
@@ -493,7 +502,8 @@ namespace Zest {
         void rebuildLimiters();
 
         /// Applies `change` to a copy of the users, writes it to config.yaml, then makes it the active list. When `revoke`
-        /// is set, the open sessions of `name` are closed afterwards. Nothing changes if `change` or the write fails.
+        /// is set, the open sessions of `name` are closed afterwards. Nothing changes if `change` or the write fails. Takes
+        /// `writeMtx` alone.
         ResultType changeUsers(const std::string& name, bool revoke, const std::function<ResultType(std::unordered_map<std::string, UserEntry>&)>& change);
         /// Rewrites the `users` list of config.yaml from `updated`, keeping the other fields of each entry (its limits),
         /// through a temporary file and a rename. @return false if the file could not be written.
@@ -508,6 +518,12 @@ namespace Zest {
         std::atomic<unsigned int> slowLogThreshold{ 0 }; // the setting, readable without writeMtx
         std::mutex slowLogMtx;
         std::deque<std::string> slowLog; // the latest slow commands (see logEntry()), the newest first
+
+        static thread_local bool unsyncedWrites; // see takeUnsyncedWrites()
+
+        static constexpr std::chrono::milliseconds QUICK_CALL{ 5 };
+        std::shared_mutex quickCallsMtx;
+        std::set<std::string, std::less<>> quickCalls; // the functions whose last `call` took less than QUICK_CALL
 
         std::mutex authFailuresMtx;
         std::map<std::pair<std::string, std::string>, std::pair<unsigned int, std::chrono::steady_clock::time_point>> authFailures; // (user, address) -> failures, locked until

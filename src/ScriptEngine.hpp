@@ -53,7 +53,7 @@ namespace Zest {
     ///
     /// A script runs in two modes: while loading it may only call `zest.register_*`; once loaded, its functions get the
     /// data API, which calls the public ZestDB methods. Scripts never run under a shard lock, and every call is bounded
-    /// by an instruction, memory and nesting limit (ScriptLimitExceeded).
+    /// by an instruction, time, memory and nesting limit (ScriptLimitExceeded).
     class ScriptEngine {
     public:
         /// The client that sent the command being run, as `zest.caller()` shows it.
@@ -80,6 +80,9 @@ namespace Zest {
         private:
             std::optional<Caller> previous;
         };
+
+        /// How long a command may run scripts, nested ones included. Only the tests change it.
+        static inline std::chrono::milliseconds maxTime = std::chrono::seconds(10);
 
         /// Creates `scriptsDir` if needed; call loadAll() to load the scripts it holds.
         ScriptEngine(ZestDB& db, std::filesystem::path scriptsDir);

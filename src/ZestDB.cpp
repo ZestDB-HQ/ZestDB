@@ -55,6 +55,8 @@ namespace Zest {
         thread_local bool applyingReplicated = false; // this thread runs a write received from the primary
     } // namespace
 
+    thread_local bool ZestDB::unsyncedWrites = false;
+
     ZestDB::ZestDB()
         : ZestDB(fs::current_path()) {
     }
@@ -1039,6 +1041,19 @@ namespace Zest {
     bool ZestDB::syncWAL() {
         std::shared_lock<std::shared_mutex> lock(this->writeMtx);
         return this->shardManager->syncWAL();
+    }
+
+    bool ZestDB::takeUnsyncedWrites() {
+        if (!std::exchange(unsyncedWrites, false)) {
+            return false;
+        }
+        std::shared_lock<std::shared_mutex> lock(this->writeMtx);
+        return std::ranges::any_of(this->shardManager->getShards(), [](const auto& shard) { return shard->getWAL().needsSync(); });
+    }
+
+    bool ZestDB::waitsForDisk() {
+        std::shared_lock<std::shared_mutex> lock(this->writeMtx);
+        return this->settings.fsyncOnWrite;
     }
 
     std::unique_lock<std::shared_mutex> ZestDB::lockAlone() {

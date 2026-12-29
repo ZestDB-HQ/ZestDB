@@ -25,7 +25,7 @@ Configuration is provided through `config.yaml` in the working directory. The fi
 | `isDebug` | false | Enable debug logging. |
 | `jsonOnly` | false | Accept only JSON values. |
 | `readOnly` | false | Block write operations. |
-| `fsyncOnWrite` | true | Force fsync on every write. |
+| `fsyncOnWrite` | true | Force fsync on every write, before it is acknowledged. Reads do not wait for it: they can show a write that is not on disk yet. |
 | `useSSL` | false | Enable TLS on the servers. |
 | `SSLCertPath` | "" | Path to the TLS certificate (PEM). |
 | `SSLKeyPath` | "" | Path to the TLS private key (PEM). |

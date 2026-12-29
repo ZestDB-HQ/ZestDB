@@ -112,4 +112,4 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | 601 | `ScriptNotFound` | `script del`: no script has this name; `script reload <name>`: `<DbPath>/scripts/<name>.lua` does not exist. |
 | 602 | `FunctionNotFound` | `call`: no registered function has this name. |
 | 603 | `TriggerRejected` | A `before` trigger rejected the write; nothing was written. |
-| 604 | `ScriptLimitExceeded` | A script exceeded its instruction or memory limit, or functions (`zest.call`) and triggers were nested more than 16 levels deep. |
+| 604 | `ScriptLimitExceeded` | A script exceeded its instruction, time or memory limit, or functions (`zest.call`) and triggers were nested more than 16 levels deep. |

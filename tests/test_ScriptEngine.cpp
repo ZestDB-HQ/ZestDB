@@ -8,6 +8,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "ScriptEngine.hpp"
@@ -1368,6 +1369,20 @@ TEST_CASE_METHOD(ScriptFixture, "limits return a message saying which limit was 
     auto spin = db->execCmd("call spin");
     REQUIRE(spin.code == ResultType::Code::ScriptLimitExceeded);
     REQUIRE(contains(spin.response, "too many instructions"));
+
+    // Few instructions, but slow ones
+    REQUIRE(db->loadScript("slow", R"lua(
+        zest.register_function("scan", function() for i = 1, 1e9 do zest.count() end end)
+        zest.register_function("stubborn", function() while true do pcall(zest.count) end end)
+    )lua")
+                .code == ResultType::Code::Success);
+    const auto usual = std::exchange(ScriptEngine::maxTime, std::chrono::milliseconds(50));
+    for (const char* cmd : { "call scan", "call stubborn" }) {
+        const auto late = db->execCmd(cmd);
+        REQUIRE(late.code == ResultType::Code::ScriptLimitExceeded);
+        REQUIRE(contains(late.response, "too much time"));
+    }
+    ScriptEngine::maxTime = usual;
 
     auto hog = db->execCmd("call hog");
     REQUIRE(hog.code == ResultType::Code::ScriptLimitExceeded);

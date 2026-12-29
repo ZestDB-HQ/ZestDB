@@ -186,10 +186,27 @@ TEST_CASE_METHOD(WALFixture, "WAL stops on a truncated record instead of allocat
         uint32_t hugeSize = 0xFFFFFFF0;
         raw.write(reinterpret_cast<const char*>(&hugeSize), sizeof(hugeSize));
     }
+    const auto damagedSize = fs::file_size(walPath);
+    {
+        WAL failedStart(settings, walPath);
+        REQUIRE(failedStart.getCmds().size() == 1);
+    }
+    REQUIRE(fs::file_size(walPath) == damagedSize);
+
     WAL wal(settings, walPath);
     auto cmds = wal.getCmds();
     REQUIRE(cmds.size() == 1);
     REQUIRE(cmds[0].cmd == "ok");
+
+    // The rest of the record must not hide the next ones
+    const bool moved = GENERATE(false, true);
+    if (!moved) {
+        REQUIRE(wal.append("next"));
+    }
+    REQUIRE(wal.moveTo(testDir / "moved"));
+    std::vector<WalEntry> read;
+    REQUIRE(WAL::read(testDir / "moved", read));
+    REQUIRE(read.size() == (moved ? 1 : 2));
 }
 
 TEST_CASE_METHOD(WALFixture, "flush_and_fsync reports a stream that is not open", "[wal]") {

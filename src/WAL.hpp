@@ -53,7 +53,8 @@ namespace Zest {
             return this->dirty;
         }
 
-        /// Reads every record of the file up to the first one that is cut by a crash or fails its checksum.
+        /// Reads every record of the file up to the first one that is cut by a crash or fails its checksum. What follows is cut
+        /// from the file by the next append(), sync() or moveTo().
         std::vector<WalEntry> getCmds();
         /// Adds the records of the file at `path` to `entries`, as getCmds() does. A missing file has none. Throws if it cannot
         /// be opened: going on without its records would lose them.
@@ -76,11 +77,11 @@ namespace Zest {
         std::atomic<bool> dirty = false; // records were appended since the last sync
         std::string pending;             // the records not in the file yet, kept there until a write succeeds
         std::uintmax_t writtenSize = 0;  // size of the file up to its last whole record
-        bool torn = false;               // a write failed (full disk): the file may end with a part of `pending`
+        bool torn = false;               // the file may go on after `writtenSize`, with a part of a record (full disk, crash)
 
         /// Opens the file, emptied if it has no whole header. If it cannot, `wal` stays closed.
         void open();
-        /// Moves `pending` to the file. After a failure, the next call first cuts what the failed one left.
+        /// Moves `pending` to the file, after a cut to `writtenSize` if it is torn.
         bool writePending();
         /// sync(), for a caller that holds `mtx`.
         bool syncLocked();

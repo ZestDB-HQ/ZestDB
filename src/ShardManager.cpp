@@ -8,6 +8,7 @@
 #include <map>
 #include <regex>
 #include <set>
+#include <stdexcept>
 #include <thread>
 
 #include "Logger.hpp"
@@ -509,6 +510,7 @@ namespace Zest {
         std::sort(unfinished.begin(), unfinished.end());
 
         std::vector<WalEntry> allWalEntries;
+        bool damaged = false; // one of `unfinished`
 
         for (auto& shard : this->shards) {
             std::vector<WalEntry> cmds;
@@ -520,6 +522,7 @@ namespace Zest {
                 std::vector<WalEntry> current = shard->getWAL().getCmds();
                 cmds.insert(cmds.end(), std::make_move_iterator(current.begin()), std::make_move_iterator(current.end()));
             }
+            damaged = damaged || !whole;
 
             allWalEntries.insert(allWalEntries.end(), std::make_move_iterator(cmds.begin()), std::make_move_iterator(cmds.end()));
         }
@@ -537,7 +540,10 @@ namespace Zest {
         }
         this->keepWAL = false;
 
-        this->flush();
+        if (!this->flush() && damaged) { // the damaged file is still there: another replay would stop at it, before the next writes
+            this->keepWAL = true;
+            throw std::runtime_error("a file of shards/flushing is damaged and could not be deleted (disk full?), so a crash would lose the next writes. Free some space, then start again");
+        }
     }
 
     bool ShardManager::syncWAL() {

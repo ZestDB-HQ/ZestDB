@@ -447,6 +447,20 @@ TEST_CASE_METHOD(SessionFixture, "Stopping the server answers the request in pro
     REQUIRE(c.send("g counter").empty());
 }
 
+TEST_CASE_METHOD(SessionFixture, "A client can still read its last reply once the server has stopped", "[session][shutdown]") {
+    Client c;
+    REQUIRE(login(c, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    const std::string cmd = R"(set last "reply")";
+    asio::write(c.sock, asio::buffer(be32(static_cast<uint32_t>(cmd.size()) + 4) + be32(static_cast<uint32_t>(cmd.size())) + cmd));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    db->stop();
+
+    asio::error_code ec;
+    std::string reply;
+    asio::read(c.sock, asio::dynamic_buffer(reply), ec);
+    REQUIRE(reply.find(codeOf(ResultType::Code::Success)) != std::string::npos);
+}
+
 TEST_CASE_METHOD(SessionFixture, "Stopping the server closes idle sessions without waiting", "[session][shutdown]") {
     Client idle;
     REQUIRE(login(idle, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);

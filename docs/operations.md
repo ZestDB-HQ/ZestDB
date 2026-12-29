@@ -27,7 +27,7 @@ It logs the reason and stops at once, without losing anything, when:
 
 A client that loses its connection without a reply cannot know whether its last request was applied. The writes of a request that ran are in the WAL either way, so retry it only if it is safe to apply twice.
 
-After a crash, the server needs free disk space to replay the WAL. If the disk is full, it logs `the WAL cannot be replayed` and does not start. The WAL is kept: free some space, then start it again.
+After a crash, the server needs free disk space to replay the WAL. If the disk is full, it logs `the WAL cannot be replayed` or `a file of shards/flushing is damaged`, and does not start. The WAL is kept: free some space, then start it again.
 
 If the disk fills up while the server runs, the writes cannot be confirmed: the server closes the connections, new ones included. Once there is space again, clients can reconnect without a restart.
 

@@ -89,6 +89,7 @@ ZestDB follows a layered design where each layer is independently testable:
 - The WALs are all moved at the same moment, under every write order lock, and deleted by a single rename (to `shards/flushed/`): a `multi` is logged in one shard only, so keeping a part of the older records could bring back an old value of another shard's key.
 - The records are kept in memory until they are written to the file. If a write fails (full disk), the next one first cuts what the failed one left, then writes them all again.
 - The WAL file starts with a versioned header (`ZWAL`), and every record carries a CRC-32. The replay of a shard's WAL stops at the first record that is cut short or fails its checksum, since the records after it may depend on it.
+- Once the replay is over, the rest of that file is cut before anything else is written: a later replay would stop there again and miss the new records. If the file was already in `shards/flushing/`, the server refuses to start until a flush can delete it.
 
 ## Replication
 

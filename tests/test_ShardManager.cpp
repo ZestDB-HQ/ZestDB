@@ -149,6 +149,13 @@ TEST_CASE_METHOD(ShardManagerFixture, "ShardManager replays the WALs of an unfin
     if (damaged) {
         const fs::path file = left / "00000000000000000002" / "0" / "WAL";
         fs::resize_file(file, fs::file_size(file) - 1);
+
+        const fs::path blocked = left / std::format("{:020}", WAL::nextSequence());
+        fs::create_directories(blocked);
+        std::ofstream(blocked / "0") << "in the way of the folder of shard 0";
+        ShardManager failed(settings, 1);
+        REQUIRE_THROWS(failed.replayAllWAL([](const std::string&) { return "ok"; })); // the writes to come would not be replayed
+        fs::remove_all(blocked);
     }
 
     ShardManager sm(settings, 1);
@@ -181,6 +188,29 @@ TEST_CASE_METHOD(ShardManagerFixture, "ShardManager keeps the moved WALs until a
     sm.flush();
     REQUIRE_FALSE(fs::exists(flushing));
     REQUIRE(sm.getShards()[1]->getWAL().getCmds().empty());
+}
+
+TEST_CASE_METHOD(ShardManagerFixture, "ShardManager loses no write after a cut record and a flush that fails", "[shardmanager][wal]") {
+    const fs::path shards = testDir / "shards";
+    {
+        ShardManager sm(settings, 1);
+    }
+    {
+        WAL wal(settings, shards / "0" / "WAL");
+        REQUIRE(wal.append("one"));
+    }
+    std::ofstream(shards / "0" / "WAL", std::ios::binary | std::ios::app) << "cut";
+    const fs::path blocked = shards / "flushing" / std::format("{:020}", WAL::nextSequence());
+    fs::create_directories(blocked);
+    std::ofstream(blocked / "0") << "in the way of the folder of shard 0";
+
+    ShardManager sm(settings, 1);
+    sm.replayAllWAL([](const std::string&) { return "ok"; });
+    REQUIRE(sm.getShards()[0]->getWAL().append("two"));
+    REQUIRE(sm.syncWAL());
+    std::vector<WalEntry> afterCrash;
+    REQUIRE(WAL::read(shards / "0" / "WAL", afterCrash));
+    REQUIRE(afterCrash.size() == 2);
 }
 
 TEST_CASE_METHOD(ShardManagerFixture, "ShardManager calls a stop clean only once everything is on disk", "[shardmanager][wal]") {

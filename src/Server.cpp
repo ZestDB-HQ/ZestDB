@@ -803,6 +803,7 @@ namespace Zest {
         std::visit(
             [](auto& s) {
                 std::error_code ec;
+                s.lowest_layer().shutdown(tcp::socket::shutdown_send, ec); // or Windows drops what the client has not read yet
                 s.lowest_layer().close(ec);
             },
             this->stream_);

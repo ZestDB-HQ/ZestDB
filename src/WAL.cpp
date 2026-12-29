@@ -16,6 +16,7 @@ namespace Zest {
         constexpr std::string_view WAL_MAGIC("ZWAL\x01", WAL::HEADER_SIZE); // file header: format name and version
         constexpr size_t MAX_PENDING = 262144;                              // more records are written before the sync
         constexpr size_t MAX_KEPT_BUFFER = 65536;                           // a larger buffer is freed: there is one per shard
+        constexpr size_t RECORD_OVERHEAD = 16;                              // the length, the checksum and the sequence number
 
         uint32_t recordCrc(uint32_t size, std::string_view cmd, uint64_t seq) {
             uint32_t crc = crc32Of(std::string_view(reinterpret_cast<const char*>(&size), sizeof(size)));
@@ -35,7 +36,9 @@ namespace Zest {
     }
 
     WAL::~WAL() {
-        this->writePending();
+        if (!this->pending.empty()) { // or the start may have failed: leave the file as it is
+            this->writePending();
+        }
     }
 
     void WAL::open() {
@@ -64,9 +67,6 @@ namespace Zest {
     }
 
     bool WAL::writePending() {
-        if (this->pending.empty()) {
-            return true;
-        }
         if (this->torn) {
             // A record cut in the middle of the file would hide those after it from the replay
             std::error_code ec;
@@ -78,6 +78,9 @@ namespace Zest {
                 return false;
             }
             this->torn = false;
+        }
+        if (this->pending.empty()) {
+            return true;
         }
         this->wal.write(this->pending.data(), static_cast<std::streamsize>(this->pending.size()));
         if (!this->wal.flush().good()) {
@@ -185,7 +188,16 @@ namespace Zest {
         std::lock_guard<std::mutex> lock(this->mtx);
         std::vector<WalEntry> res;
         this->writePending();
-        read(this->WalPath, res);
+        if (!read(this->WalPath, res)) {
+            // Cut before the next record is written, or before the file is moved
+            this->wal.close();
+            this->torn = true;
+            this->dirty = true;
+            this->writtenSize = WAL_MAGIC.size();
+            for (const WalEntry& entry : res) {
+                this->writtenSize += RECORD_OVERHEAD + entry.cmd.size();
+            }
+        }
         return res;
     }
 
@@ -203,7 +215,7 @@ namespace Zest {
         uint32_t size;
         uint32_t crc;
         uint64_t seq;
-        constexpr std::streamoff FIXED_SIZE = sizeof(size) + sizeof(crc) + sizeof(seq);
+        constexpr std::streamoff FIXED_SIZE = RECORD_OVERHEAD;
         while (left > 0) {
             // A length past the end of the file is a record cut by a crash (or garbage): do not allocate it
             if (!in.read(reinterpret_cast<char*>(&size), sizeof(size)) || !in.read(reinterpret_cast<char*>(&crc), sizeof(crc)) || static_cast<std::streamoff>(size) > left - FIXED_SIZE) {

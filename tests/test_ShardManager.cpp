@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <future>
 #include <mutex>
 #include <thread>
 
@@ -473,4 +474,27 @@ TEST_CASE_METHOD(ShardManagerFixture, "ShardManager refuses a reply over MAX_REP
     }
     REQUIRE(sm.keys({}).code == ResultType::Code::PayloadTooLarge);
     REQUIRE(sm.keys(rule).affectedRows == 1);
+}
+
+TEST_CASE_METHOD(ShardManagerFixture, "ShardManager shows a transaction to a regex as soon as it has a number", "[shardmanager]") {
+    // An observer that starts then gets no event for the transaction: it must find it when it reads the keys
+    ShardManager sm(settings, 2);
+    ValidationRule regex;
+    regex.timeLeft = std::make_shared<std::atomic<int64_t>>(0);
+    regex.func = [](std::string_view) { return true; };
+    std::future<std::string> rows;
+    std::future<long long> count;
+    std::future<long long> keys;
+    const auto log = [&](const std::string&, const std::string&) {
+        rows = std::async(std::launch::async, [&] { return sm.getBy(regex).response; });
+        count = std::async(std::launch::async, [&] { return sm.count(regex).affectedRows; });
+        keys = std::async(std::launch::async, [&] { return sm.keys(regex).affectedRows; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        return ResultType::Code::Success;
+    };
+    std::vector<ResultType> results;
+    REQUIRE(sm.transact({ { TransactionOp::Kind::Set, "a", "new", 0, "set a new" } }, log, results) == ResultType::Code::Success);
+    REQUIRE(rows.get() == R"([{"a":"new"}])");
+    REQUIRE(count.get() == 1);
+    REQUIRE(keys.get() == 1);
 }

@@ -459,8 +459,8 @@ namespace Zest {
         std::unique_lock<std::shared_mutex> lockAlone();
         /// Flushes every shard while the commands go on, under `writeMtx` in shared mode.
         void flush();
-        /// Flushes every shard; the caller holds `writeMtx`.
-        void flushLocked();
+        /// Flushes every shard; the caller holds `writeMtx`. @return false if one of them failed.
+        bool flushLocked();
         /// Replays the WAL left by the previous run, with the checks and triggers off, then flushes.
         void replayWAL();
         /// The text of the `help` command.
@@ -490,8 +490,8 @@ namespace Zest {
         std::string getConfig() const;
 
         /// Zips the shards and scripts of DbPath into ArchiveStoragePath, then applies ArchiveRetention.
-        /// Commands are blocked only while the shards are flushed and the file sizes recorded; the files are then copied
-        /// up to those sizes (compaction paused), and the zip is built from the copy.
+        /// Commands are blocked only while the shards are flushed and the file sizes recorded; the zip then holds the files up to
+        /// those sizes. It reads hard links to them, in `<DbPath>/.snapshot`, so that the compactions go on.
         bool createArchive();
         /// Flushes, then zips the database to `<ArchiveStoragePath>/<subfolder>/<name>` (see createArchive()). `seq`, if
         /// not null, receives the sequence number of the first write the archive does not hold. The caller holds the

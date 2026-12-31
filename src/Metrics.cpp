@@ -64,7 +64,9 @@ namespace Zest {
         std::error_code ec;
         for (auto it = fs::recursive_directory_iterator(this->settings.DbPath, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
             std::error_code sizeEc;
-            if (it->is_regular_file(sizeEc)) {
+            if (it->path().filename() == ".snapshot") { // links to files already counted
+                it.disable_recursion_pending();
+            } else if (it->is_regular_file(sizeEc)) {
                 const auto size = it->file_size(sizeEc);
                 diskBytes += sizeEc ? 0 : size;
             }

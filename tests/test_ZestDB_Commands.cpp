@@ -9,6 +9,7 @@
 #include <iostream>
 #include <libzippp/libzippp.h>
 #include <map>
+#include <random>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -555,49 +556,6 @@ TEST_CASE("ZestDB keeps only the configured number of archives", "[commands]") {
         zips++;
     }
     REQUIRE(zips == 2);
-}
-
-TEST_CASE("ZestDB keeps serving writes while an archive copies the files", "[commands]") {
-    TempDbDir tmp("zestdb_test_archive_nonblocking", "SegSize: 1048576\nMaxValueSize: 100000\nfsyncOnWrite: false\n", 29561);
-    ZestDB db;
-    for (int i = 0; i < 640; i++) {
-        REQUIRE(db.execCmd(std::format("s key{} \"{}\"", i, std::string(100000, static_cast<char>('a' + i % 26)))).code == ResultType::Code::Success);
-    }
-
-    const fs::path snapshot = tmp.dir / "archive" / ".snapshot";
-    auto filesInSnapshot = [&snapshot] {
-        size_t n = 0;
-        std::error_code ec;
-        for (auto it = fs::recursive_directory_iterator(snapshot, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
-            if (it->is_regular_file(ec)) {
-                n++;
-            }
-        }
-        return n;
-    };
-
-    auto save = std::async(std::launch::async, [&db] { return db.execCmd("save").code; });
-    while (filesInSnapshot() == 0 && save.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
-    }
-    REQUIRE(db.execCmd(R"(s during "copy")").code == ResultType::Code::Success);
-    const size_t copiedWhenWriteReturned = filesInSnapshot();
-    REQUIRE(save.get() == ResultType::Code::Success);
-
-    fs::path zipPath;
-    for (const auto& entry : fs::directory_iterator(tmp.dir / "archive")) {
-        zipPath = entry.path();
-    }
-    libzippp::ZipArchive zip(zipPath.string());
-    REQUIRE(zip.open(libzippp::ZipArchive::ReadOnly));
-    size_t archivedFiles = 0;
-    for (const auto& entry : zip.getEntries()) {
-        if (entry.isFile()) {
-            archivedFiles++;
-        }
-    }
-    REQUIRE(copiedWhenWriteReturned > 0);
-    REQUIRE(copiedWhenWriteReturned < archivedFiles);
-    zip.close();
 }
 
 TEST_CASE_METHOD(ZestDBCmdFixture, "execCmd setex stores a value with a TTL", "[commands][ttl]") {
@@ -1735,6 +1693,40 @@ TEST_CASE("ZestDB restore brings the database back to the archived state", "[com
     REQUIRE(reopened.get("d").response == "after");
 }
 
+TEST_CASE("An archive holds the database as it was when save began, while the writes and the compactions go on", "[commands][archive]") {
+    TempDbDir tmp("zestdb_test_archive_nonblocking", "SegSize: 1048576\nMaxValueSize: 100000\nfsyncOnWrite: false\nCompactingInterval: 1\n", 29561);
+    ZestDB db;
+    std::mt19937 random(1);
+    std::vector<std::string> values; // that no zip makes much smaller, or it would be done at once
+    for (int i = 0; i < 300; i++) {
+        std::string value(100000, ' ');
+        std::ranges::generate(value, [&random] { return static_cast<char>('0' + random() % 64); });
+        std::ranges::replace(value, '\\', '_');
+        values.push_back(value);
+        REQUIRE(db.set(std::format("key{}", i), value).code == ResultType::Code::Success);
+    }
+
+    auto save = std::async(std::launch::async, [&db] { return db.execCmd("save").code; });
+    const auto saving = [&save] { return save.wait_for(std::chrono::seconds(0)) != std::future_status::ready; };
+    while (saving() && fs::is_empty(tmp.dir / "archive")) { // the zip under its temporary name
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(db.set("during", "x").code == ResultType::Code::Success);
+    REQUIRE(saving());
+    for (int i = 0; i < 300; i++) {
+        REQUIRE(db.set(std::format("key{}", i), "changed").code == ResultType::Code::Success);
+    }
+    REQUIRE(save.get() == ResultType::Code::Success);
+    REQUIRE_FALSE(fs::exists(tmp.dir / "db" / ".snapshot"));
+
+    REQUIRE(db.execCmd("restore " + onlyArchive(tmp.dir / "archive")).code == ResultType::Code::Success);
+    REQUIRE(db.execCmd("count").response == "300");
+    for (int i = 0; i < 300; i++) {
+        const bool same = db.get(std::format("key{}", i)).response == values[static_cast<size_t>(i)];
+        REQUIRE(same);
+    }
+}
+
 TEST_CASE("ZestDB restore only warns about a WAL that holds records", "[commands][restore]") {
     TempDbDir tmp("zestdb_test_restore_wal", "", 29749);
     fs::create_directories(tmp.dir / "archive");
@@ -2366,9 +2358,13 @@ TEST_CASE("The files left by an interrupted archive or restore are deleted at st
         ZestDB db;
         REQUIRE(db.execCmd(R"(set k "v")").code == ResultType::Code::Success);
     }
-    const std::vector<fs::path> leftovers = {
-        "db/.restore/shards/0/WAL", "db/.restore-previous/0/WAL", "archive/.snapshot/shards/0/WAL", "archive/.replication/snapshot_1.zip", "archive/zestdb_archive_2026.zip.aB3xYz.part", "archive/zestdb_archive_2026.zip.0123abcd"
-    };
+    const std::vector<fs::path> leftovers = { "db/.restore/shards/0/WAL",
+                                              "db/.restore-previous/0/WAL",
+                                              "db/.snapshot/shards/0/INDEX",
+                                              "archive/.snapshot/shards/0/WAL",
+                                              "archive/.replication/snapshot_1.zip",
+                                              "archive/zestdb_archive_2026.zip.aB3xYz.part",
+                                              "archive/zestdb_archive_2026.zip.0123abcd" };
     const std::vector<fs::path> others = { "archive/zestdb_archive_2026.zip", "archive/zestdb_archive_2026.zip.bak", "archive/zestdb_archive_2026.zip.sha256", "archive/mine.zip.aB3xYz.part" };
     for (const auto& files : { leftovers, others }) {
         for (const fs::path& file : files) {
@@ -3141,6 +3137,13 @@ TEST_CASE("save makes no archive without a part of the database", "[commands]") 
     ZestDB db;
     REQUIRE(db.execCmd("save").code == ResultType::Code::Success);
     const std::string archives = db.execCmd("lsaves").response;
+#ifndef _WIN32
+    REQUIRE(db.loadScript("hidden", "x = 1").code == ResultType::Code::Success);
+    fs::permissions(tmp.dir / "db" / "scripts" / "hidden.lua", fs::perms::none);
+    if (!std::ifstream(tmp.dir / "db" / "scripts" / "hidden.lua")) { // root can still read it
+        REQUIRE(db.execCmd("save").code == ResultType::Code::ArchiveFailed);
+    }
+#endif
     fs::remove_all(tmp.dir / "db" / "scripts");
     std::ofstream(tmp.dir / "db" / "scripts") << "a file, which cannot be read as a folder";
     REQUIRE(db.execCmd("save").code == ResultType::Code::ArchiveFailed);

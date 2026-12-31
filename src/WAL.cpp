@@ -101,15 +101,20 @@ namespace Zest {
     }
 
     bool WAL::moveTo(const std::filesystem::path& target) {
-        std::lock_guard<std::mutex> lock(this->mtx);
+        std::unique_lock<std::mutex> lock(this->mtx);
+        this->syncDone.wait(lock, [this] { return !this->syncing; });
         if (!this->wal.is_open() && !this->torn) {
             this->open();
         }
         if (!this->hasRecords) {
             return this->wal.is_open();
         }
-        if (!this->syncLocked()) {
-            return false;
+        if (this->needsSync()) {
+            if (!this->writePending() || (this->settings.fsyncOnWrite && !sync_to_disk(this->WalPath))) {
+                ZestLog(LogLevel::Error, "WAL::moveTo - Write failed");
+                return false;
+            }
+            this->synced = this->appended.load();
         }
         this->wal.close();
         std::error_code ec;
@@ -145,7 +150,7 @@ namespace Zest {
         this->pending.append(reinterpret_cast<const char*>(&crc), sizeof(crc));
         this->pending += cmd;
         this->pending.append(reinterpret_cast<const char*>(&seq), sizeof(seq));
-        this->dirty = true;
+        this->appended++;
 
         if (this->pending.size() >= MAX_PENDING && !this->writePending()) {
             this->pending.resize(before); // this write is refused: it must not come back at the replay
@@ -156,19 +161,36 @@ namespace Zest {
     }
 
     bool WAL::sync() {
-        std::lock_guard<std::mutex> lock(this->mtx);
-        return this->syncLocked();
-    }
-
-    bool WAL::syncLocked() {
-        if (!this->dirty) {
-            return true;
+        std::unique_lock<std::mutex> lock(this->mtx);
+        const uint64_t mine = this->appended;
+        while (this->synced < mine) {
+            if (this->syncing) {
+                this->syncDone.wait(lock, [&] { return !this->syncing || this->synced >= mine || this->failed >= mine; });
+                if (this->synced < mine && this->failed >= mine) {
+                    return false; // not tried again: the system may have dropped the data, and a second fsync would then succeed
+                }
+                continue;
+            }
+            const uint64_t all = this->appended;
+            bool ok = this->writePending();
+            if (ok && this->settings.fsyncOnWrite) {
+                this->syncing = true;
+                lock.unlock();
+                ok = sync_to_disk(this->WalPath);
+                lock.lock();
+                this->syncing = false;
+            }
+            if (ok) {
+                this->synced = all;
+            } else {
+                this->failed = all;
+            }
+            this->syncDone.notify_all();
+            if (!ok) {
+                ZestLog(LogLevel::Error, "WAL::sync - Write failed");
+                return false;
+            }
         }
-        if (!this->writePending() || (this->settings.fsyncOnWrite && !sync_to_disk(this->WalPath))) {
-            ZestLog(LogLevel::Error, "WAL::sync - Write failed");
-            return false;
-        }
-        this->dirty = false;
         return true;
     }
 
@@ -199,7 +221,7 @@ namespace Zest {
             // Cut before the next record is written, or before the file is moved
             this->wal.close();
             this->torn = true;
-            this->dirty = true;
+            this->appended++; // for the next sync() to cut it
             this->writtenSize = WAL_MAGIC.size();
             for (const WalEntry& entry : res) {
                 this->writtenSize += RECORD_OVERHEAD + entry.cmd.size();

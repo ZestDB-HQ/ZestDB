@@ -85,9 +85,9 @@ docker run -it -p 7321:7321 -p 1237:1237 \
 - The data and the scripts (`shards/` and `scripts/` in `DbPath`) can be zipped into an archive stored in a separate `ArchiveStoragePath`, named after its creation time in UTC (`zestdb_archive_2026-11-15_10-00-00.123456789.zip`).
 - Automatic archiving at a configurable `ArchiveCreationDelay` (in seconds), resuming from the most recent archive on restart. It can be disabled entirely with `AutoArchiveSaving`.
 - Manual archiving on demand via the `save` command (admin role).
-- Commands are blocked only while the last writes are flushed and the file sizes recorded: a first flush runs before that, without blocking them. Compaction is paused while the flushed files are copied to a snapshot, and the zip is built from that copy.
+- Commands are blocked only while the last writes are flushed and the file sizes recorded: a first flush runs before that, without blocking them. The zip then reads the files of the database themselves, up to those sizes, through hard links in `<DbPath>/.snapshot`: nothing is copied, and the compactions go on. On Windows, and on a file system without hard links, the compactions wait for the end of the archive.
 - At startup, the server deletes what a crash during an archive or a restore left in `ArchiveStoragePath` and `DbPath`. Two servers must not share the same `ArchiveStoragePath`.
-- An archive needs free space in `ArchiveStoragePath`: 2.2 times the size of the database, for the snapshot, the zip and the writes made meanwhile. With less, `save` changes nothing and returns code `504`, and the log gives both sizes.
+- An archive needs free space in `ArchiveStoragePath`: 1.1 times the size of the database, for the zip and the writes made meanwhile. The files that a compaction replaces during an archive are only deleted at its end. With less, `save` changes nothing and returns code `504`, and the log gives both sizes.
 - `ArchiveRetention` keeps the N most recent archives and deletes the older ones, once the new one is on disk.
 - `lsaves` (admin role) lists the available archives, oldest first.
 - `restore <archive.zip>` (admin role) replaces the database with an archive of `ArchiveStoragePath`.

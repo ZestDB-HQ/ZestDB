@@ -1,6 +1,10 @@
+#include <atomic>
 #include <catch2/catch_all.hpp>
 #include <filesystem>
+#include <format>
 #include <fstream>
+#include <thread>
+#include <vector>
 
 #include "File.hpp"
 #include "WAL.hpp"
@@ -102,6 +106,38 @@ TEST_CASE_METHOD(WALFixture, "WAL moveTo moves the records and goes on with an e
     REQUIRE_FALSE(fs::exists(testDir / "d"));
     REQUIRE(WAL::read(testDir / "d" / "WAL", moved));
     REQUIRE(moved.size() == 1);
+}
+
+TEST_CASE_METHOD(WALFixture, "WAL sync confirms only records that are in a file, while others append and move it", "[wal]") {
+    settings.fsyncOnWrite = true;
+    WAL wal(settings, walPath);
+    std::atomic<int> failures = 0;
+    std::atomic<int> writers = 8;
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; t++) {
+        threads.emplace_back([&, t] {
+            for (int i = 0; i < 50; i++) {
+                failures += !wal.append(std::format("{} {}", t, i)) || !wal.sync();
+            }
+            writers--;
+        });
+    }
+    int moves = 0;
+    while (writers > 0) {
+        failures += !wal.moveTo(testDir / "moved" / std::to_string(moves++));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    REQUIRE(failures == 0);
+    REQUIRE_FALSE(wal.needsSync());
+    std::vector<WalEntry> entries;
+    for (int i = 0; i < moves; i++) {
+        REQUIRE(WAL::read(testDir / "moved" / std::to_string(i), entries));
+    }
+    REQUIRE(WAL::read(walPath, entries)); // the file itself: everything was synced
+    REQUIRE(entries.size() == 400);
 }
 
 TEST_CASE_METHOD(WALFixture, "WAL moveTo keeps the records it cannot move", "[wal]") {

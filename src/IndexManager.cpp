@@ -342,8 +342,17 @@ namespace Zest {
     }
 
     size_t IndexManager::count(const ValidationRule& rule) {
-        std::unique_lock<std::mutex> lock(this->mtx);
         size_t n = 0;
+        if (rule.timeLeft) {
+            this->forEachPage(
+                [&n](const std::vector<IndexEntry>& page) {
+                    n += page.size();
+                    return true;
+                },
+                rule);
+            return n;
+        }
+        std::unique_lock<std::mutex> lock(this->mtx);
         this->forEachMatching(rule, [&n](std::string_view, const Location&) {
             n++;
             return true;
@@ -356,21 +365,31 @@ namespace Zest {
         if (rule.limit == 0) {
             return res;
         }
-        std::unique_lock<std::mutex> lock(this->mtx);
         size_t size = 0;
-        this->forEachMatching(rule, [&](std::string_view key, const Location&) {
+        const auto add = [&](std::string_view key) {
             res.emplace_back(key);
             size += key.size() + 3; // its quotes and its comma
             // By blocks: every shard changes the same counter
             return res.size() < rule.limit && (size < 4096 || rule.fitsInReply(std::exchange(size, 0)));
-        });
+        };
+        if (rule.timeLeft) {
+            this->forEachPage([&add](const std::vector<IndexEntry>& page) { return std::ranges::all_of(page, [&add](const IndexEntry& entry) { return add(entry.key); }); }, rule);
+            return res;
+        }
+        std::unique_lock<std::mutex> lock(this->mtx);
+        this->forEachMatching(rule, [&add](std::string_view key, const Location&) { return add(key); });
         return res;
     }
 
     void IndexManager::forEachPage(const std::function<bool(std::vector<IndexEntry>&)>& visit, ValidationRule rule) {
+        // A regex is slow, and may match nothing: it runs here, on whole pages
+        const auto regex = rule.timeLeft ? std::exchange(rule.func, nullptr) : nullptr;
         rule.limit = PAGE_KEYS;
         for (std::vector<IndexEntry> page = this->findMatching(rule); !page.empty(); page = this->findMatching(rule)) {
             rule.startAfter(page.back().key);
+            if (regex) {
+                std::erase_if(page, [&regex](const IndexEntry& entry) { return !regex(entry.key); });
+            }
             if (!visit(page)) {
                 return;
             }

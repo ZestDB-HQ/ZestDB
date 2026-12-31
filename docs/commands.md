@@ -189,7 +189,7 @@ delif lock:report "worker-1"           # releases it only if it is still ours
 
 `getby`, `setby`, `delby`, `count` and `keys` select keys with a matching rule:
 
-- `re` - regex match on the full key (ECMAScript syntax via `std::regex`). A regex that would expand to more than 2,000 states is refused with code `107`, for example `(a?){5000}`. So is a command whose regex is too slow: more than 10 seconds of computing, plus 50 µs per key. A `setby` or a `delby` then changes nothing.
+- `re` - regex match on the full key (ECMAScript syntax via `std::regex`). A regex that would expand to more than 2,000 states is refused with code `107`, for example `(a?){5000}`. So is a command whose regex is too slow: more than 10 seconds of computing, plus 50 µs per key. A `setby` or a `delby` then changes nothing. `getby`, `count` and `keys` let the writes go on while they compare the keys with the regex, so a key written meanwhile may be in the result or not.
 - `eq` - key equals the pattern.
 - `sw` - key starts with the pattern.
 - `ct` - key contains the pattern.

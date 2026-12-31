@@ -82,8 +82,8 @@ namespace Zest {
         std::vector<std::string> keys(const ValidationRule& rule = {});
 
         /// Calls `visit` with the live entries that match `rule`, whatever its limit, in key order and a page at a time, until it
-        /// returns false. The index is only locked while a page is read, so a key that changes meanwhile comes with its old
-        /// location or the new one.
+        /// returns false. The index is only locked while a page is read, and not while a regex runs, so a key that changes meanwhile
+        /// comes with its old location or the new one. count() and keys() read by pages too when `rule` has a regex.
         void forEachPage(const std::function<bool(std::vector<IndexEntry>&)>& visit, ValidationRule rule = {});
 
         /// Rewrites the INDEX file with one record per live key, through `INDEX.tmp` and a rename, and drops expired keys from memory.

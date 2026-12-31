@@ -1100,9 +1100,9 @@ namespace Zest {
         this->flushLocked();
     }
 
-    void ZestDB::flushLocked() {
+    bool ZestDB::flushLocked() {
         ZestLog(LogLevel::Debug, "Flushing all shards...");
-        this->shardManager->flush();
+        return this->shardManager->flush();
     }
 
     void ZestDB::replayWAL() {

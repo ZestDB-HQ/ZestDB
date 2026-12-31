@@ -112,6 +112,9 @@ namespace Zest {
             ThreadPool syncs;
         };
 
+        /// How many requests can wait for the disk at once: they share the syncs, so the more the better, and only sleep.
+        static constexpr size_t SYNC_THREADS = 64;
+
         /// `activeSessions` counts the open sessions for MaxConnections; this session adds itself and removes itself.
         Session(ZestStream stream, ZestDB& db, Limits limits, std::shared_ptr<std::atomic<size_t>> activeSessions, std::shared_ptr<ObserverHub> hub, Aside& aside);
         ~Session();
@@ -350,7 +353,7 @@ namespace Zest {
         size_t maxConnections_;
         Session::Limits limits_;
         std::shared_ptr<std::atomic<size_t>> activeSessions_ = std::make_shared<std::atomic<size_t>>(0);
-        Session::Aside aside_{ ThreadPool(hubs_.size()), ThreadPool(hubs_.size()) };
+        Session::Aside aside_{ ThreadPool(hubs_.size()), ThreadPool(Session::SYNC_THREADS) };
     };
 
 } // namespace Zest

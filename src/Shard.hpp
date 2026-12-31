@@ -23,6 +23,8 @@ namespace Zest {
     /// Appends a value to `out`: a JSON string, or `{"base64":"..."}` if it is not UTF-8.
     void appendJsonValue(std::string& out, std::string_view value);
     std::string toBase64(std::string_view bytes);
+    /// The bytes behind `text`, written by toBase64().
+    std::string fromBase64(std::string_view text);
 
     /// `text`, an integer, plus `delta` as the response; NotAnInteger or IntegerOverflow otherwise.
     ResultType addInteger(std::string_view text, int64_t delta);

@@ -1062,20 +1062,53 @@ namespace Zest {
             return static_cast<int64_t>(r.affectedRows);
         });
 
-        zest.set_function("keys", [this, requireRun, ruleFrom](const sol::optional<std::string>& mode, const sol::optional<std::string>& pattern, sol::optional<int64_t> lim) {
-            requireRun("keys");
-            ValidationRule rule = ruleFrom(mode, pattern);
+        const auto setLimit = [](const char* name, ValidationRule& rule, sol::optional<int64_t> lim) {
             if (lim) {
                 if (*lim <= 0) {
-                    throw std::runtime_error("zest.keys: lim must be positive");
+                    throw std::runtime_error(std::format("zest.{}: lim must be positive", name));
                 }
                 rule.limit = static_cast<unsigned int>(std::min<int64_t>(*lim, UINT_MAX));
             }
+        };
+
+        zest.set_function("keys", [this, requireRun, ruleFrom, setLimit](const sol::optional<std::string>& mode, const sol::optional<std::string>& pattern, sol::optional<int64_t> lim) {
+            requireRun("keys");
+            ValidationRule rule = ruleFrom(mode, pattern);
+            setLimit("keys", rule, lim);
             ResultType r = this->db.keys(rule);
             if (r.code != ResultType::Code::Success) {
                 fail(r);
             }
             return sol::as_table(nlohmann::json::parse(r.response).get<std::vector<std::string>>());
+        });
+
+        // The rows of take() and findJson(), as a list of { key = ..., value = ... }
+        const auto rowsOf = [](sol::this_state ts, const ResultType& r) {
+            if (r.code != ResultType::Code::Success) {
+                fail(r);
+            }
+            sol::state_view state(ts);
+            sol::table rows = state.create_table();
+            for (const auto& row : nlohmann::json::parse(r.response)) {
+                const auto& value = row.front();
+                rows.add(state.create_table_with("key", row.begin().key(), "value", value.is_string() ? value.get<std::string>() : fromBase64(value["base64"].get<std::string>())));
+            }
+            return rows;
+        };
+
+        zest.set_function("take", [this, requireRun, ruleFrom, setLimit, rowsOf](sol::this_state ts, const std::string& mode, const std::string& pattern, sol::optional<int64_t> lim) {
+            requireRun("take");
+            ValidationRule rule = ruleFrom(mode, pattern);
+            rule.limit = 1;
+            setLimit("take", rule, lim);
+            return rowsOf(ts, this->db.take(std::move(rule)));
+        });
+
+        zest.set_function("jfind", [this, requireRun, setLimit, rowsOf](sol::this_state ts, const std::string& prefix, const std::string& pointer, const std::string& value, sol::optional<int64_t> lim) {
+            requireRun("jfind");
+            ValidationRule rule;
+            setLimit("jfind", rule, lim);
+            return rowsOf(ts, this->db.findJson(prefix, pointer, value, std::move(rule)));
         });
 
         zest.set_function("call", [this, &ctx, requireRun](const std::string& name, sol::variadic_args va) {

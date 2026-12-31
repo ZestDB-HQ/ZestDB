@@ -65,6 +65,13 @@ namespace Zest {
         return out;
     }
 
+    std::string fromBase64(std::string_view text) {
+        std::string out(text.size() / 4 * 3, '\0');
+        EVP_DecodeBlock(reinterpret_cast<unsigned char*>(out.data()), reinterpret_cast<const unsigned char*>(text.data()), static_cast<int>(text.size()));
+        out.resize(out.size() - static_cast<size_t>(std::ranges::count(text, '='))); // decoded as zeros
+        return out;
+    }
+
     ResultType addInteger(std::string_view text, int64_t delta) {
         int64_t current = 0;
         const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), current);

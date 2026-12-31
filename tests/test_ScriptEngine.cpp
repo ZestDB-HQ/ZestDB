@@ -664,6 +664,12 @@ TEST_CASE_METHOD(ScriptFixture, "the zest API maps to the database commands", "[
             for i = 1, 3 do zest.set("p" .. i, "v") end
             assert(zest.count("sw", "p") == 3)
             assert(#zest.keys("sw", "p", 2) == 2)
+            zest.set("p2", "a\0\255")
+            local first = zest.take("sw", "p")
+            assert(#first == 1 and first[1].key == "p1" and first[1].value == "v" and not zest.exists("p1"))
+            local others = zest.take("sw", "p", 10)
+            assert(#others == 2 and others[1].value == "a\0\255" and others[2].key == "p3" and #zest.take("sw", "p") == 0)
+            assert(not pcall(zest.take) and not pcall(zest.take, "sw", "p", 0) and not pcall(zest.take, "zz", "p"))
             zest.del("a")
             assert(zest.get("a") == nil)
             return "ok"
@@ -674,6 +680,32 @@ TEST_CASE_METHOD(ScriptFixture, "the zest API maps to the database commands", "[
     auto r = db->execCmd("call api");
     REQUIRE(r.code == ResultType::Code::Success);
     REQUIRE(r.response == "ok");
+}
+
+TEST_CASE_METHOD(ScriptFixture, "zest.jfind uses the JSON indexes, within the prefix of the caller", "[scripts][call][jfind]") {
+    std::ofstream(testDir / "config.yaml", std::ios::app) << "JsonIndexes:\n  - { prefix: u, pointer: /city }\n";
+    restart();
+    REQUIRE(load("find", R"lua(
+        zest.register_function("find", function(json, lim)
+            local keys = {}
+            for _, row in ipairs(zest.jfind("u", "/city", json, tonumber(lim))) do
+                assert(row.value == zest.get(row.key))
+                keys[#keys + 1] = row.key
+            end
+            return table.concat(keys, " ")
+        end)
+        zest.register_function("unknown", function() zest.jfind("u", "/name", "1") end)
+    )lua")
+                .code == ResultType::Code::Success);
+    for (const char* key : { "u1", "u2", "ua:1" }) {
+        db->execCmd(std::format(R"(s {} "{{\"city\": \"Paris\"}}")", key));
+    }
+    const std::string find = R"(call find "\"Paris\"")";
+    REQUIRE(db->execCmd(find).response == "u1 u2 ua:1");
+    REQUIRE(db->execCmd(find + R"( "2")").response == "u1 u2");
+    REQUIRE(db->execCmd(find, Role::Write, true, "bob", "ua:").response == "ua:1");
+    REQUIRE(db->execCmd(R"(call find "1")").response.empty());
+    REQUIRE(db->execCmd("call unknown").response.find("code 215") != std::string::npos);
 }
 
 TEST_CASE_METHOD(ScriptFixture, "writes made by a procedure survive a restart", "[scripts][call]") {

@@ -76,6 +76,8 @@ While a file is being loaded, it may only call `register_function` and `register
 | `zest.multi(commands)` | Apply several writes together, or none: the list of their results, or `nil` if a condition failed (see [transactions](#transactions)) |
 | `zest.count([mode, pattern])` | The number of live keys |
 | `zest.keys([mode, pattern [, lim]])` | A table of keys, sorted; with `lim` (a positive number), the `lim` smallest ones |
+| `zest.take(mode, pattern [, lim])` | Deletes the first matching keys (1 without `lim`) and returns them as a sorted list of `{ key = ..., value = ... }`, empty if there is none (see [queues](commands.md#one-time-tokens-and-queues)). If an `after` trigger fails, the error message holds the entries, as JSON |
+| `zest.jfind(prefix, pointer, json [, lim])` | The entries whose JSON holds `json` at `pointer`, as the same kind of list, e.g. `zest.jfind("user:", "/city", '"Paris"')`. It needs an [index](configuration.md#json-indexes); without one, it fails with code `215` |
 | `zest.call(name, ...)` | Runs the function `name`, which another script may have registered, as `call name ...` does: the arguments are converted with `tostring`, and the result is the response, a string (`""` for `nil`). An unknown function fails with code `602`. Calls nested more than 16 levels stop with `604`. |
 | `zest.caller()` | The client that sent the command, as `{ user = "bob", role = "write" }`, or `nil` for a write the server makes on its own. Commands typed in the server's REPL come from `{ user = "ZestLocalAdmin", role = "admin" }`. It cannot be called while loading. |
 | `zest.log(message [, level])` / `print(...)` | Writes to the server log. The `level` is `debug`, `info` (default), `warning` or `error`; `print` logs at info. |

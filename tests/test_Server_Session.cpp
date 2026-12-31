@@ -58,7 +58,8 @@ public:
         cfg << "    password: r\n";
         cfg << "  - user: limited\n";
         cfg << "    password: l\n";
-        cfg << "    rateLimit: 5\n";
+        cfg << "    rateLimit: 1\n"; // slow to refill: a busy machine can take 200 ms between two requests
+        cfg << "    burst: 5\n";
         cfg << "  - user: narrow\n";
         cfg << "    password: n\n";
         cfg << "    bandwidthLimit: 1KB\n";
@@ -710,7 +711,7 @@ TEST_CASE_METHOD(SessionFixture, "Session runs the first commands of a batch tha
     REQUIRE(db->execCmd("exists k5").response == "false");
 
     REQUIRE(c.send("g k0").find(codeOf(ResultType::Code::RateLimited)) != std::string::npos);
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     REQUIRE(c.send("g k0").find(codeOf(ResultType::Code::Success)) != std::string::npos);
     REQUIRE(db->limiterOf("limited")->refusedCommands() == 4);
 }

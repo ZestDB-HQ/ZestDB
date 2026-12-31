@@ -409,6 +409,13 @@ TEST_CASE_METHOD(SessionFixture, "Session passes its user and role to the script
     REQUIRE(admin.send("call who").find("\"response\":\"root:admin\"") != std::string::npos);
 }
 
+/// About 20 ms of Lua. TSan makes it some 20 times slower, and more on a busy machine: a batch of them would outlast DRAIN_TIMEOUT.
+#ifdef __SANITIZE_THREAD__
+#define SLOW_LOOP "for i = 1, 400000 do end"
+#else
+#define SLOW_LOOP "for i = 1, 4000000 do end"
+#endif
+
 static size_t countOf(const std::string& text, const std::string& part) {
     size_t n = 0;
     for (size_t pos = text.find(part); pos != std::string::npos; pos = text.find(part, pos + part.size())) {
@@ -418,12 +425,12 @@ static size_t countOf(const std::string& text, const std::string& part) {
 }
 
 TEST_CASE_METHOD(SessionFixture, "Stopping the server answers the request in progress before closing", "[session][shutdown]") {
-    REQUIRE(db->loadScript("slow", "zest.register_function('slow', function(key) for i = 1, 4000000 do end zest.incr(key) return 'done' end)").code == ResultType::Code::Success);
+    REQUIRE(db->loadScript("slow", "zest.register_function('slow', function(key) " SLOW_LOOP " zest.incr(key) return 'done' end)").code == ResultType::Code::Success);
 
     Client c;
     REQUIRE(login(c, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
 
-    constexpr int calls = 10; // more would not end within DRAIN_TIMEOUT under TSan
+    constexpr int calls = 10; // must end within DRAIN_TIMEOUT
     std::string payload;
     for (int i = 0; i < calls; i++) {
         const std::string cmd = R"(call slow "counter")";
@@ -448,7 +455,7 @@ TEST_CASE_METHOD(SessionFixture, "Stopping the server answers the request in pro
 }
 
 TEST_CASE_METHOD(SessionFixture, "Stopping the server closes the sessions that are still busy after its wait", "[session][shutdown]") {
-    REQUIRE(db->loadScript("slow", "zest.register_function('slow', function() for i = 1, 4000000 do end end)").code == ResultType::Code::Success);
+    REQUIRE(db->loadScript("slow", "zest.register_function('slow', function() " SLOW_LOOP " end)").code == ResultType::Code::Success);
     Client c;
     REQUIRE(login(c, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
     std::string payload;
@@ -489,7 +496,7 @@ TEST_CASE_METHOD(SessionFixture, "Stopping the server closes idle sessions witho
 }
 
 TEST_CASE_METHOD(SessionFixture, "Stopping the server does not wait for the connections it is accepting", "[session][shutdown]") {
-    REQUIRE(db->loadScript("slow", "zest.register_function('slow', function() for i = 1, 4000000 do end return 'done' end)").code == ResultType::Code::Success);
+    REQUIRE(db->loadScript("slow", "zest.register_function('slow', function() " SLOW_LOOP " return 'done' end)").code == ResultType::Code::Success);
     Client first;
     REQUIRE(login(first, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
     const auto busy = std::async(std::launch::async, [&first] { return first.sendBatch(std::vector<std::string>(10, "call slow")); });
@@ -516,7 +523,7 @@ static void skipOtherThreads() {
 
 TEST_CASE_METHOD(SessionFixture, "A slow command does not hold the other clients of its thread, nor the new ones", "[session]") {
     REQUIRE(db->loadScript("slow", R"lua(
-        local function spin() for i = 1, 4000000 do end return "done" end
+        local function spin() )lua" SLOW_LOOP R"lua( return "done" end
         zest.register_function("slow", spin)
         zest.register_trigger{ name = "slow", phase = "after", event = "set", mode = "eq", pattern = "slow", fn = function(key, value)
             if value == "long" then spin() end
@@ -561,7 +568,7 @@ TEST_CASE_METHOD(SessionFixture, "A slow command does not hold the other clients
 TEST_CASE_METHOD(SessionFixture, "Only the writes that fire a slow trigger leave the thread of their client", "[session]") {
     REQUIRE(db->loadScript("watch", R"lua(
         zest.register_trigger{ name = "w", phase = "before", event = "set", mode = "sw", pattern = "w:", fn = function(key, value)
-            if value == "long" then for i = 1, 4000000 do end end
+            if value == "long" then )lua" SLOW_LOOP R"lua( end
             return value
         end }
     )lua")

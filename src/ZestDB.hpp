@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <thread>
 #include <unordered_map>
@@ -216,6 +217,16 @@ namespace Zest {
         ResultType execCmd(const std::string& command, Role role = Role::Admin, bool syncWal = true, const std::string& user = "", const std::string& keyPrefix = "", const std::string& ip = "");
         /// Syncs the WAL of every shard. @return false if one failed, in which case the batch must not be acknowledged.
         bool syncWAL();
+        /// True if execCmd() ran a write command on this thread since the last call, and a WAL is not synced: syncWAL() must then
+        /// run before the reply. A request that only reads does not wait for the disk. A write waits for every shard, not only
+        /// its own: it may depend on a value that it has read.
+        bool takeUnsyncedWrites();
+        /// The fsyncOnWrite setting: true if syncWAL() waits for the disk.
+        bool waitsForDisk();
+        /// True if `command` can take long: a Session runs it on another thread than its IO thread, which serves other clients.
+        bool runsAside(std::string_view command);
+        /// True if `command`, alone or in a `multi`, writes a key whose triggers may be slow.
+        bool firesSlowTrigger(std::string_view command) const;
         /// True if `token` is valid for `username`.
         bool validateToken(const std::string& username, const std::string& token);
         /// The role of `username` if `token` is valid (compared in constant time), nullopt otherwise. The first login of a user
@@ -241,8 +252,12 @@ namespace Zest {
         void stop();
 
         /// Starts keeping the writes for the replicas and the observers (see ReplicationLog), from the next one on.
-        /// Does nothing the second time.
+        /// Does nothing if it already does.
         void startReplicationLog();
+
+        /// Stops it, and the expiry events, if no replica nor observer has been connected for `idle`: it takes memory, and makes
+        /// `setby` and `delby` slower. One that comes back later cannot resume.
+        void stopIdleReplicationLog(std::chrono::seconds idle);
 
         /// Also adds an event to the replication log when a key expires, until a restore. It first reads the expiry dates of
         /// every key, unless it is already on. @return the sequence number from which the log has every expiry.
@@ -329,7 +344,7 @@ namespace Zest {
         };
 
         /// How a command holds `writeMtx`: shared by most, exclusive to replace the settings, not at all for the
-        /// commands that take it themselves (flush, save, restore).
+        /// commands that take it themselves (flush, save, restore, user).
         enum class Locking {
             Shared,
             Exclusive,
@@ -444,8 +459,8 @@ namespace Zest {
         std::unique_lock<std::shared_mutex> lockAlone();
         /// Flushes every shard while the commands go on, under `writeMtx` in shared mode.
         void flush();
-        /// Flushes every shard; the caller holds `writeMtx`.
-        void flushLocked();
+        /// Flushes every shard; the caller holds `writeMtx`. @return false if one of them failed.
+        bool flushLocked();
         /// Replays the WAL left by the previous run, with the checks and triggers off, then flushes.
         void replayWAL();
         /// The text of the `help` command.
@@ -461,6 +476,10 @@ namespace Zest {
         /// Adds the expiry of every key whose date has passed to the replication log.
         void logExpiries();
 
+        /// Deletes what a crash during an archive or a restore left. Only once the database is open: `.restore-previous` may be
+        /// the only good copy until then.
+        void removeLeftovers() const;
+
         /// Parses config.yaml into Settings and fills `usersOut`; throws on a missing file or an invalid setting.
         Settings loadConfig(std::unordered_map<std::string, UserEntry>& usersOut);
         /// `reload`: rereads config.yaml. Refuses changes to the paths, ports, SSL and connection limits.
@@ -471,12 +490,13 @@ namespace Zest {
         std::string getConfig() const;
 
         /// Zips the shards and scripts of DbPath into ArchiveStoragePath, then applies ArchiveRetention.
-        /// Commands are blocked only while the shards are flushed and the file sizes recorded; the files are then copied
-        /// up to those sizes (compaction paused), and the zip is built from the copy.
+        /// Commands are blocked only while the shards are flushed and the file sizes recorded; the zip then holds the files up to
+        /// those sizes. It reads hard links to them, in `<DbPath>/.snapshot`, so that the compactions go on.
         bool createArchive();
         /// Flushes, then zips the database to `<ArchiveStoragePath>/<subfolder>/<name>` (see createArchive()). `seq`, if
         /// not null, receives the sequence number of the first write the archive does not hold. The caller holds the
         /// `archiving` flag.
+        /// It stops as soon as the server does.
         bool writeArchive(const std::filesystem::path& subfolder, const std::string& name, std::filesystem::path& written, uint64_t* seq);
 
         // Declared first so they are built before, and destroyed after, everything that uses them
@@ -493,7 +513,8 @@ namespace Zest {
         void rebuildLimiters();
 
         /// Applies `change` to a copy of the users, writes it to config.yaml, then makes it the active list. When `revoke`
-        /// is set, the open sessions of `name` are closed afterwards. Nothing changes if `change` or the write fails.
+        /// is set, the open sessions of `name` are closed afterwards. Nothing changes if `change` or the write fails. Takes
+        /// `writeMtx` alone.
         ResultType changeUsers(const std::string& name, bool revoke, const std::function<ResultType(std::unordered_map<std::string, UserEntry>&)>& change);
         /// Rewrites the `users` list of config.yaml from `updated`, keeping the other fields of each entry (its limits),
         /// through a temporary file and a rename. @return false if the file could not be written.
@@ -509,6 +530,11 @@ namespace Zest {
         std::mutex slowLogMtx;
         std::deque<std::string> slowLog; // the latest slow commands (see logEntry()), the newest first
 
+        static thread_local bool unsyncedWrites; // see takeUnsyncedWrites()
+
+        std::shared_mutex quickCallsMtx;
+        std::set<std::string, std::less<>> quickCalls; // the functions whose last `call` took less than ScriptEngine::QUICK_RUN
+
         std::mutex authFailuresMtx;
         std::map<std::pair<std::string, std::string>, std::pair<unsigned int, std::chrono::steady_clock::time_point>> authFailures; // (user, address) -> failures, locked until
 
@@ -516,11 +542,13 @@ namespace Zest {
         std::atomic<bool> archiving{ false }; // an archive or a restore is in progress: only one at a time
         std::unique_ptr<ShardManager> shardManager;
         std::unique_ptr<ReplicationLog> replicationLog;
-        ExpiryQueue expiries;                   // guarded by the replication log's lock, like the next one
-        bool followsExpiries = false;           // `expiries` follows the writes
-        std::mutex expiryStartMtx;              // held by a whole startExpiryEvents()
-        std::optional<uint64_t> expiriesSince;  // what startExpiryEvents() returned; guarded by expiryStartMtx or an exclusive writeMtx
-        std::unique_ptr<Replicator> replicator; // on a replica only
+        std::mutex replicationUseMtx;                          // held while the replication log starts or stops; taken before writeMtx
+        std::chrono::steady_clock::time_point replicationUsed; // when a replica or an observer was last seen; guarded by replicationUseMtx
+        ExpiryQueue expiries;                                  // guarded by the replication log's lock, like the next one
+        bool followsExpiries = false;                          // `expiries` follows the writes
+        std::mutex expiryStartMtx;                             // held by a whole startExpiryEvents()
+        std::optional<uint64_t> expiriesSince;                 // what startExpiryEvents() returned; guarded by expiryStartMtx or an exclusive writeMtx
+        std::unique_ptr<Replicator> replicator;                // on a replica only
         std::filesystem::path configDir;
         std::string historyId;
         mutable std::mutex historyMtx;

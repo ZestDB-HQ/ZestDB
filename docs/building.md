@@ -82,6 +82,7 @@ The project ships a test suite built with Catch2, covering every subsystem:
 | Lua scripting, including every file of `examples/lua-scripts/` | `tests/test_ScriptEngine.cpp` |
 | `zestdb --version` | `CMakeLists.txt` (test `version`) |
 | Stopping the real server: `SIGTERM`, `quit`, end of input (not on Windows) | `tests/shutdown.sh` |
+| Crashes, random commands, upgrades | `tests/system/` ([system tests](#system-tests)) |
 
 ```bash
 make tests
@@ -91,9 +92,21 @@ All the C++ test files are compiled into a single executable, `build/Release/zes
 ./build/Release/zestdb_tests "[shard]"
 ```
 
+### System tests
+
+These run a real server, with Python 3.12+ and nothing to install. They are for Linux only:
+
+| Command | What it checks |
+| --- | --- |
+| `python3 tests/system/crash.py bin/zestdb` | No confirmed write is lost by a `kill -9` or a simulated power cut, including when 24 clients share the disk syncs. A replica and two observers, disconnected in turn, end with the same data as the primary. |
+| `python3 tests/system/fuzz.py bin/zestdb` | Random commands and damaged frames never stop the server. Build it with the [sanitizers](#sanitizers) first. |
+| `python3 tests/system/upgrade.py <old zestdb> bin/zestdb` | The database and the archive of an older version open without a loss. |
+
+The first two run for 30 seconds (`--seconds`) with random commands: they print their `--seed`, to run the same ones again.
+
 ## Code quality checks
 
-Every one of these runs in CI; the commands below run them locally (Linux, GCC or Clang).
+Every one of these runs in CI (coverage only before a release); the commands below run them locally (Linux, GCC or Clang).
 
 ### Warnings
 
@@ -115,14 +128,14 @@ clang-tidy -p build/Release --extra-arg=-Wno-unknown-warning-option src/*.cpp
 
 ### Sanitizers
 
-`ZESTDB_SANITIZE` builds everything, dependencies included, with the given sanitizers; the first error stops the test run.
+`ZESTDB_SANITIZE` builds everything, dependencies included, with the given sanitizers; the first error stops the test.
 ```bash
 cmake -S . -B build/asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DZESTDB_SANITIZE=address,undefined
-cmake --build build/asan --parallel 6 && ./build/asan/zestdb_tests
+cmake --build build/asan --parallel 6 && ctest --test-dir build/asan --parallel 4 --output-on-failure
 ```
 ```bash
 cmake -S . -B build/tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DZESTDB_SANITIZE=thread
-cmake --build build/tsan --parallel 6 && TSAN_OPTIONS=halt_on_error=1 ./build/tsan/zestdb_tests
+cmake --build build/tsan --parallel 6 && TSAN_OPTIONS=halt_on_error=1 ctest --test-dir build/tsan --parallel 4 --output-on-failure
 ```
 On a recent kernel, TSan may stop with `unexpected memory mapping`: run `sudo sysctl vm.mmap_rnd_bits=28` first.
 
@@ -138,21 +151,25 @@ In CI, the summary is shown on the run's page and the HTML report is attached as
 ## Continuous integration
 
 - `c-cpp.yml` (workflow `CI`) runs on every pull request into `main` and `dev`. It does not run again after the merge: the rulesets of both branches only accept a pull request whose checks passed, with the branch up to date, so the merge commit holds code already tested.
-  - The jobs `build` and `build-windows` build and test on Linux and on Windows (MSVC).
-  - `format`, `clang-tidy`, `sanitize-asan`, `sanitize-tsan` and `coverage` run the [code quality checks](#code-quality-checks).
-  - The job `docker` then checks that the image builds.
-  - A new push to a pull request cancels the run of its previous commit.
-  - The Linux builds keep their ccache between the pushes of a pull request, so only its first run compiles everything.
+  - The jobs `build` and `build-windows` build and test on Linux and on Windows (MSVC). `build` also runs the [system tests](#system-tests), with the database of the last release.
+  - `format`, `clang-tidy`, `sanitize-asan` and `sanitize-tsan` run the [code quality checks](#code-quality-checks), and `docker` checks that the image builds.
+  - `coverage` and `build-arm64` only run on a pull request into `main`, so once per release.
 - `docs.yml` runs when the documentation changes: it builds [the site](#documentation-site) on a pull request, and publishes it from `main`. It needs *Settings > Pages > Source* set to *GitHub Actions*.
-- `docker.yml` runs on each push to `main` or `dev` (a merged pull request), builds the image and pushes it to Docker Hub:
-  - from `main`: `latest`, `<version>` and `sha-<commit>`;
-  - from `dev`: `dev` and `dev-sha-<commit>`.
+- `release.yml` publishes a merge into `main` or `dev` that changes the server (`src/`, `CMakeLists.txt`, the `Dockerfile` or the configuration of the image):
+  - from `main`: the image as `latest`, `<version>` and `sha-<commit>`, for amd64 and arm64, and a [GitHub release](https://github.com/ZestDB-HQ/ZestDB/releases) with the binaries for Linux and Windows (x64) and the messages of the commits since the last one;
+  - from `dev`: the image as `dev` and `dev-sha-<commit>`, for amd64 only.
 
   It needs the `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` repository secrets.
 
+To spare the machines of GitHub:
+
+- **The same code is not tested twice.** A run that passes leaves an artifact named after a hash of the code (`passed-<branch>-<hash>`, kept for 90 days). The job `format` looks for it, and the other jobs are then skipped, which the rulesets count as passed. This is the case of a pull request from `dev` into `main`, and of those that only change the documentation, the images, the benchmarks or the examples other than the Lua scripts. To run everything again, delete the artifact.
+- **The Linux builds reuse the files compiled by the last run**, whatever its pull request (artifacts `ccache-<kind>`, kept for 14 days). The binaries of a release do not: they are compiled from `main` alone.
+- A new push to a pull request cancels the run of its previous commit.
+
 ### Version
 
-`zestdb --version` prints the version. Each push to `main` takes the next one: `docker.yml` adds one to the last number published (`1.0.0`, `1.0.1`...), puts the git tag `v<version>` on the commit, then builds the image with this version. Nothing has to be edited.
+`zestdb --version` prints the version. Each release takes the next one: `release.yml` adds one to the last number published (`1.0.0`, `1.0.1`...), puts the git tag `v<version>` on the commit, then builds the image and the binaries with this version. Nothing has to be edited, and a merge that does not change the server takes no version.
 
 For a new minor or major version, change `project(ZestDB VERSION 1.0 ...)` in `CMakeLists.txt` in a pull request: the last number starts again at 0.
 
@@ -175,14 +192,14 @@ zensical serve
 
 | Branch | Role | Receives pull requests from |
 | --- | --- | --- |
-| `main` | Released code; each merge publishes `latest` | `release/*` and `hotfix/*` branches (or `dev`) |
-| `dev` | Integration of the next release; each merge publishes `dev` | feature branches, and `main` after a hotfix |
+| `main` | Released code; each merge that changes the server publishes a version | `release/*` and `hotfix/*` branches (or `dev`) |
+| `dev` | Integration of the next release; each merge that changes the server publishes the `dev` image | feature branches, and `main` after a hotfix |
 | anything else | Work in progress, no rules | |
 
 `main` and `dev` are protected by two repository rulesets:
 
 - no direct push: every change goes through a pull request (no approval required);
-- the checks must pass: `build`, `build-windows` and `docker` on both, plus `format`, `clang-tidy`, `sanitize-asan` and `sanitize-tsan` on `dev` (`coverage` is informative);
+- the checks must pass: `build`, `build-windows` and `docker` on both, plus `format`, `clang-tidy`, `sanitize-asan` and `sanitize-tsan` on `dev` (`coverage` and `build-arm64` do not block a merge);
 - review threads must be resolved;
 - no force-push, no deletion.
 
@@ -196,7 +213,7 @@ The branch must be up to date with its target, and only merge commits are allowe
 ├── config.yaml                   # runtime configuration
 ├── Dockerfile                    # multi-stage image build
 ├── docker/config.yaml            # default configuration of the image
-├── .github/workflows/            # CI, Docker Hub and documentation pipelines
+├── .github/                      # CI, release and documentation pipelines
 ├── docs/                         # documentation
 ├── mkdocs.yml                    # documentation site (with requirements-docs.txt)
 ├── src/                          # C++ source
@@ -225,12 +242,12 @@ The branch must be up to date with its target, and only merge commits are allowe
 │   ├── JsonPointer.{hpp,cpp}     # reads and changes one part of a JSON text
 │   ├── PerfMonitoring.{hpp,cpp}  # statistics counters
 │   ├── ThreadPool.{hpp,cpp}      # parallel task execution
-│   ├── Logger.{hpp,cpp}          # multi-level colored logging
+│   ├── Logger.{hpp,cpp}          # multi-level logging
 │   ├── File.hpp                  # open, lock and fsync helpers
 │   ├── Checksum.hpp              # CRC-32 helper (zlib)
 │   ├── main.cpp                  # entry point, REPL, signal handling
 │   └── lib/                      # vendored third-party headers
-├── tests/                        # Catch2 tests, and shutdown.sh for the real server
+├── tests/                        # Catch2 tests, and shutdown.sh and system/ for the real server
 ├── examples/                     # Lua scripts, Python scripts (recipes, transactions, observe), Docker Compose examples (app, full, monitoring, replication, tls)
 └── benchmark/                    # Python benchmark scripts
 ```

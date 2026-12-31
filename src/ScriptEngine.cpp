@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <climits>
 #include <cstdlib>
 #include <format>
@@ -76,6 +77,12 @@ namespace Zest {
         struct Limits {
             uint64_t instructions = 0; // since the start of the current command
             size_t memory = 0;         // bytes allocated by the state
+            std::chrono::steady_clock::time_point deadline;
+
+            /// The message of the error to raise once the command used maxTime, null before.
+            const char* late() const {
+                return std::chrono::steady_clock::now() > this->deadline ? "too much time" : nullptr;
+            }
         };
 
         /// Lua allocator (lua_Alloc) that refuses to grow the state past MAX_MEMORY: Lua then raises a memory error,
@@ -112,10 +119,14 @@ namespace Zest {
             }
         }
 
-        /// Count hook called every HOOK_STEP instructions: raises a Lua error once the command used MAX_INSTRUCTIONS,
+        /// Count hook called every HOOK_STEP instructions: raises a Lua error once the command used MAX_INSTRUCTIONS or maxTime,
         /// which ends an infinite loop. The state's Limits pointer is stored in the state's extra space.
         void countHook(lua_State* L, lua_Debug*) {
             countSteps(L, static_cast<uint64_t>(lua_gethookcount(L)));
+            if (const char* late = (*static_cast<Limits**>(lua_getextraspace(L)))->late()) {
+                lua_sethook(L, &countHook, LUA_MASKCOUNT, 1);
+                luaL_error(L, "%s: %s", LIMIT_MARK, late);
+            }
         }
 
         /// Turns the failed result of a ZestDB call made by a script into a Lua error (sol2 converts the exception).
@@ -183,15 +194,16 @@ namespace Zest {
         sol::protected_function tostring; // the original tostring, which a script cannot replace for call()
         int depth = 0;
 
-        void resetInstructions() {
+        void restartLimits() {
             this->limits.instructions = 0;
+            this->limits.deadline = std::chrono::steady_clock::now() + maxTime;
             lua_sethook(this->lua.lua_state(), &countHook, LUA_MASKCOUNT, HOOK_STEP);
         }
 
-        /// Opens one nesting level; the instruction count restarts with each top-level command. False past MAX_DEPTH.
+        /// Opens one nesting level; the instructions and the time restart with each top-level command. False past MAX_DEPTH.
         bool enter() {
             if (this->depth == 0) {
-                this->resetInstructions();
+                this->restartLimits();
             }
             return ++this->depth <= MAX_DEPTH;
         }
@@ -199,7 +211,7 @@ namespace Zest {
         /// Runs a script's top-level code (text only, never bytecode), named `<name>.lua` in error messages.
         sol::protected_function_result run(const std::string& name, const std::string& code) {
             this->script = name;
-            this->resetInstructions();
+            this->restartLimits();
             return this->lua.safe_script(code, sol::script_pass_on_error, "@" + name + ".lua", sol::load_mode::text);
         }
     };
@@ -415,6 +427,11 @@ namespace Zest {
         return this->anyTrigger.load(std::memory_order_relaxed);
     }
 
+    bool ScriptEngine::maySlowDown(TriggerEvent event, std::string_view key) const {
+        std::shared_lock<std::shared_mutex> lock(this->registryMtx);
+        return std::ranges::any_of(this->registry.triggers, [&](const Trigger& t) { return !t.quick && t.event == event && t.rule.matches(key); });
+    }
+
     /// Calls `fn` with `args`, which are copied into Lua inside the protected call: too many or too large, they fail the call.
     /// sol2 would copy them before it, where a Lua error ends the server.
     static sol::protected_function_result callWith(const sol::protected_function& fn, const std::vector<std::string_view>& args) {
@@ -445,7 +462,7 @@ namespace Zest {
             return { ResultType::Code::Success };
         }
         LuaContext& ctx = *this->stateForThisThread().ctx;
-        const std::vector<std::string> matching = this->matchingTriggers(TriggerPhase::Before, event, key);
+        const auto matching = this->matchingTriggers(TriggerPhase::Before, event, key);
         if (matching.empty()) {
             return { ResultType::Code::Success };
         }
@@ -455,19 +472,22 @@ namespace Zest {
         if (!scope.ok) {
             return { ResultType::Code::ScriptLimitExceeded, std::format("{}: scripts nested more than {} levels", LIMIT_MARK, MAX_DEPTH) };
         }
-        for (const std::string& name : matching) {
+        for (const auto& [name, quick] : matching) {
             auto it = ctx.triggers.find(name);
             if (it == ctx.triggers.end()) {
                 return { ResultType::Code::ScriptError, std::format("trigger {} is not loaded", name) };
             }
+            const auto start = std::chrono::steady_clock::now();
             if (event == TriggerEvent::Del) {
                 sol::protected_function_result result = callWith(it->second, { key });
+                this->recordRun(name, quick, start);
                 if (!result.valid()) {
                     return failure(result, ResultType::Code::TriggerRejected, name);
                 }
                 continue;
             }
             sol::protected_function_result result = callWith(it->second, { key, value });
+            this->recordRun(name, quick, start);
             if (!result.valid()) {
                 return failure(result, ResultType::Code::TriggerRejected, name);
             }
@@ -484,7 +504,7 @@ namespace Zest {
             return { ResultType::Code::Success };
         }
         LuaContext& ctx = *this->stateForThisThread().ctx;
-        const std::vector<std::string> matching = this->matchingTriggers(TriggerPhase::After, event, key);
+        const auto matching = this->matchingTriggers(TriggerPhase::After, event, key);
         if (matching.empty()) {
             return { ResultType::Code::Success };
         }
@@ -494,12 +514,14 @@ namespace Zest {
         if (!scope.ok) {
             return { ResultType::Code::ScriptLimitExceeded, std::format("{}: scripts nested more than {} levels", LIMIT_MARK, MAX_DEPTH) };
         }
-        for (const std::string& name : matching) {
+        for (const auto& [name, quick] : matching) {
             auto it = ctx.triggers.find(name);
             if (it == ctx.triggers.end()) {
                 return { ResultType::Code::ScriptError, std::format("trigger {} is not loaded", name) };
             }
+            const auto start = std::chrono::steady_clock::now();
             sol::protected_function_result result = event == TriggerEvent::Set ? callWith(it->second, { key, value }) : callWith(it->second, { key });
+            this->recordRun(name, quick, start);
             if (!result.valid()) {
                 return failure(result, ResultType::Code::ScriptError, name);
             }
@@ -630,6 +652,10 @@ namespace Zest {
         auto requireRun = [&ctx](const char* what) {
             if (ctx.mode != LuaContext::Mode::Run) {
                 throw std::runtime_error(std::format("zest.{} cannot be called while the script loads", what));
+            }
+            // Here too: a few slow calls take long before the count hook runs again
+            if (const char* late = ctx.limits.late()) {
+                throw std::runtime_error(std::format("{}: {}", LIMIT_MARK, late));
             }
         };
         // An optional TTL in seconds as an absolute date, 0 without one
@@ -982,15 +1008,27 @@ namespace Zest {
         });
     }
 
-    std::vector<std::string> ScriptEngine::matchingTriggers(TriggerPhase phase, TriggerEvent event, std::string_view key) const {
+    std::vector<std::pair<std::string, bool>> ScriptEngine::matchingTriggers(TriggerPhase phase, TriggerEvent event, std::string_view key) const {
         std::shared_lock<std::shared_mutex> lock(this->registryMtx);
-        std::vector<std::string> matching;
+        std::vector<std::pair<std::string, bool>> matching;
         for (const Trigger& t : this->registry.triggers) {
             if (t.phase == phase && t.event == event && t.rule.matches(key)) {
-                matching.push_back(t.name);
+                matching.emplace_back(t.name, t.quick);
             }
         }
         return matching;
+    }
+
+    void ScriptEngine::recordRun(const std::string& name, bool known, std::chrono::steady_clock::time_point start) {
+        const bool quick = std::chrono::steady_clock::now() - start < QUICK_RUN;
+        if (quick == known) {
+            return;
+        }
+        std::unique_lock<std::shared_mutex> lock(this->registryMtx);
+        const auto trigger = std::ranges::find(this->registry.triggers, name, &Trigger::name);
+        if (trigger != this->registry.triggers.end()) {
+            trigger->quick = quick;
+        }
     }
 
     bool ScriptEngine::isValidName(std::string_view name) {

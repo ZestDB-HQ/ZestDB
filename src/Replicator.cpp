@@ -91,6 +91,7 @@ namespace Zest {
 
     void Replicator::replicate(const std::stop_token& stop) {
         this->connect();
+        this->unsynced = 0; // the primary sends again what comes after the position
         this->request(std::format("Authorization: {}.{}", this->config.user, sha256(this->config.user + this->config.password)));
         const auto reply = nlohmann::json::parse(this->request(std::format("replicate {} {}", this->historyId, this->position.load())));
         const std::string mode = reply.at("mode");
@@ -107,7 +108,7 @@ namespace Zest {
         }
         while (!stop.stop_requested()) {
             const auto items = this->readFrame(LINK_TIMEOUT);
-            if (!items.empty()) {
+            if (!items.empty() || this->unsynced > 0) { // what waited for this frame, even if it is a heartbeat
                 this->apply(items);
             }
         }
@@ -153,6 +154,9 @@ namespace Zest {
                 ZestLog(LogLevel::Error, std::format("Replication: write {} failed with code {}: {}", seq, static_cast<int>(result.code), command));
             }
         }
+        if (!items.empty()) {
+            this->applied = items.back().first + 1;
+        }
         this->unsynced += items.size();
         // More frames already received: apply them first, one sync then covers them all
         if (this->unsynced < MAX_UNSYNCED && this->received()) {
@@ -162,7 +166,7 @@ namespace Zest {
             throw std::runtime_error("the WAL could not be synced");
         }
         this->unsynced = 0;
-        this->position = items.back().first + 1;
+        this->position = this->applied;
         this->savePosition();
     }
 

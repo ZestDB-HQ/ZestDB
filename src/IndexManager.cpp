@@ -68,7 +68,7 @@ namespace Zest {
 
     } // namespace
 
-    IndexManager::IndexManager(Settings& set, const std::function<bool(const IndexEntry&)>& isStored, std::function<bool()> syncLog)
+    IndexManager::IndexManager(Settings& set, const std::function<bool(const IndexEntry&)>& isStored, std::function<bool()> syncLog, bool cleanStop)
         : settings(set),
           syncWAL(std::move(syncLog)) {
         ZestLog(LogLevel::Info, "Opening INDEX file...");
@@ -79,7 +79,7 @@ namespace Zest {
         close_file(open_file(this->indexPath)); // creates it, or throws: compact() would replace an INDEX it could not read by an empty one
         this->index.open(this->indexPath, std::ios::in | std::ios::out | std::ios::binary);
 
-        this->loadIndexIntoMemory(isStored);
+        this->loadIndexIntoMemory(isStored, cleanStop);
         this->compact();
     }
 
@@ -98,7 +98,7 @@ namespace Zest {
         return { entry.offset, entry.segmentId, entry.size, entry.expiresAt, entry.valueCrc };
     }
 
-    void IndexManager::loadIndexIntoMemory(const std::function<bool(const IndexEntry&)>& isStored) {
+    void IndexManager::loadIndexIntoMemory(const std::function<bool(const IndexEntry&)>& isStored, bool cleanStop) {
         std::unique_lock<std::mutex> lock(this->mtx);
         this->index.clear();
         this->index.seekg(0, std::ios::beg);
@@ -107,6 +107,12 @@ namespace Zest {
             throw std::runtime_error("cannot read the whole of " + this->indexPath.string());
         }
         this->index.clear();
+        const auto refuse = [](const std::filesystem::path& file) {
+            throw std::runtime_error(std::format("{} is missing or cut: is this copy of the database complete? If the file is lost, delete shards/CLEAN to start without its keys", file.string()));
+        };
+        if (cleanStop && data.size() < INDEX_MAGIC.size()) {
+            refuse(this->indexPath);
+        }
 
         if (data.empty()) {
             this->pending = INDEX_MAGIC;
@@ -131,19 +137,43 @@ namespace Zest {
                 pendingSkip = 0;
                 if (entry.isTombstone) {
                     this->memoryTree.erase(entry.key);
-                } else if (!isStored || isStored(entry)) {
+                } else if (cleanStop || !isStored || isStored(entry)) {
                     this->memoryTree.put(entry.key, toLocation(entry));
                 } else {
+                    // Replaced in place by what the key had before, which takes no space: on a full disk, compact() cannot
+                    // rewrite the file, and the next values could take the place that this record points to
+                    const std::optional<Location> old = this->memoryTree.find(entry.key);
+                    IndexEntry previous = old ? toEntry(entry.key, *old) : entry;
+                    previous.isTombstone = !old;
+                    const std::string record = encodeRecord(previous);
+                    this->index.seekp(static_cast<std::streamoff>(pos));
+                    this->index.write(record.data(), static_cast<std::streamsize>(record.size()));
                     missing++;
                 }
                 pos = next;
                 goodEnd = next;
+            }
+            if (cleanStop && goodEnd < data.size()) {
+                refuse(this->indexPath);
+            }
+            if (cleanStop && isStored) {
+                // Only the last record of each key counts: a compaction may have deleted the segments of the others
+                this->memoryTree.scan("", [&](std::string_view, const Location& loc) {
+                    const IndexEntry entry = toEntry("", loc);
+                    if (!entry.isExpired() && !isStored(entry)) {
+                        refuse(this->indexPath.parent_path() / "seg" / std::format("{}.seg", loc.segmentId));
+                    }
+                    return true;
+                });
             }
 
             if (skipped > 0) {
                 ZestLog(LogLevel::Error, std::format("IndexManager - Skipped {} corrupted bytes in {}: the records they held are lost", skipped, this->indexPath.string()));
             }
             if (missing > 0) {
+                if (!flush_and_fsync(this->index, this->indexPath)) {
+                    throw std::runtime_error(std::format("cannot remove the records of {} whose value is not on disk", this->indexPath.string()));
+                }
                 ZestLog(LogLevel::Warning, std::format("IndexManager - Ignored {} records of {} whose value is not on disk", missing, this->indexPath.string()));
             }
             if (goodEnd < data.size()) {
@@ -156,6 +186,21 @@ namespace Zest {
         this->index.seekp(0, std::ios::end);
         this->recomputeSizes();
         ZestLog(LogLevel::Info, "IndexManager - Loaded entries into memory tree.");
+    }
+
+    void IndexManager::dropExpired(uint64_t date) {
+        std::vector<std::string> expired;
+        this->memoryTree.scan("", [&expired, date](std::string_view key, const Location& loc) {
+            if (loc.expiresAt != 0 && loc.expiresAt <= date) {
+                expired.emplace_back(key);
+            }
+            return true;
+        });
+        for (const auto& key : expired) {
+            this->memoryTree.erase(key);
+        }
+        this->memoryTree.shrink();
+        this->recomputeSizes();
     }
 
     void IndexManager::recomputeSizes() {
@@ -259,7 +304,14 @@ namespace Zest {
         {
             static std::mutex oneAtATime; // a rebuild copies the keys of its shard: never all the shards at once
             std::lock_guard<std::mutex> turn(oneAtATime);
-            this->memoryTree.squeeze();
+            if (const auto now = std::chrono::steady_clock::now(); now >= this->nextDrop) { // it reads every key
+                // Not those of the last second: a command may be giving one of them a new date
+                this->dropExpired(nowMs() - 1000);
+                this->nextDrop = now + std::chrono::seconds(1);
+            }
+            if (!this->memoryTree.fits(key)) {
+                this->memoryTree.squeeze();
+            }
         }
         this->treeMemory = this->memoryTree.memory();
         return this->treeMemory < limit || this->memoryTree.fits(key);
@@ -290,8 +342,17 @@ namespace Zest {
     }
 
     size_t IndexManager::count(const ValidationRule& rule) {
-        std::unique_lock<std::mutex> lock(this->mtx);
         size_t n = 0;
+        if (rule.timeLeft) {
+            this->forEachPage(
+                [&n](const std::vector<IndexEntry>& page) {
+                    n += page.size();
+                    return true;
+                },
+                rule);
+            return n;
+        }
+        std::unique_lock<std::mutex> lock(this->mtx);
         this->forEachMatching(rule, [&n](std::string_view, const Location&) {
             n++;
             return true;
@@ -304,21 +365,31 @@ namespace Zest {
         if (rule.limit == 0) {
             return res;
         }
-        std::unique_lock<std::mutex> lock(this->mtx);
         size_t size = 0;
-        this->forEachMatching(rule, [&](std::string_view key, const Location&) {
+        const auto add = [&](std::string_view key) {
             res.emplace_back(key);
             size += key.size() + 3; // its quotes and its comma
             // By blocks: every shard changes the same counter
             return res.size() < rule.limit && (size < 4096 || rule.fitsInReply(std::exchange(size, 0)));
-        });
+        };
+        if (rule.timeLeft) {
+            this->forEachPage([&add](const std::vector<IndexEntry>& page) { return std::ranges::all_of(page, [&add](const IndexEntry& entry) { return add(entry.key); }); }, rule);
+            return res;
+        }
+        std::unique_lock<std::mutex> lock(this->mtx);
+        this->forEachMatching(rule, [&add](std::string_view key, const Location&) { return add(key); });
         return res;
     }
 
     void IndexManager::forEachPage(const std::function<bool(std::vector<IndexEntry>&)>& visit, ValidationRule rule) {
+        // A regex is slow, and may match nothing: it runs here, on whole pages
+        const auto regex = rule.timeLeft ? std::exchange(rule.func, nullptr) : nullptr;
         rule.limit = PAGE_KEYS;
         for (std::vector<IndexEntry> page = this->findMatching(rule); !page.empty(); page = this->findMatching(rule)) {
             rule.startAfter(page.back().key);
+            if (regex) {
+                std::erase_if(page, [&regex](const IndexEntry& entry) { return !regex(entry.key); });
+            }
             if (!visit(page)) {
                 return;
             }
@@ -393,18 +464,7 @@ namespace Zest {
 
         this->pending = std::string(); // the new file has them
         this->canSync = !added.empty();
-        std::vector<std::string> expired;
-        this->memoryTree.scan("", [&expired, now = nowMs()](std::string_view key, const Location& loc) {
-            if (loc.expiresAt != 0 && loc.expiresAt <= now) {
-                expired.emplace_back(key);
-            }
-            return true;
-        });
-        for (const auto& key : expired) {
-            this->memoryTree.erase(key);
-        }
-        this->memoryTree.shrink();
-        this->recomputeSizes();
+        this->dropExpired(nowMs());
         ZestLog(LogLevel::Debug, "Index compaction completed successfully.");
         return used;
     }

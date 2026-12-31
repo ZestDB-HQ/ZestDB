@@ -40,17 +40,17 @@ namespace Zest {
         }
     }
 
-    Shard::Shard(Settings& baseSettings, int shardIdNum)
+    Shard::Shard(Settings& baseSettings, int shardIdNum, bool cleanStop)
         : settings(baseSettings),
           shardId(shardIdNum) {
-        this->boot();
+        this->boot(cleanStop);
     }
 
     Shard::~Shard() {
         this->stop();
     }
 
-    void Shard::boot() {
+    void Shard::boot(bool cleanStop) {
         fs::path shardPath = this->settings.DbPath / "shards" / std::to_string(shardId);
         fs::path indexPath = shardPath / "INDEX";
         fs::path walPath = shardPath / "WAL";
@@ -100,7 +100,7 @@ namespace Zest {
         this->settings.WalPath = walPath;
 
         this->storageManager = std::make_unique<StorageManager>(this->settings);
-        this->indexManager = std::make_unique<IndexManager>(this->settings, [this](const IndexEntry& entry) { return this->storageManager->contains(entry); }, [this] { return this->wal->sync(); });
+        this->indexManager = std::make_unique<IndexManager>(this->settings, [this](const IndexEntry& entry) { return this->storageManager->contains(entry); }, [this] { return this->wal->sync(); }, cleanStop);
 
         this->cache = std::make_unique<LRUCache>(this->settings.CacheSize, this->settings.CacheMemory / NUM_SHARDS);
 
@@ -539,15 +539,29 @@ namespace Zest {
 
     ResultType Shard::getBy(const ValidationRule& valid) {
         auto start = std::chrono::high_resolution_clock::now();
-        std::shared_lock<std::shared_mutex> lock(this->readMtx);
+        std::shared_lock<std::shared_mutex> lock(this->readMtx); // waits for a transaction that has its number but is not in the index yet
+        if (valid.timeLeft) {                                    // a regex is slow: the writes go on meanwhile
+            lock.unlock();
+        }
 
         ResultType reply = { ResultType::Code::Success, "[" };
         // By pages: the entries of a large shard would take more memory than the largest reply
         this->indexManager->forEachPage(
             [&](const std::vector<IndexEntry>& page) {
                 for (const IndexEntry& entry : page) {
-                    const std::string value = this->storageManager->read(entry);
-                    if (!value.empty() && !addRow(reply, entry.key, value, valid)) {
+                    std::string value;
+                    if (lock.owns_lock()) {
+                        value = this->storageManager->read(entry);
+                    } else {
+                        ResultType current = this->peek(entry.key); // the value may have moved, or changed
+                        if (current.code == ResultType::Code::KeyNotFound) {
+                            continue;
+                        }
+                        value = std::move(current.response);
+                    }
+                    if (value.empty()) {
+                        reply.code = ResultType::Code::ReadFailed; // with the rows that can be read
+                    } else if (!addRow(reply, entry.key, value, valid)) {
                         reply.code = ResultType::Code::PayloadTooLarge;
                         return false;
                     }
@@ -729,7 +743,10 @@ namespace Zest {
 
     size_t Shard::count(const ValidationRule& valid) {
         auto start = std::chrono::high_resolution_clock::now();
-        std::shared_lock<std::shared_mutex> lock(this->readMtx);
+        std::shared_lock<std::shared_mutex> lock(this->readMtx); // waits for a transaction that has its number but is not in the index yet
+        if (valid.timeLeft) {                                    // a regex is slow: the writes go on meanwhile
+            lock.unlock();
+        }
         const size_t n = this->indexManager->count(valid);
         auto end = std::chrono::high_resolution_clock::now();
         this->perfMonitor.addCountStats(false, std::chrono::duration<double, std::milli>(end - start).count());
@@ -738,7 +755,10 @@ namespace Zest {
 
     std::vector<std::string> Shard::matchingKeys(const ValidationRule& valid, AddStats addStats) {
         auto start = std::chrono::high_resolution_clock::now();
-        std::shared_lock<std::shared_mutex> lock(this->readMtx);
+        std::shared_lock<std::shared_mutex> lock(this->readMtx); // waits for a transaction that has its number but is not in the index yet
+        if (valid.timeLeft) {                                    // a regex is slow: the writes go on meanwhile
+            lock.unlock();
+        }
         std::vector<std::string> keys = this->indexManager->keys(valid);
         if (addStats) {
             auto end = std::chrono::high_resolution_clock::now();

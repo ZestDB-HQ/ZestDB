@@ -4,7 +4,7 @@ Clients talk to the TCP server (`DBPort`, default `7321`) using a length-prefixe
 
 ## Server
 
-- Custom asynchronous TCP server built on Asio, listening on IPv6 and IPv4 (IPv4 only where IPv6 is disabled), with one `io_context` per CPU core: each session stays on one thread, so requests are never handed between threads. Batched commands are acknowledged after a single WAL write (group commit).
+- Custom asynchronous TCP server built on Asio, listening on IPv6 and IPv4 (IPv4 only where IPv6 is disabled), with one `io_context` per CPU core: each session stays on one thread, and only its slow commands and its disk syncs run on another one (see [threading model](architecture.md#threading-model)). The commands of a batch run in order, and are acknowledged after a single WAL write (group commit).
 - Optional TLS (`useSSL`), version 1.2 or later, for both the TCP server and the HTTP stats server.
 - Configurable IP allow-listing using a regular expression (`NetworkValidation`), applied to both servers. A refused TCP client gets the plain text `unauthorized`, not a JSON response, and the connection is closed.
 - Connection limits: `MaxConnections` simultaneous sessions (past it, a new connection is closed without a reply), `AuthTimeout` to finish the TLS handshake and authenticate, `IdleTimeout` for authenticated sessions.
@@ -57,7 +57,7 @@ replicate <historyId> <fromSeq>
 - The primary refuses the replica with code `310` if its address does not match `allowedReplicas`, and with code `311` if it is itself a replica. Any other user gets code `301`.
 - On success, the response is `{"mode":"stream"|"fullsync","historyId":"...","nextSeq":N}`:
   - `stream` when the primary still holds every write of that history from `fromSeq` on.
-  - `fullsync` otherwise: a new replica, a primary that restarted (each run has a new `historyId`, since the sequence numbers start over once the WAL is cleared), or a replica that fell too far behind (`historySize`).
+  - `fullsync` otherwise: a new replica, a primary that restarted (each run has a new `historyId`, since the sequence numbers start over once the WAL is cleared), or a replica that fell too far behind (`historySize`) or came back after an hour without any replica or observer connected.
 - The session then stays open for the replication stream, and the idle timeout no longer applies to it. The replica sends nothing more on it: any request closes the link.
 
 The `replica` role runs no other command (code `301`).

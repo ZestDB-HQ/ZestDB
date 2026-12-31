@@ -7,6 +7,12 @@
 #include <mutex>
 #include <sstream>
 
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace Zest {
 
     static std::atomic<bool> isDebug{ true }; // `scfg isDebug` and `reload` set it while other threads log
@@ -14,6 +20,16 @@ namespace Zest {
 
     void setLoggerDebugMode(bool enabled) {
         isDebug = enabled;
+    }
+
+    /// Colors would only be noise in a file or in the logs of a container.
+    static bool isTerminal() {
+#ifdef _WIN32
+        static const bool terminal = _isatty(1) != 0;
+#else
+        static const bool terminal = isatty(STDOUT_FILENO) != 0;
+#endif
+        return terminal;
     }
 
     std::string levelToString(LogLevel level) {
@@ -68,11 +84,11 @@ namespace Zest {
         }
 
         std::ostringstream logEntry;
-        logEntry << levelToColorCode(level) << "[" << timestamp << "] " << levelToString(level) << ": " << safeMessage << "\x1b[0m" << '\n';
+        logEntry << (isTerminal() ? levelToColorCode(level) : "") << "[" << timestamp << "] " << levelToString(level) << ": " << safeMessage << (isTerminal() ? "\x1b[0m" : "") << '\n';
 
         std::lock_guard<std::mutex> lock(logMutex);
 
-        std::cout << logEntry.str();
+        std::cout << logEntry.str() << std::flush; // or a file gets it late, and a crash loses it
     }
 
 } // namespace Zest

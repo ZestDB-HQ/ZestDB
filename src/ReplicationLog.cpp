@@ -1,6 +1,7 @@
 #include "ReplicationLog.hpp"
 
 #include <algorithm>
+#include <utility>
 
 namespace Zest {
 
@@ -12,6 +13,13 @@ namespace Zest {
         this->horizon = nextSeq;
         this->next = nextSeq;
         this->isActive.store(true, std::memory_order_release);
+    }
+
+    std::deque<ReplicationEvent> ReplicationLog::deactivate() {
+        std::lock_guard<std::mutex> lock(this->mtx);
+        this->isActive.store(false, std::memory_order_release);
+        this->bytes = 0;
+        return std::exchange(this->events, {});
     }
 
     void ReplicationLog::push(uint64_t seq, std::string cmd) {

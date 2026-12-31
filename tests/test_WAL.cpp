@@ -1,9 +1,14 @@
+#include <atomic>
 #include <catch2/catch_all.hpp>
 #include <filesystem>
+#include <format>
 #include <fstream>
+#include <thread>
+#include <vector>
 
 #include "File.hpp"
 #include "WAL.hpp"
+#include "testPort.hpp"
 #ifndef _WIN32
 #include <csignal>
 #include <sys/resource.h>
@@ -20,7 +25,7 @@ public:
 
     WALFixture() {
         settings.fsyncOnWrite = false;
-        testDir = fs::temp_directory_path() / ("zestdb_test_wal_" + std::to_string(reinterpret_cast<uintptr_t>(this)));
+        testDir = fs::temp_directory_path() / ("zestdb_test_wal_" + std::to_string(testPort()));
         fs::create_directories(testDir);
         walPath = testDir / "WAL";
     }
@@ -102,6 +107,38 @@ TEST_CASE_METHOD(WALFixture, "WAL moveTo moves the records and goes on with an e
     REQUIRE_FALSE(fs::exists(testDir / "d"));
     REQUIRE(WAL::read(testDir / "d" / "WAL", moved));
     REQUIRE(moved.size() == 1);
+}
+
+TEST_CASE_METHOD(WALFixture, "WAL sync confirms only records that are in a file, while others append and move it", "[wal]") {
+    settings.fsyncOnWrite = true;
+    WAL wal(settings, walPath);
+    std::atomic<int> failures = 0;
+    std::atomic<int> writers = 8;
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; t++) {
+        threads.emplace_back([&, t] {
+            for (int i = 0; i < 50; i++) {
+                failures += !wal.append(std::format("{} {}", t, i)) || !wal.sync();
+            }
+            writers--;
+        });
+    }
+    int moves = 0;
+    while (writers > 0) {
+        failures += !wal.moveTo(testDir / "moved" / std::to_string(moves++));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    REQUIRE(failures == 0);
+    REQUIRE_FALSE(wal.needsSync());
+    std::vector<WalEntry> entries;
+    for (int i = 0; i < moves; i++) {
+        REQUIRE(WAL::read(testDir / "moved" / std::to_string(i), entries));
+    }
+    REQUIRE(WAL::read(walPath, entries)); // the file itself: everything was synced
+    REQUIRE(entries.size() == 400);
 }
 
 TEST_CASE_METHOD(WALFixture, "WAL moveTo keeps the records it cannot move", "[wal]") {
@@ -186,10 +223,27 @@ TEST_CASE_METHOD(WALFixture, "WAL stops on a truncated record instead of allocat
         uint32_t hugeSize = 0xFFFFFFF0;
         raw.write(reinterpret_cast<const char*>(&hugeSize), sizeof(hugeSize));
     }
+    const auto damagedSize = fs::file_size(walPath);
+    {
+        WAL failedStart(settings, walPath);
+        REQUIRE(failedStart.getCmds().size() == 1);
+    }
+    REQUIRE(fs::file_size(walPath) == damagedSize);
+
     WAL wal(settings, walPath);
     auto cmds = wal.getCmds();
     REQUIRE(cmds.size() == 1);
     REQUIRE(cmds[0].cmd == "ok");
+
+    // The rest of the record must not hide the next ones
+    const bool moved = GENERATE(false, true);
+    if (!moved) {
+        REQUIRE(wal.append("next"));
+    }
+    REQUIRE(wal.moveTo(testDir / "moved"));
+    std::vector<WalEntry> read;
+    REQUIRE(WAL::read(testDir / "moved", read));
+    REQUIRE(read.size() == (moved ? 1 : 2));
 }
 
 TEST_CASE_METHOD(WALFixture, "flush_and_fsync reports a stream that is not open", "[wal]") {

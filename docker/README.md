@@ -114,16 +114,16 @@ The replica gets a full sync on its first link, then streams the primary's write
 
 ## Stopping
 
-`docker stop zestdb` sends `SIGTERM`. ZestDB stops accepting connections, lets each session finish its current request and send the reply (up to 5 seconds), then flushes every shard before exiting. Docker kills the container after 10 seconds, which leaves time for both steps.
+`docker stop zestdb` sends `SIGTERM`. ZestDB stops accepting connections, lets each session finish its current request and send the reply (up to 5 seconds), then flushes every shard before exiting. An archive in progress is abandoned. Docker kills the container after 10 seconds, which leaves time for both steps.
 
 ## Tags
 
 - `latest`: the last release (branch `main`).
-- `<version>`, such as `1.0.0`: a given release. Each merge into `main` publishes the next one.
+- `<version>`, such as `1.0.0`: a given release. Each merge into `main` that changes the server publishes the next one.
 - `sha-<commit>`: a given commit of `main` (7 characters).
 - `dev`: the development version (branch `dev`), for testing what comes next.
 - `dev-sha-<commit>`: a given commit of `dev`.
 
-Each tag is published when a pull request is merged, once its tests passed on Linux and Windows. `docker run --rm benahmedadam/zestdb --version` prints the version of an image.
+The releases are for amd64 and arm64 (Apple silicon, Raspberry Pi, ARM servers), and the `dev` tags for amd64 only. Each tag is published when a pull request is merged, once its tests passed on Linux and Windows. `docker run --rm benahmedadam/zestdb --version` prints the version of an image.
 
 Docker Compose examples (an app, TLS, Prometheus and Grafana, replication, and most of them together) are in [`examples/`](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples).

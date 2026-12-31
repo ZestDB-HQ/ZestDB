@@ -21,16 +21,18 @@ namespace Zest {
         }
 
         constexpr uint32_t DISCARD_CHUNK = 64 * 1024;
+        constexpr uint32_t READ_CHUNK = 64 * 1024;
     } // namespace
 
-    Session::Session(ZestStream stream, ZestDB& db, Limits limits, std::shared_ptr<std::atomic<size_t>> activeSessions, std::shared_ptr<ObserverHub> hub)
+    Session::Session(ZestStream stream, ZestDB& db, Limits limits, std::shared_ptr<std::atomic<size_t>> activeSessions, std::shared_ptr<ObserverHub> hub, Aside& aside)
         : stream_(std::move(stream)),
           timer_(std::visit([](auto& s) { return s.get_executor(); }, stream_)),
           heartbeat_(timer_.get_executor()),
           db_(db),
           limits_(limits),
           activeSessions_(std::move(activeSessions)),
-          hub_(std::move(hub)) {
+          hub_(std::move(hub)),
+          pools_(aside) {
         this->activeSessions_->fetch_add(1);
         static std::atomic<uint64_t> nextId{ 1 };
         this->info_.id = nextId.fetch_add(1);
@@ -76,6 +78,7 @@ namespace Zest {
         this->watch_deadline();
         if (std::holds_alternative<asio::ssl::stream<tcp::socket>>(stream_)) {
             auto& ssl_stream = std::get<asio::ssl::stream<tcp::socket>>(stream_);
+            this->waitingForRequest_ = true;
             ssl_stream.async_handshake(asio::ssl::stream_base::server, [self = this->shared_from_this()](std::error_code ec) {
                 if (ec) {
                     self->close_stream();
@@ -102,6 +105,9 @@ namespace Zest {
             if (ec) {
                 return;
             }
+            if (self->aside_) {
+                self->touch();
+            }
             if (std::chrono::steady_clock::now() >= self->deadline_) {
                 ZestLog(LogLevel::Info, std::format("Session: {} timed out", self->remote_ip_));
                 self->close_stream();
@@ -113,7 +119,7 @@ namespace Zest {
 
     void Session::drain() {
         this->draining_ = true;
-        // A request or the handshake is in progress: do_read_size() closes the session once it is answered
+        // A request is in progress: do_read_size() closes the session once it is answered
         if (!this->waitingForRequest_) {
             return;
         }
@@ -196,26 +202,24 @@ namespace Zest {
         auto self(this->shared_from_this());
         std::visit(
             [this, self, payload_size](auto& stream) {
-                asio::async_read(stream, this->buffer_, this->touching(asio::transfer_exactly(payload_size)), [this, self, payload_size](std::error_code ec, std::size_t length) {
+                // Into the batch, which is freed after its reply: `buffer_` never shrinks. A piece at a time: the system only gives
+                // the reserved memory once it is written, so a client cannot take it with a request that it does not send.
+                this->batch_ = {};
+                this->batch_.payload.reserve(payload_size);
+                const auto nextPiece = [payload_size](const std::error_code& ec, std::size_t done) { return ec ? 0 : std::min<std::size_t>(payload_size - done, READ_CHUNK); };
+                asio::async_read(stream, asio::dynamic_buffer(this->batch_.payload), this->touching(nextPiece), [this, self, payload_size](std::error_code ec, std::size_t length) {
                     if (ec || length != payload_size) {
                         this->close_stream();
                         return;
                     }
 
-                    std::istream is(&this->buffer_);
-                    std::string payload(payload_size, '\0');
-                    is.read(&payload[0], payload_size);
-
-                    std::string final_result;
-                    const bool observing = this->pushOnly_; // since an earlier request
-                    bool should_close = false;
-                    uint32_t offset = 0;
+                    this->batch_.observing = this->pushOnly_;
 
                     // The tokens of the whole batch are taken at once: the first `allowed` commands run, the others are
                     // refused without being parsed. A batch sent before authentication is not limited, but it is capped
                     // at MAX_UNAUTHENTICATED_PAYLOAD_SIZE.
-                    uint64_t allowed = UINT64_MAX;
                     if (this->limiter_) {
+                        const std::string& payload = this->batch_.payload;
                         uint64_t commands = 0;
                         for (uint32_t pos = 0; payload_size - pos >= 4;) {
                             uint32_t size;
@@ -227,67 +231,135 @@ namespace Zest {
                             commands += ZestDB::commandCost(std::string_view(payload).substr(pos + 4, size));
                             pos += 4 + size;
                         }
-                        allowed = this->limiter_->allowCommands(commands);
-                        this->limiter_->addRefused(commands - allowed);
+                        this->batch_.allowed = this->limiter_->allowCommands(commands);
+                        this->limiter_->addRefused(commands - this->batch_.allowed);
                     }
-                    uint64_t used = 0;
-                    uint64_t tooLarge = 0; // commands not run because of the size of the replies before them
-
-                    while (offset < payload_size && !should_close) {
-                        if (offset + 4 > payload_size) {
-                            final_result += (final_result.empty() ? "" : "\r\n\r\n") + ZestDB::responseToJson({ ResultType::Code::MalformedBatch });
-                            break;
-                        }
-
-                        uint32_t cmd_size;
-                        std::memcpy(&cmd_size, &payload[offset], 4);
-                        cmd_size = ntohl(cmd_size);
-                        offset += 4;
-
-                        if (cmd_size > payload_size - offset) {
-                            final_result += (final_result.empty() ? "" : "\r\n\r\n") + ZestDB::responseToJson({ ResultType::Code::MalformedBatch });
-                            break;
-                        }
-
-                        const std::string command = payload.substr(offset, cmd_size);
-                        if (observing && !ZestDB::isObserve(command)) {
-                            ZestLog(LogLevel::Warning, std::format("Session: {} sent another command than observe on its observe link, closing it", this->remote_ip_));
-                            this->close_stream();
-                            return;
-                        }
-                        used += this->limiter_ ? ZestDB::commandCost(command) : 1;
-                        std::string cmd_result;
-                        if (final_result.size() > MAX_REPLY_SIZE) {
-                            cmd_result = ZestDB::responseToJson({ ResultType::Code::PayloadTooLarge });
-                            should_close = ++tooLarge >= MAX_REFUSALS;
-                        } else {
-                            cmd_result = used <= allowed ? this->handle_command(command, should_close) : rateLimitedReply();
-                        }
-                        offset += cmd_size;
-
-                        if (!final_result.empty()) {
-                            final_result += "\r\n\r\n";
-                        }
-                        final_result += cmd_result;
-                    }
-
-                    // Group commit: every command of the batch appended to the WAL, one sync makes them all durable.
-                    // A batch is never acknowledged before its writes are on disk.
-                    if (!this->db_.syncWAL()) {
-                        ZestLog(LogLevel::Error, "Session: the WAL could not be written, closing without acknowledging the batch");
-                        this->close_stream();
-                        return;
-                    }
-
-                    final_result += '\n';
-                    this->queue_write(std::move(final_result), should_close);
-
-                    if (!should_close) {
-                        this->do_read_size();
-                    }
+                    this->run_batch();
                 });
             },
             stream_);
+    }
+
+    void Session::run_batch() {
+        Batch& b = this->batch_;
+        const auto addReply = [this](const std::string& reply) {
+            this->batch_.reply += this->batch_.reply.empty() ? "" : "\r\n\r\n";
+            this->batch_.reply += reply;
+        };
+        while (b.offset < b.payload.size() && !b.close) {
+            uint32_t size = 0;
+            const size_t left = b.payload.size() - b.offset;
+            if (left >= 4) {
+                std::memcpy(&size, &b.payload[b.offset], 4);
+                size = ntohl(size);
+            }
+            if (left < 4 || size > left - 4) {
+                addReply(ZestDB::responseToJson({ ResultType::Code::MalformedBatch }));
+                break;
+            }
+            std::string command = b.payload.substr(b.offset + 4, size);
+            b.offset += 4 + size_t{ size };
+
+            if (b.observing && !ZestDB::isObserve(command)) {
+                ZestLog(LogLevel::Warning, std::format("Session: {} sent another command than observe on its observe link, closing it", this->remote_ip_));
+                this->close_stream();
+                return;
+            }
+            b.used += this->limiter_ ? ZestDB::commandCost(command) : 1;
+            if (b.reply.size() > MAX_REPLY_SIZE) {
+                addReply(ZestDB::responseToJson({ ResultType::Code::PayloadTooLarge }));
+                b.close = ++b.tooLarge >= MAX_REFUSALS;
+            } else if (b.used > b.allowed) {
+                addReply(rateLimitedReply());
+            } else if (const bool expiries = this->observes_expiries(command); this->authenticated_ && (!this->pushOnly_ || b.reply.empty()) && (expiries || this->db_.runsAside(command))) {
+                // Not after an `observe` of the same batch: its reply must leave before its events, which this thread would send meanwhile
+                struct Run {
+                    std::string command;
+                    std::string reply;
+                    bool close = false;
+                };
+
+                auto run = std::make_shared<Run>();
+                run->command = std::move(command);
+                // Of the session, the other thread only reads what no longer changes once it is authenticated
+                const auto work = [this, run, expiries, unsynced = this->db_.takeUnsyncedWrites()] {
+                    if (unsynced && !this->db_.syncWAL()) {
+                        return false;
+                    }
+                    if (expiries) { // the long part of the command: the rest changes the session
+                        this->db_.startExpiryEvents();
+                        return true;
+                    }
+                    run->reply = this->handle_command(run->command, run->close);
+                    return !this->db_.takeUnsyncedWrites() || this->db_.syncWAL();
+                };
+                this->run_aside(this->pools_.commands, work, [this, addReply, run, expiries] {
+                    addReply(expiries ? this->handle_command(run->command, run->close) : run->reply);
+                    this->batch_.close = run->close;
+                    this->run_batch();
+                });
+                return;
+            } else {
+                addReply(this->handle_command(command, b.close));
+            }
+        }
+
+        // Group commit: every command of the batch appended to the WAL, one sync makes them all durable.
+        // A batch is never acknowledged before its writes are on disk.
+        if (this->db_.takeUnsyncedWrites()) {
+            if (this->db_.waitsForDisk() && !this->pushOnly_) { // the same after an `observe`
+                this->run_aside(this->pools_.syncs, [this] { return this->db_.syncWAL(); }, [this] { this->finish_batch(); });
+                return;
+            }
+            if (!this->db_.syncWAL()) {
+                this->refuse_batch();
+                return;
+            }
+        }
+        this->finish_batch();
+    }
+
+    void Session::run_aside(ThreadPool& pool, std::function<bool()> work, std::function<void()> next) {
+        this->aside_ = true;
+        // `self` keeps the session, and `busy` the IO thread, which could otherwise end before the reply when the server stops
+        pool.enqueue([self = this->shared_from_this(), work = std::move(work), next = std::move(next), busy = asio::make_work_guard(this->executor())]() mutable {
+            bool synced = false;
+            try {
+                synced = work();
+            } catch (const std::exception& e) {
+                ZestLog(LogLevel::Error, std::format("Session: {}", e.what()));
+            }
+            asio::post(busy.get_executor(), [self = std::move(self), next = std::move(next), synced] {
+                self->aside_ = false;
+                if (synced) {
+                    next();
+                } else {
+                    self->refuse_batch();
+                }
+            });
+        });
+    }
+
+    bool Session::observes_expiries(const std::string& command) const {
+        if (!this->authenticated_ || !ZestDB::isObserve(command)) {
+            return false;
+        }
+        const std::optional<UserRights> rights = this->db_.rightsOf(this->username_, this->tokenHash_);
+        Observer observer;
+        return rights && this->db_.parseObserve(command, rights->role, observer, rights->keyPrefix).code == ResultType::Code::Success && observer.onExpire;
+    }
+
+    void Session::finish_batch() {
+        const Batch batch = std::exchange(this->batch_, {});
+        this->queue_write(batch.reply + '\n', batch.close);
+        if (!batch.close) {
+            this->do_read_size();
+        }
+    }
+
+    void Session::refuse_batch() {
+        ZestLog(LogLevel::Error, "Session: the WAL could not be written, closing without acknowledging the batch");
+        this->close_stream();
     }
 
     void Session::discard_request(uint32_t size) {
@@ -544,6 +616,13 @@ namespace Zest {
 
     bool ObserverHub::add(const std::shared_ptr<Session>& session) {
         ReplicationLog& log = this->db_.getReplicationLog();
+        // run() only sees at the next write that the last observer has left, and the log may have been stopped since
+        if (std::ranges::all_of(this->observers_, [](const auto& weak) {
+                const auto other = weak.lock();
+                return !other || other->observers_.empty();
+            })) {
+            this->unsubscribe();
+        }
         if (this->subscription_ != 0 ? session->cursor_ < this->cursor_ : log.nextSeq() - session->cursor_ > MAX_EVENTS_PER_RUN) {
             return false;
         }
@@ -666,16 +745,22 @@ namespace Zest {
     }
 
     void Session::start_fullsync() {
-        // shortcut: archived on the IO thread, which stalls its other sessions meanwhile (writes are blocked for all of
-        // them anyway while the snapshot is taken); move it to a worker if large databases make that noticeable
-        std::filesystem::path zip;
-        uint64_t seq = 0;
-        if (!this->db_.createReplicaSnapshot(zip, seq)) {
+        // Nothing else uses these members meanwhile, and the archive is deleted with the session even if it is closed
+        const auto archive = [this] {
+            if (!this->db_.createReplicaSnapshot(this->snapshotPath_, this->snapshotSeq_)) {
+                this->snapshotPath_.clear();
+            }
+            return true;
+        };
+        this->run_aside(this->pools_.commands, archive, [this] { this->send_snapshot(); });
+    }
+
+    void Session::send_snapshot() {
+        if (this->snapshotPath_.empty()) {
             this->close_stream();
             return;
         }
-        this->snapshotPath_ = zip;
-        this->snapshotSeq_ = seq;
+        const std::filesystem::path& zip = this->snapshotPath_;
         std::error_code ec;
         const auto bytes = std::filesystem::file_size(zip, ec);
         this->snapshot_.open(zip, std::ios::binary);
@@ -684,8 +769,8 @@ namespace Zest {
             this->close_stream();
             return;
         }
-        ZestLog(LogLevel::Info, std::format("Replication: sending a snapshot of {} bytes to {}, then the writes from {}", bytes, this->remote_ip_, seq));
-        const std::string item = std::format("{} snapshot {}", seq, bytes);
+        ZestLog(LogLevel::Info, std::format("Replication: sending a snapshot of {} bytes to {}, then the writes from {}", bytes, this->remote_ip_, this->snapshotSeq_));
+        const std::string item = std::format("{} snapshot {}", this->snapshotSeq_, bytes);
         const uint32_t itemSize = htonl(static_cast<uint32_t>(item.size()));
         const uint32_t frameSize = htonl(static_cast<uint32_t>(item.size() + 4));
         std::string frame(reinterpret_cast<const char*>(&frameSize), 4);
@@ -802,6 +887,7 @@ namespace Zest {
         std::visit(
             [](auto& s) {
                 std::error_code ec;
+                s.lowest_layer().shutdown(tcp::socket::shutdown_send, ec); // or Windows drops what the client has not read yet
                 s.lowest_layer().close(ec);
             },
             this->stream_);
@@ -863,6 +949,18 @@ namespace Zest {
         return !ec;
     }
 
+    void claimPort(tcp::acceptor::native_handle_type socket) {
+#ifdef _WIN32
+        constexpr int option = SO_EXCLUSIVEADDRUSE; // SO_REUSEADDR lets two servers share the port there
+#else
+        constexpr int option = SO_REUSEADDR;
+#endif
+        const int on = 1;
+        if (::setsockopt(socket, SOL_SOCKET, option, reinterpret_cast<const char*>(&on), sizeof(on)) != 0) {
+            ZestLog(LogLevel::Warning, "Server: cannot keep the port for this server only");
+        }
+    }
+
     std::string clientAddress(std::string address) {
         constexpr std::string_view mapped = "::ffff:";
         if (address.starts_with(mapped) && address.find('.') != std::string::npos) {
@@ -883,7 +981,7 @@ namespace Zest {
             // Off by default on Windows: without it, an IPv6 socket refuses IPv4 clients
             acceptor.set_option(asio::ip::v6_only(false));
         }
-        acceptor.set_option(tcp::acceptor::reuse_address(true));
+        claimPort(acceptor.native_handle());
         acceptor.bind(endpoint);
         acceptor.listen();
         return acceptor;
@@ -892,27 +990,35 @@ namespace Zest {
     std::vector<std::unique_ptr<asio::io_context>> Server::makeWorkers() {
         std::vector<std::unique_ptr<asio::io_context>> workers;
         const unsigned int threads = std::max(1u, std::thread::hardware_concurrency());
-        workers.reserve(threads);
-        for (unsigned int i = 0; i < threads; i++) {
+        workers.reserve(threads + size_t{ 1 });
+        for (unsigned int i = 0; i <= threads; i++) {
             workers.push_back(std::make_unique<asio::io_context>(1));
         }
         return workers;
     }
 
+    std::vector<std::shared_ptr<ObserverHub>> Server::makeHubs(const std::vector<std::unique_ptr<asio::io_context>>& workers, ZestDB& db) {
+        std::vector<std::shared_ptr<ObserverHub>> hubs;
+        for (size_t i = 0; i + 1 < workers.size(); i++) {
+            hubs.push_back(std::make_shared<ObserverHub>(*workers[i], db));
+        }
+        return hubs;
+    }
+
     Server::Server(asio::io_context&, uint16_t port, ZestDB& db)
         : workers_(makeWorkers()),
+          hubs_(makeHubs(workers_, db)),
           ssl_context_(asio::ssl::context::tls_server),
-          acceptor_(listenOn(*workers_[0], port)),
-          accept_retry_timer_(*workers_[0]),
+          acceptor_(listenOn(*workers_.back(), port)),
+          accept_retry_timer_(*workers_.back()),
           db_(db),
           useSSL_(db.getSettings().useSSL),
           maxConnections_(db.getSettings().MaxConnections),
           limits_{ std::chrono::seconds(db.getSettings().AuthTimeout), std::chrono::seconds(db.getSettings().IdleTimeout) } {
         for (auto& worker : this->workers_) {
             this->workGuards_.push_back(asio::make_work_guard(*worker));
-            this->hubs_.push_back(std::make_shared<ObserverHub>(*worker, db));
         }
-        ZestLog(LogLevel::Info, std::format("Server: listening on port {} with {} IO threads", port, this->workers_.size()));
+        ZestLog(LogLevel::Info, std::format("Server: listening on port {} with {} IO threads", port, this->hubs_.size()));
         if (this->useSSL_) {
             ssl_context_.set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 | asio::ssl::context::no_sslv3 | asio::ssl::context::no_tlsv1 | asio::ssl::context::no_tlsv1_1 | asio::ssl::context::single_dh_use);
             ssl_context_.use_certificate_chain_file(this->db_.getSettings().SSLCertPath.string());
@@ -964,7 +1070,6 @@ namespace Zest {
                     asio::post(session->executor(), [session] { session->drain(); });
                 }
             }
-            this->sessions_.clear();
         }
         for (auto& guard : this->workGuards_) {
             guard.reset();
@@ -988,12 +1093,21 @@ namespace Zest {
                 t.join();
             }
         }
+        this->aside_.commands.waitAll(); // they use the database, which stops next
+        this->aside_.syncs.waitAll();
+        // The sessions still busy: no thread runs them any more
+        const std::lock_guard<std::mutex> lock(this->sessionsMtx_);
+        for (auto& weak : this->sessions_) {
+            if (auto session = weak.lock()) {
+                session->kill();
+            }
+        }
     }
 
     void Server::do_accept() {
-        const size_t index = this->nextWorker_++ % this->workers_.size();
+        const size_t index = this->nextWorker_++ % this->hubs_.size();
         this->acceptor_.async_accept(this->workers_[index]->get_executor(), [this, index](std::error_code ec, tcp::socket socket) {
-            if (ec == asio::error::operation_aborted) {
+            if (ec == asio::error::operation_aborted || this->stopped_) { // stop() would not drain this session
                 return;
             }
             if (ec) {
@@ -1012,12 +1126,15 @@ namespace Zest {
                 std::error_code ignored;
                 static_cast<void>(socket.close(ignored));
             } else {
+                // Or a reply waits for the client to acknowledge the one before, up to 40 ms on Linux
+                std::error_code ignored;
+                static_cast<void>(socket.set_option(tcp::no_delay(true), ignored));
                 auto executor = socket.get_executor();
                 std::shared_ptr<Session> session;
                 if (this->useSSL_) {
-                    session = std::make_shared<Session>(asio::ssl::stream<tcp::socket>(std::move(socket), this->ssl_context_), this->db_, this->limits_, this->activeSessions_, this->hubs_[index]);
+                    session = std::make_shared<Session>(asio::ssl::stream<tcp::socket>(std::move(socket), this->ssl_context_), this->db_, this->limits_, this->activeSessions_, this->hubs_[index], this->aside_);
                 } else {
-                    session = std::make_shared<Session>(std::move(socket), this->db_, this->limits_, this->activeSessions_, this->hubs_[index]);
+                    session = std::make_shared<Session>(std::move(socket), this->db_, this->limits_, this->activeSessions_, this->hubs_[index], this->aside_);
                 }
                 {
                     // Pruned on each connection, so the list does not keep growing with closed sessions

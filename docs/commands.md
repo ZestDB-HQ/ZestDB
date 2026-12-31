@@ -30,7 +30,7 @@ Every command returns one JSON object with `code`, `response` and `affectedRows`
 | `getset <key> "<value>"` | Store a value like `set` (any TTL is removed) and return the one it replaced, or an empty response if there was none. |
 | `cas <key> "<expected>" "<new>"` | Atomically replace the value only if it equals `<expected>`, e.g. `cas balance "100" "80"`; otherwise returns code `208`. The TTL is kept. |
 | `incr <key> [n]` / `decr <key> [n]` | Atomically add or subtract `n` (default 1) to an integer value and return the result; a missing key counts as 0, the TTL is kept. |
-| `getby <mode> <pattern> [lim <n>] [after <key>]` / `gb ...` | Get all entries whose key matches the rule, in no particular order. With `lim`, the `n` smallest matching keys, sorted. |
+| `getby <mode> <pattern> [lim <n>] [after <key>]` / `gb ...` | Get all entries whose key matches the rule, in no particular order. With `lim`, the `n` smallest matching keys, sorted. If a value is damaged on disk, the code is `501` and `response` holds the other entries. |
 | `setby <mode> <pattern> "<value>" [lim <n>]` / `sb ...` | Update the value of all matching keys; each key keeps its TTL. With `lim`, the `n` smallest matching keys. |
 | `delby <mode> <pattern> [lim <n>]` / `db ...` | Delete all matching keys. |
 | `observe <mode> <pattern> [on <set\|del\|expire>...] [from <historyId> <seq>]` | Push every change of the matching keys to this connection (see [observing keys](#observing-keys)). |
@@ -45,7 +45,7 @@ Every command returns one JSON object with `code`, `response` and `affectedRows`
 | `save` | Manually create a zip archive of the database. |
 | `restore <archive.zip>` | Replace the database with an archive from `ArchiveStoragePath` (e.g. `restore zestdb_archive_2026-11-15_10-00-00.123456789.zip`). Everything written since that archive is lost. |
 | `lsaves` | List the archives of `ArchiveStoragePath` as a JSON array, oldest first (e.g. `["zestdb_archive_2026-11-15_10-00-00.123456789.zip"]`); `affectedRows` is their number. |
-| `info` / `stats` | Database summary as JSON, e.g. `{"cacheHitRatio":0.93,"diskBytes":1048576,"keys":1200,"lastArchive":{"date":"2026-11-15T10:00:00Z","name":"zestdb_archive_2026-11-15_10-00-00.123456789.zip"}}`. `keys` counts expired keys until the next compaction drops them; `diskBytes` is the size of every file of `DbPath`; `cacheHitRatio` is the share of `get` / `getby` without a cache miss since startup (`null` before the first read), and only `get` [records misses](operations.md#http-monitoring); `lastArchive` is `null` without an archive. `replication` is `{"historyId":"...","nextSeq":1500,"replicas":2,"role":"primary"}` on a primary (`nextSeq`: the sequence number of its next write; `replicas`: the replicas streaming from it), and `{"connected":true,"nextSeq":1500,"primary":"10.0.0.1:7321","role":"replica"}` on a replica (`nextSeq`: the next write it expects). A replica's lag is its primary's `nextSeq` minus its own. |
+| `info` / `stats` | Database summary as JSON, e.g. `{"cacheHitRatio":0.93,"diskBytes":1048576,"keys":1200,"lastArchive":{"date":"2026-11-15T10:00:00Z","name":"zestdb_archive_2026-11-15_10-00-00.123456789.zip"}}`. `keys` counts expired keys until the next compaction drops them; `diskBytes` is the size of every file of `DbPath`; `cacheHitRatio` is the share of `get` answered from the cache since startup (`null` before the first one); `lastArchive` is `null` without an archive. `replication` is `{"historyId":"...","nextSeq":1500,"replicas":2,"role":"primary"}` on a primary (`nextSeq`: the sequence number of its next write; `replicas`: the replicas streaming from it), and `{"connected":true,"nextSeq":1500,"primary":"10.0.0.1:7321","role":"replica"}` on a replica (`nextSeq`: the next write it expects). A replica's lag is its primary's `nextSeq` minus its own. |
 | `user add <name> "<password>" [role [prefix]]` | Create a user; the role is `read`, `write` (the default), `admin` or `replica`, and the prefix [limits its keys](configuration.md#limiting-a-user-to-a-key-prefix) (see [managing users](configuration.md#managing-users-at-runtime)). |
 | `user passwd <name> "<password>"` | Change a user's password and close its open connections. |
 | `user prefix <name> [<prefix>]` | Limit a `read` or `write` user to the keys that start with the prefix, or lift the limit without one, and close its open connections. |
@@ -189,7 +189,7 @@ delif lock:report "worker-1"           # releases it only if it is still ours
 
 `getby`, `setby`, `delby`, `count` and `keys` select keys with a matching rule:
 
-- `re` - regex match on the full key (ECMAScript syntax via `std::regex`). A regex that would expand to more than 2,000 states is refused with code `107`, for example `(a?){5000}`. So is a command whose regex is too slow: more than 10 seconds of computing, plus 50 µs per key. A `setby` or a `delby` then changes nothing.
+- `re` - regex match on the full key (ECMAScript syntax via `std::regex`). A regex that would expand to more than 2,000 states is refused with code `107`, for example `(a?){5000}`. So is a command whose regex is too slow: more than 10 seconds of computing, plus 50 µs per key. A `setby` or a `delby` then changes nothing. `getby`, `count` and `keys` let the writes go on while they compare the keys with the regex, so a key written meanwhile may be in the result or not.
 - `eq` - key equals the pattern.
 - `sw` - key starts with the pattern.
 - `ct` - key contains the pattern.
@@ -230,15 +230,15 @@ observe sw sensor: from 5f0c...e1 1043    # also the changes made since number 1
 - Several `observe` can share a connection, up to 64 (code `111` past that), sent together or later. A change that several of them want is sent once. To stop one, close the connection.
 - Without `from`, only the changes made after the reply are sent.
 - It works on a replica too, with the writes it receives from its primary.
-- The first `observe` makes the server keep its last `historySize` writes in memory, until it restarts. From then on, `setby` and `delby` are logged key by key, which makes them slower on many keys.
-- The first `on expire` reads the TTL of every key, about 1.5 seconds for a million keys that have one, during which the other connections of the same thread wait. The dates then stay in memory, about 200 bytes per key with a TTL, until the server restarts or a `restore`.
+- The first `observe` makes the server keep its last `historySize` writes in memory. Meanwhile, `setby` and `delby` are logged key by key, which makes them slower on many keys. Both stop once no `observe` nor replica has been connected for an hour.
+- The first `on expire` reads the TTL of every key, about 1.5 seconds for a million keys that have one. The other connections go on meanwhile. The dates then stay in memory, about 200 bytes per key with a TTL, until then or a `restore`.
 
 ### Resuming after a disconnection
 
 The reply of `observe` gives `{"historyId":"5f0c...e1","nextSeq":1043}`, and each event has its `seq`. To get what was missed, send the same command with `from`, the `historyId` and a number:
 
 - The number is the `seq` of the last event received, or the `nextSeq` of the reply if none came. The events of that number are sent again: those of a `multi` share theirs, and the connection may have been cut between two of them.
-- Code `214` means that the changes cannot all be given: the server restarted, a `restore` replaced the data, more than `historySize` writes (or 256 MB of them) were made since, or, with `on expire`, nobody was following the expiries yet. Observe again without `from`, then read the keys again.
+- Code `214` means that the changes cannot all be given: the server restarted, a `restore` replaced the data, no `observe` nor replica was connected for an hour, more than `historySize` writes (or 256 MB of them) were made since, or, with `on expire`, nobody was following the expiries yet. Observe again without `from`, then read the keys again.
 - `historySize` counts the writes to every key, not only those observed: with a pattern that rarely matches, the last `seq` received can be too old even after a short cut.
 - A replica has its own `historyId` and numbers: resume on the server that gave them.
 
@@ -265,9 +265,9 @@ Changes made with `scfg` apply at once and are written back to `config.yaml`. Co
 
 | Parameter | Type | Notes |
 | --- | --- | --- |
-| `SegSize` | int | Must be greater than `MaxValueSize`. |
-| `MaxKeySize` | int | Cannot exceed the internal limit (256). |
-| `MaxValueSize` | int | Must be less than `SegSize`. |
+| `SegSize` | int | Must be greater than `MaxValueSize`, and less than 2^63. |
+| `MaxKeySize` | int | From 1 to the internal limit (256). |
+| `MaxValueSize` | int | At least 1, and less than `SegSize`. |
 | `CacheSize` | int | Maximum number of values in the cache of each shard. |
 | `CacheMemory` | int | Approximate maximum memory of the cache for all the shards, in bytes (no suffix here). |
 | `IndexMemory` | int | Approximate maximum memory of the keys for all the shards, in bytes; `0` for no limit. |

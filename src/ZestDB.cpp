@@ -33,6 +33,9 @@ namespace Zest {
 
     using json = nlohmann::json;
 
+    /// Long enough for a replica or an observer to come back after a restart, and resume.
+    static constexpr std::chrono::hours REPLICATION_IDLE(1);
+
     std::string ZestDB::responseToJson(const ResultType& resp) {
         std::string out;
         out.reserve(resp.response.size() + 64);
@@ -55,6 +58,8 @@ namespace Zest {
         thread_local bool applyingReplicated = false; // this thread runs a write received from the primary
     } // namespace
 
+    thread_local bool ZestDB::unsyncedWrites = false;
+
     ZestDB::ZestDB()
         : ZestDB(fs::current_path()) {
     }
@@ -70,6 +75,7 @@ namespace Zest {
         this->scriptEngine->loadAll();
 
         this->replayWAL();
+        this->removeLeftovers();
         this->socket = std::make_unique<Server>(this->ioCtx, this->settings.DBPort, *this);
         if (this->settings.replication.replica) {
             this->replicator = std::make_unique<Replicator>(*this, this->settings);
@@ -94,6 +100,7 @@ namespace Zest {
 
                 lock.unlock();
                 this->flush();
+                this->stopIdleReplicationLog(REPLICATION_IDLE);
                 lock.lock();
             }
         });
@@ -173,7 +180,8 @@ namespace Zest {
             ZestLog(LogLevel::Info, "Server mode: Plain");
         }
 
-        this->srv->set_payload_max_length(1024); // no request needs a body, and anyone may send one: no password here
+        this->srv->set_socket_options(claimPort); // the default lets two servers share the port on Linux
+        this->srv->set_payload_max_length(1024);  // no request needs a body, and anyone may send one: no password here
         this->srv->set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
             if (this->isAddressAllowed(clientAddress(req.remote_addr))) {
                 return httplib::Server::HandlerResponse::Unhandled;
@@ -546,6 +554,8 @@ namespace Zest {
     }
 
     void ZestDB::startReplicationLog() {
+        std::lock_guard<std::mutex> use(this->replicationUseMtx);
+        this->replicationUsed = std::chrono::steady_clock::now();
         if (this->replicationLog->active()) {
             return;
         }
@@ -553,6 +563,33 @@ namespace Zest {
         std::shared_lock<std::shared_mutex> lock(this->writeMtx);
         auto order = this->shardManager->lockAllWrites();
         this->replicationLog->activate(WAL::nextSequence());
+    }
+
+    void ZestDB::stopIdleReplicationLog(std::chrono::seconds idle) {
+        std::lock_guard<std::mutex> use(this->replicationUseMtx);
+        if (!this->replicationLog->active()) {
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (std::ranges::any_of(this->socket->clients(), [](const ClientInfo& client) { return client.kind != "client"; })) {
+            this->replicationUsed = now;
+            return;
+        }
+        if (now - this->replicationUsed < idle) {
+            return;
+        }
+        std::deque<ReplicationEvent> events; // freed after the lock, like the dates
+        ExpiryQueue dates;
+        {
+            const std::unique_lock<std::shared_mutex> lock = this->lockAlone();
+            events = this->replicationLog->deactivate();
+            if (std::exchange(this->followsExpiries, false)) {
+                std::swap(dates, this->expiries);
+                this->expiriesSince.reset();
+                WAL::takeSequence(); // or an observer could resume from the next number, without the expiries missed meanwhile
+            }
+        }
+        ZestLog(LogLevel::Info, "Replication: no replica nor observer for a while, the writes are no longer kept in memory");
     }
 
     uint64_t ZestDB::startExpiryEvents() {
@@ -567,8 +604,6 @@ namespace Zest {
             std::lock_guard<std::mutex> logLock(this->replicationLog->lock());
             this->followsExpiries = true;
         }
-        // shortcut: read on the caller's IO thread, which stalls its other sessions meanwhile (about 1.5 s for a million keys with
-        // a date); move it to a worker if large databases make that noticeable
         for (const auto& shard : this->shardManager->getShards()) {
             shard->forEachExpiry([this](const std::string& key, uint64_t expiresAt) {
                 std::lock_guard<std::mutex> logLock(this->replicationLog->lock());
@@ -1041,6 +1076,19 @@ namespace Zest {
         return this->shardManager->syncWAL();
     }
 
+    bool ZestDB::takeUnsyncedWrites() {
+        if (!std::exchange(unsyncedWrites, false)) {
+            return false;
+        }
+        std::shared_lock<std::shared_mutex> lock(this->writeMtx);
+        return std::ranges::any_of(this->shardManager->getShards(), [](const auto& shard) { return shard->getWAL().needsSync(); });
+    }
+
+    bool ZestDB::waitsForDisk() {
+        std::shared_lock<std::shared_mutex> lock(this->writeMtx);
+        return this->settings.fsyncOnWrite;
+    }
+
     std::unique_lock<std::shared_mutex> ZestDB::lockAlone() {
         std::lock_guard<std::mutex> turn(this->flushTurn);
         return std::unique_lock<std::shared_mutex>(this->writeMtx);
@@ -1052,9 +1100,9 @@ namespace Zest {
         this->flushLocked();
     }
 
-    void ZestDB::flushLocked() {
+    bool ZestDB::flushLocked() {
         ZestLog(LogLevel::Debug, "Flushing all shards...");
-        this->shardManager->flush();
+        return this->shardManager->flush();
     }
 
     void ZestDB::replayWAL() {

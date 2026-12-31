@@ -7,6 +7,7 @@
 
 #include "DataSegment.hpp"
 #include "Settings.hpp"
+#include "testPort.hpp"
 
 using namespace Zest;
 namespace fs = std::filesystem;
@@ -17,7 +18,7 @@ public:
     fs::path testDir;
 
     DataSegmentFixture() {
-        testDir = fs::temp_directory_path() / ("zestdb_test_ds_" + std::to_string(reinterpret_cast<uintptr_t>(this)));
+        testDir = fs::temp_directory_path() / ("zestdb_test_ds_" + std::to_string(testPort()));
         fs::create_directories(testDir / "seg");
         settings.DbPath = testDir;
         settings.SegSize = 1024;

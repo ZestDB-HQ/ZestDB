@@ -99,7 +99,8 @@ namespace Zest {
 
         std::string historyId = "-";
         std::atomic<uint64_t> position{ 0 };
-        size_t unsynced = 0; // events applied since the last WAL sync
+        size_t unsynced = 0;  // events applied since the last WAL sync
+        uint64_t applied = 0; // the position once they are synced
         std::atomic<bool> isConnected{ false };
 
         std::mutex sleepMtx;

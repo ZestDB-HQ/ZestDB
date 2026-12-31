@@ -35,6 +35,7 @@ namespace Zest {
         TriggerPhase phase;
         TriggerEvent event;
         ValidationRule rule; // the keys it watches
+        bool quick = false;  // its last run took less than ScriptEngine::QUICK_RUN
     };
 
     /// A function registered by a script, called with `call <name>`.
@@ -53,7 +54,7 @@ namespace Zest {
     ///
     /// A script runs in two modes: while loading it may only call `zest.register_*`; once loaded, its functions get the
     /// data API, which calls the public ZestDB methods. Scripts never run under a shard lock, and every call is bounded
-    /// by an instruction, memory and nesting limit (ScriptLimitExceeded).
+    /// by an instruction, time, memory and nesting limit (ScriptLimitExceeded).
     class ScriptEngine {
     public:
         /// The client that sent the command being run, as `zest.caller()` shows it.
@@ -81,6 +82,12 @@ namespace Zest {
             std::optional<Caller> previous;
         };
 
+        /// How long a command may run scripts, nested ones included. Only the tests change it.
+        static inline std::chrono::milliseconds maxTime = std::chrono::seconds(10);
+
+        /// From this duration on, the next run of a function or a trigger must not hold the thread of a client.
+        static constexpr std::chrono::milliseconds QUICK_RUN{ 5 };
+
         /// Creates `scriptsDir` if needed; call loadAll() to load the scripts it holds.
         ScriptEngine(ZestDB& db, std::filesystem::path scriptsDir);
         ~ScriptEngine();
@@ -106,6 +113,8 @@ namespace Zest {
 
         /// True if at least one trigger is loaded. Cheap: lets writes skip the trigger machinery entirely.
         bool hasTriggers() const;
+        /// True if a trigger of `event` that matches `key` has not run yet, or took QUICK_RUN or more the last time.
+        bool maySlowDown(TriggerEvent event, std::string_view key) const;
         /// Runs the `before` triggers of `event` that match `key`. For `set`, each one receives `value` and returns the
         /// value to store, which replaces `value`. An error raised by a trigger gives TriggerRejected with its message.
         ResultType before(TriggerEvent event, const std::string& key, std::string& value);
@@ -136,9 +145,11 @@ namespace Zest {
         ResultType install(const std::string& name, const std::string& code, bool writeFile);
         /// Runs `code` in a temporary state to check it and collect what it registers into `out`.
         ResultType validate(const std::string& name, const std::string& code, Registry& out) const;
-        /// Names of the triggers of `phase` and `event` whose filter matches `key`. Names rather than pointers, so the
-        /// registry lock is released before any Lua runs (a trigger may write, and so call this again).
-        std::vector<std::string> matchingTriggers(TriggerPhase phase, TriggerEvent event, std::string_view key) const;
+        /// Names of the triggers of `phase` and `event` whose filter matches `key`, with their `quick`. Names rather than
+        /// pointers, so the registry lock is released before any Lua runs (a trigger may write, and so call this again).
+        std::vector<std::pair<std::string, bool>> matchingTriggers(TriggerPhase phase, TriggerEvent event, std::string_view key) const;
+        /// Updates the `quick` of the trigger `name`, which was `known`, after a run that began at `start`.
+        void recordRun(const std::string& name, bool known, std::chrono::steady_clock::time_point start);
         /// 1 to 64 letters, digits, `_` or `-`: a name that is safe as a file name.
         static bool isValidName(std::string_view name);
 

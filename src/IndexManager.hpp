@@ -56,7 +56,8 @@ namespace Zest {
         /// Opens (or creates) the INDEX file, loads it into memory, then compacts it. Throws if the file cannot be opened or read.
         /// @param isStored  tells whether the value of an entry is in its segment: the records that point to a missing one are ignored.
         /// @param syncLog   syncs the WAL, called before the file is written without a push() (see `pending`). False if it failed.
-        IndexManager(Settings& set, const std::function<bool(const IndexEntry&)>& isStored = {}, std::function<bool()> syncLog = {});
+        /// @param cleanStop the last stop left everything on disk: throws, before any change, if the INDEX is cut or a value missing.
+        IndexManager(Settings& set, const std::function<bool(const IndexEntry&)>& isStored = {}, std::function<bool()> syncLog = {}, bool cleanStop = false);
         ~IndexManager();
 
         /// Location of `key`, or an entry with `INVALID_SEGMENT_ID` if the key does not exist or has expired.
@@ -81,8 +82,8 @@ namespace Zest {
         std::vector<std::string> keys(const ValidationRule& rule = {});
 
         /// Calls `visit` with the live entries that match `rule`, whatever its limit, in key order and a page at a time, until it
-        /// returns false. The index is only locked while a page is read, so a key that changes meanwhile comes with its old
-        /// location or the new one.
+        /// returns false. The index is only locked while a page is read, and not while a regex runs, so a key that changes meanwhile
+        /// comes with its old location or the new one. count() and keys() read by pages too when `rule` has a regex.
         void forEachPage(const std::function<bool(std::vector<IndexEntry>&)>& visit, ValidationRule rule = {});
 
         /// Rewrites the INDEX file with one record per live key, through `INDEX.tmp` and a rename, and drops expired keys from memory.
@@ -116,7 +117,7 @@ namespace Zest {
         }
 
         /// True if `key` can be inserted within `IndexMemory`: always for a key that exists. Near the limit, it may first
-        /// rebuild the tree to take back the memory of the deleted keys.
+        /// drop the expired keys, then rebuild the tree to take back the memory of the deleted ones.
         bool hasRoom(const std::string& key);
 
         /// Number of keys in memory, without scanning them: expired keys count until the next compaction drops them.
@@ -146,12 +147,17 @@ namespace Zest {
             size_t synced = 0; // how many of these bytes sync() has synced: the WAL may have forgotten them
         };
 
-        std::optional<Changes> changes; // set while compact() writes the new file
+        std::chrono::steady_clock::time_point nextDrop; // when hasRoom() may look for expired keys again
+        std::optional<Changes> changes;                 // set while compact() writes the new file
 
         /// Replays the INDEX file into memory. A record whose checksum fails is skipped up to the next valid one,
         /// and an unreadable tail (a record cut by a crash) is truncated. A crash can also keep a record but not its value:
-        /// the key then keeps its previous record.
-        void loadIndexIntoMemory(const std::function<bool(const IndexEntry&)>& isStored);
+        /// the key then keeps its previous record, which also replaces the other one in the file.
+        void loadIndexIntoMemory(const std::function<bool(const IndexEntry&)>& isStored, bool cleanStop);
+
+        /// Forgets the keys that expired before `date`, then frees the pages that this empties; the caller holds `mtx`. The INDEX
+        /// keeps their records until the next compaction: they are still expired when it is read again.
+        void dropExpired(uint64_t date);
 
         /// Sets `liveSize` and `treeMemory` from memoryTree; the caller holds `mtx`.
         void recomputeSizes();

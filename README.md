@@ -82,6 +82,10 @@ Also as a website with search: **<https://zestdb-hq.github.io/ZestDB/>**
 | [Benchmarks](docs/benchmarks.md) | Full results and how to run them |
 | [Examples](examples/) | One for each feature: Lua and Python scripts, a FastAPI app, TLS, replication, Prometheus and Grafana, and a full shop with an admin panel |
 
+## Contributing
+
+Bug reports, ideas and pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## License
 
 [MIT](LICENSE)

@@ -27,7 +27,7 @@ public:
 
     ScriptFixture() {
         originalCwd = fs::current_path();
-        testDir = fs::temp_directory_path() / ("zestdb_test_scripts_" + std::to_string(reinterpret_cast<uintptr_t>(this)));
+        testDir = fs::temp_directory_path() / ("zestdb_test_scripts_" + std::to_string(testPort()));
         fs::create_directories(testDir / "archive");
 
         std::ofstream cfg(testDir / "config.yaml");

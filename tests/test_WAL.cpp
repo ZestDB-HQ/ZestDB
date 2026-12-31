@@ -8,6 +8,7 @@
 
 #include "File.hpp"
 #include "WAL.hpp"
+#include "testPort.hpp"
 #ifndef _WIN32
 #include <csignal>
 #include <sys/resource.h>
@@ -24,7 +25,7 @@ public:
 
     WALFixture() {
         settings.fsyncOnWrite = false;
-        testDir = fs::temp_directory_path() / ("zestdb_test_wal_" + std::to_string(reinterpret_cast<uintptr_t>(this)));
+        testDir = fs::temp_directory_path() / ("zestdb_test_wal_" + std::to_string(testPort()));
         fs::create_directories(testDir);
         walPath = testDir / "WAL";
     }

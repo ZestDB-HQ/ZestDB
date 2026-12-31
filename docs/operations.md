@@ -67,7 +67,7 @@ On Windows, the versions before 1.0.1 do not find most keys of a database that 1
 
 ## Docker
 
-An image is published on Docker Hub as `benahmedadam/zestdb`: `latest`, `<version>` (such as `1.0.0`) and `sha-<commit>` for each merge into `main`, `dev` and `dev-sha-<commit>` for each merge into `dev`. To build it locally: `docker build -t zestdb .` The Docker Hub page is [`docker/README.md`](https://github.com/ZestDB-HQ/ZestDB/blob/main/docker/README.md): update it with the image. Docker Compose examples (an app, monitoring, replication, and a full stack with all three) are in [`examples/`](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples).
+An image is published on Docker Hub as `benahmedadam/zestdb`: `latest`, `<version>` (such as `1.0.0`) and `sha-<commit>` for each release, on amd64 and arm64, then `dev` and `dev-sha-<commit>` for each merge into `dev` that changes the server, on amd64 only. To build it locally: `docker build -t zestdb .` The Docker Hub page is [`docker/README.md`](https://github.com/ZestDB-HQ/ZestDB/blob/main/docker/README.md): update it with the image. Docker Compose examples (an app, monitoring, replication, and a full stack with all three) are in [`examples/`](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples).
 ```bash
 docker run -it -p 7321:7321 -p 1237:1237 \
   -v zestdb-data:/data/db -v zestdb-archive:/data/archive \

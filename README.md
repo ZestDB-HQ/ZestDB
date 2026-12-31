@@ -23,6 +23,8 @@ make            # builds bin/zestdb; CMake downloads the dependencies
 ./bin/zestdb    # starts the server (port 7321), the HTTP stats (port 1237) and a REPL
 ```
 
+The binaries for Linux and Windows (x64) are on the [releases page](https://github.com/ZestDB-HQ/ZestDB/releases). On Linux, they need glibc 2.38 and OpenSSL 3 (Ubuntu 24.04, Debian 13 or later).
+
 Or with Docker:
 
 ```bash

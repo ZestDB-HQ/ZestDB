@@ -1,0 +1,25 @@
+name: ccache
+description: Installs ccache, with the files that the last run compiled for the same kind of build
+inputs:
+  kind:
+    required: true
+
+runs:
+  using: composite
+  steps:
+  - shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      NAME: ccache-${{ inputs.kind }}
+    # An artifact rather than actions/cache: a pull request cannot read the cache of another one, so the first run of each
+    # compiled everything. Not those of the forks: anyone could put a file of their own in them.
+    run: |
+      sudo apt-get update && sudo apt-get install -y --no-install-recommends ccache
+      id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$NAME&per_page=100" --jq '[.artifacts[]
+        | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id)]
+        | sort_by(.created_at) | last | .id // empty') || true
+      if [ -n "$id" ] && gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > /tmp/ccache.zip; then
+        unzip -q /tmp/ccache.zip -d "$CCACHE_DIR"
+      else
+        echo "nothing to reuse: everything is compiled"
+      fi

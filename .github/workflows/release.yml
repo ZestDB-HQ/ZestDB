@@ -1,0 +1,189 @@
+name: Release
+
+# Publishes each push to main or dev that changes the server. The rulesets only let a pull request whose CI passed reach them,
+# so the code was tested before the merge:
+#   main -> benahmedadam/zestdb:latest, :<version> and :sha-<commit>, the git tag v<version> and a GitHub release
+#   dev  -> benahmedadam/zestdb:dev and :dev-sha-<commit>, for amd64 only
+# The version is the one of CMakeLists.txt (major.minor), then a number that grows by one on each publication. The git tags
+# hold the numbers already taken, since a workflow cannot commit to main.
+on:
+  push:
+    branches: [ main, dev ]
+    paths: [ "src/**", CMakeLists.txt, Dockerfile, .dockerignore, docker/config.yaml ]
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/dev' }}
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: benahmedadam/zestdb
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # to push the tag of the version
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tags: ${{ steps.version.outputs.tags }}
+      images: ${{ steps.version.outputs.images }}
+
+    steps:
+    - uses: actions/checkout@v4
+    - id: version
+      env:
+        BRANCH: ${{ github.ref_name }}
+      run: |
+        short="${GITHUB_SHA::7}"
+        base=$(sed -nE 's/^project\(ZestDB VERSION ([0-9]+\.[0-9]+) .*/\1/p' CMakeLists.txt)
+        [ -n "$base" ] || { echo "no version in CMakeLists.txt"; exit 1; }
+        if [ "$BRANCH" = main ]; then
+          published=$(git ls-remote --tags origin "v$base.*")
+          numbers() { sed -nE 's/.*\.([0-9]+)$/\1/p' | sort -n | tail -1; }
+          number=$(grep "^$GITHUB_SHA" <<< "$published" | numbers) # the workflow runs again on the same commit
+          if [ -z "$number" ]; then
+            last=$(numbers <<< "$published")
+            number=$((${last:--1} + 1))
+          fi
+          version=$base.$number
+          tags="latest $version sha-$short"
+          images='[{"arch":"amd64","os":"ubuntu-latest"},{"arch":"arm64","os":"ubuntu-24.04-arm"}]'
+        else
+          version=$base-dev-$short
+          tags="dev dev-sha-$short"
+          images='[{"arch":"amd64","os":"ubuntu-latest"}]'
+        fi
+        printf '%s\n' "version=$version" "tags=$tags" "images=$images" | tee -a "$GITHUB_OUTPUT"
+    - name: tag the version # before the image, so that a version never names two images
+      if: github.ref == 'refs/heads/main'
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+      run: git push origin "HEAD:refs/tags/v$VERSION"
+
+  # Each architecture on its own kind of machine: emulated, arm64 would take about ten times longer
+  image:
+    needs: version
+    strategy:
+      matrix:
+        include: ${{ fromJSON(needs.version.outputs.images) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    outputs:
+      amd64: ${{ steps.digest.outputs.amd64 }}
+      arm64: ${{ steps.digest.outputs.arm64 }}
+
+    steps:
+    - uses: actions/checkout@v4
+    - uses: docker/setup-buildx-action@v3
+    - uses: docker/login-action@v3
+      with: &docker-hub
+        username: ${{ secrets.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_TOKEN }}
+    - uses: docker/build-push-action@v6
+      id: build
+      with:
+        context: .
+        outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+        build-args: VERSION=${{ needs.version.outputs.version }}
+        cache-from: type=gha,scope=${{ matrix.arch }}
+        cache-to: type=gha,scope=${{ matrix.arch }},mode=max
+    - id: digest
+      run: echo "${{ matrix.arch }}=${{ steps.build.outputs.digest }}" >> "$GITHUB_OUTPUT"
+
+  # The tags only move once every architecture is there
+  image-tags:
+    needs: [ version, image ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+    - uses: docker/setup-buildx-action@v3
+    - uses: docker/login-action@v3
+      with: *docker-hub
+    - env:
+        TAGS: ${{ needs.version.outputs.tags }}
+        DIGESTS: ${{ needs.image.outputs.amd64 }} ${{ needs.image.outputs.arm64 }}
+      run: docker buildx imagetools create $(printf -- "--tag $IMAGE:%s " $TAGS) $(printf "$IMAGE@%s " $DIGESTS)
+
+  # Without the files compiled by the pull requests: only what is on main goes into a release
+  binaries:
+    if: github.ref == 'refs/heads/main'
+    needs: version
+    strategy:
+      matrix:
+        include:
+        - os: ubuntu-24.04 # an older glibc than ubuntu-latest: the binary runs on more systems
+          name: linux-x64
+          options: -DCMAKE_EXE_LINKER_FLAGS=-static-libstdc++
+        - os: windows-latest
+          name: windows-x64
+          options: -DOPENSSL_ROOT_DIR="C:/Program Files/OpenSSL"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      CL: -MP # MSBuild compiles the files of a project one by one without it. Not /MP, which Git Bash takes for a path
+
+    steps:
+    - uses: actions/checkout@v4
+    - name: build
+      run: |
+        cmake -S . -B build -DZESTDB_BUILD_TESTS=OFF -DZESTDB_VERSION="$VERSION" ${{ matrix.options }}
+        cmake --build build --config Release --target zestdb --parallel 4
+    - name: pack
+      run: |
+        folder=zestdb-$VERSION
+        mkdir "$folder"
+        cp bin/zestdb* LICENSE "$folder"
+        sed -e '/inside the container/d' -e 's/: mount your own .*/: add your users here/' -e 's#/data/db#./db#' -e 's#/data/archive#./archives#' docker/config.yaml > "$folder/config.yaml"
+        if [ "$RUNNER_OS" = Windows ]; then
+          cp "/c/Program Files/OpenSSL/bin/"lib{ssl,crypto}-*-x64.dll /c/Windows/System32/{msvcp140,msvcp140_atomic_wait,vcruntime140,vcruntime140_1}.dll "$folder"
+          7z a "$folder-${{ matrix.name }}.zip" "$folder"
+        else
+          strip "$folder/zestdb"
+          tar czf "$folder-${{ matrix.name }}.tar.gz" "$folder"
+        fi
+        [ "$("$folder/zestdb" --version | tr -d '\r')" = "ZestDB $VERSION" ]
+    - uses: actions/upload-artifact@v4
+      with:
+        name: release-${{ matrix.name }}
+        path: zestdb-*-${{ matrix.name }}.*
+        compression-level: 0
+        retention-days: 1
+
+  release:
+    needs: [ version, image-tags, binaries ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # to create the release
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: v${{ needs.version.outputs.version }}
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: release-*
+        path: files
+        merge-multiple: true
+    - name: publish the commits since the last release, and the binaries
+      run: |
+        previous=$(git describe --tags --match 'v*' --abbrev=0 HEAD^)
+        {
+          git log --no-merges --format='- %s' "$previous..HEAD"
+          printf '\nDocker: `docker pull %s:%s` (amd64 and arm64)\n\n' "$IMAGE" "${TAG#v}"
+          echo "**Every change**: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$previous...$TAG"
+        } > notes.md
+        gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --verify-tag --title "ZestDB ${TAG#v}" --notes-file notes.md
+        gh release upload "$TAG" files/* --clobber

@@ -1,7 +1,10 @@
 name: CI
 
 # Pull requests only: the rulesets of main and dev require these checks to pass before a merge, so the merge commit
-# holds code already tested, and docker.yml publishes it without running them again
+# holds code already tested, and release.yml publishes it without running them again.
+#
+# The job `format` looks for a run that passed on the same code: the others are then skipped, which counts as passed. This is
+# the case of a pull request from dev to main, and of those that only change the documentation.
 on:
   pull_request:
     branches: [ "main", "dev" ]
@@ -10,39 +13,88 @@ concurrency:
   group: ci-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
-# The 10 GB of caches GitHub allows per repository are shared by every job and pull request
+permissions:
+  contents: read
+  actions: read # to find the artifacts of the previous runs
+
 env:
+  CCACHE_DIR: /tmp/ccache
   CCACHE_MAXSIZE: 400M
 
 jobs:
-  build:
-
+  format:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.code.outputs.code }}
+      tested: ${{ steps.code.outputs.tested }}
+      tested-for-main: ${{ steps.code.outputs.tested-for-main }}
 
     steps:
     - uses: actions/checkout@v4
-    - name: cache downloaded dependencies
-      uses: actions/cache@v4
+    - name: look for a run that passed on the same code
+      id: code
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        code=$(git ls-tree -r HEAD | grep -vP '\t(docs/|images/|benchmark/|examples/(?!lua-scripts/)|LICENSE$|mkdocs\.yml$|requirements-docs\.txt$|\.github/workflows/(docs|release)\.yml$|.*\.md$)' | sha256sum | cut -c1-16)
+        passed() { # the runs of the forks do not count: anyone could change what they run
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=passed-$1-$code" --jq 'any(.artifacts[];
+            (.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id)' || echo false
+        }
+        main=$(passed main)
+        [ "$main" = true ] && tested=true || tested=$(passed dev)
+        printf '%s\n' "code=$code" "tested=$tested" "tested-for-main=$main" | tee -a "$GITHUB_OUTPUT"
+    - name: install clang-format
+      run: pip install clang-format==21.1.8
+    - name: check formatting
+      run: clang-format --dry-run --Werror src/*.hpp src/*.cpp tests/*.cpp
+
+  build:
+    needs: format
+    if: ${{ !cancelled() && needs.format.outputs.tested != 'true' }} # so it runs if `format` failed
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      KIND: release
+
+    steps: &build-steps
+    - uses: actions/checkout@v4
+    - uses: ./.github/actions/ccache
       with:
-        path: build/Release/_deps
-        key: deps-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
-        restore-keys: deps-${{ runner.os }}-
-    - name: install ccache
-      run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ccache
-    - name: cache compiled files
-      uses: actions/cache@v4
-      with:
-        path: ~/.cache/ccache
-        key: ccache-build-${{ github.sha }}
-        restore-keys: ccache-build-
+        kind: ${{ env.KIND }}
     - name: build
       run: make
     - name: run tests
       run: make tests
+    - name: keep the compiled files
+      if: ${{ !cancelled() }}
+      uses: &upload actions/upload-artifact@v4
+      with: &ccache-artifact
+        name: ccache-${{ env.KIND }}
+        path: ${{ env.CCACHE_DIR }}
+        compression-level: 0
+        retention-days: 14
+        overwrite: true
+    - name: kill the server and cut its power
+      run: python3 tests/system/crash.py bin/zestdb
+    - name: open a database of the last release
+      if: runner.arch == 'X64'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        if [ "$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq length)" = 0 ]; then
+          echo "::notice::no release yet"
+          exit
+        fi
+        gh release download --pattern '*-linux-x64.tar.gz' --output - | tar xz -C /tmp --strip-components 1 --one-top-level=last
+        python3 tests/system/upgrade.py /tmp/last/zestdb bin/zestdb
 
   build-windows:
-
+    needs: format
+    if: ${{ !cancelled() && needs.format.outputs.tested != 'true' }}
     runs-on: windows-latest
+    timeout-minutes: 30
 
     steps:
     - uses: actions/checkout@v4
@@ -51,31 +103,20 @@ jobs:
         cmake --version
         cmake -S . -B build -DOPENSSL_ROOT_DIR="C:/Program Files/OpenSSL"
     - name: build
+      env:
+        CL: -MP # MSBuild compiles the files of a project one by one without it. Not /MP, which Git Bash takes for a path
       run: cmake --build build --config Release --parallel
     - name: run tests
-      run: ctest --test-dir build -C Release --output-on-failure
-
-  format:
-    runs-on: ubuntu-latest
-
-    steps:
-    - uses: actions/checkout@v4
-    - name: install clang-format
-      run: pip install clang-format==21.1.8
-    - name: check formatting
-      run: clang-format --dry-run --Werror src/*.hpp src/*.cpp tests/*.cpp
+      run: ctest --test-dir build -C Release --parallel 4 --output-on-failure
 
   clang-tidy:
+    needs: format
+    if: ${{ !cancelled() && needs.format.outputs.tested != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
     - uses: actions/checkout@v4
-    - name: cache downloaded dependencies
-      uses: actions/cache@v4
-      with:
-        path: build/Release/_deps
-        key: deps-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
-        restore-keys: deps-${{ runner.os }}-
     - name: install clang-tidy
       run: pip install clang-tidy==21.1.6
     - name: configure
@@ -83,89 +124,55 @@ jobs:
     - name: clang-tidy
       run: ls src/*.cpp | xargs -P 4 -n 1 clang-tidy -p build/Release --quiet --extra-arg=-Wno-unknown-warning-option
 
-  sanitize:
-    name: sanitize-${{ matrix.name }}
+  # Two jobs rather than a matrix: a matrix that is skipped does not give the names that the ruleset waits for
+  sanitize-asan:
+    needs: format
+    if: ${{ !cancelled() && needs.format.outputs.tested != 'true' }}
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: asan
-            sanitizers: address,undefined
-          - name: tsan
-            sanitizers: thread
+    timeout-minutes: 30
+    env:
+      KIND: asan
+      SANITIZERS: address,undefined
 
-    steps:
+    steps: &sanitize-steps
     - uses: actions/checkout@v4
-    - name: cache downloaded dependencies
-      uses: actions/cache@v4
+    - uses: ./.github/actions/ccache
       with:
-        path: build/${{ matrix.name }}/_deps
-        key: deps-${{ matrix.name }}-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
-        restore-keys: deps-${{ matrix.name }}-${{ runner.os }}-
-    - name: install ccache
-      run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ccache
-    - name: cache compiled files
-      uses: actions/cache@v4
-      with:
-        path: ~/.cache/ccache
-        key: ccache-${{ matrix.name }}-${{ github.sha }}
-        restore-keys: ccache-${{ matrix.name }}-
+        kind: ${{ env.KIND }}
     - name: allow ThreadSanitizer's memory layout
       run: sudo sysctl vm.mmap_rnd_bits=28
-    - name: configure
-      run: cmake -S . -B build/${{ matrix.name }} -DCMAKE_BUILD_TYPE=RelWithDebInfo -DZESTDB_SANITIZE=${{ matrix.sanitizers }}
+    - name: configure # compiled twice as fast as with -O2 -g, and the reports still give the lines
+      run: cmake -S . -B build/${{ env.KIND }} -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O1 -g1 -DNDEBUG" -DZESTDB_SANITIZE=${{ env.SANITIZERS }}
     - name: build
-      run: cmake --build build/${{ matrix.name }} --parallel 6
+      run: cmake --build build/${{ env.KIND }} --parallel 6
+    - name: keep the compiled files
+      uses: *upload
+      with: *ccache-artifact
     - name: run tests
-      working-directory: build/${{ matrix.name }}
       env:
         ASAN_OPTIONS: detect_leaks=1
         UBSAN_OPTIONS: print_stacktrace=1
         TSAN_OPTIONS: halt_on_error=1 second_deadlock_stack=1
-      run: ./zestdb_tests
+      run: ctest --test-dir build/${{ env.KIND }} --parallel 4 --output-on-failure
+    - name: send random commands
+      if: env.KIND == 'asan'
+      run: python3 tests/system/fuzz.py bin/zestdb
 
-  coverage:
+  sanitize-tsan:
+    needs: format
+    if: ${{ !cancelled() && needs.format.outputs.tested != 'true' }}
     runs-on: ubuntu-latest
-
-    steps:
-    - uses: actions/checkout@v4
-    - name: cache downloaded dependencies
-      uses: actions/cache@v4
-      with:
-        path: build/coverage/_deps
-        key: deps-coverage-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
-        restore-keys: deps-coverage-${{ runner.os }}-
-    - name: install ccache
-      run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ccache
-    - name: cache compiled files
-      uses: actions/cache@v4
-      with:
-        path: ~/.cache/ccache
-        key: ccache-coverage-${{ github.sha }}
-        restore-keys: ccache-coverage-
-    - name: install gcovr
-      run: pip install gcovr
-    - name: configure
-      run: cmake -S . -B build/coverage -DCMAKE_BUILD_TYPE=Debug -DZESTDB_COVERAGE=ON
-    - name: build
-      run: cmake --build build/coverage --parallel 6
-    - name: run tests
-      working-directory: build/coverage
-      run: ./zestdb_tests
-    - name: report
-      run: |
-        mkdir -p coverage
-        gcovr --root . --filter 'src/' --exclude 'src/lib/' --gcov-ignore-errors=no_working_dir_found --gcov-ignore-parse-errors=negative_hits.warn_once_per_file --html-details coverage/index.html --txt coverage/summary.txt build/coverage
-        { echo '## Coverage of src/'; echo '```'; cat coverage/summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-    - uses: actions/upload-artifact@v4
-      with:
-        name: coverage
-        path: coverage/
+    timeout-minutes: 30
+    env:
+      KIND: tsan
+      SANITIZERS: thread
+    steps: *sanitize-steps
 
   docker:
-    needs: [ build, build-windows ]
+    needs: format
+    if: ${{ !cancelled() && needs.format.outputs.tested != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
     - uses: actions/checkout@v4
@@ -174,5 +181,64 @@ jobs:
       with:
         context: .
         push: false
-        cache-from: type=gha
-        cache-to: type=gha,mode=max
+        cache-from: type=gha,scope=amd64
+
+  # Once per release, on the pull request to main
+  build-arm64:
+    needs: format
+    if: ${{ !cancelled() && github.base_ref == 'main' && needs.format.outputs.tested-for-main != 'true' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    env:
+      KIND: arm64
+    steps: *build-steps
+
+  coverage:
+    needs: format
+    if: ${{ !cancelled() && github.base_ref == 'main' && needs.format.outputs.tested-for-main != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      KIND: coverage
+
+    steps:
+    - uses: actions/checkout@v4
+    - uses: ./.github/actions/ccache
+      with:
+        kind: ${{ env.KIND }}
+    - name: install gcovr
+      run: pip install gcovr
+    - name: configure
+      run: cmake -S . -B build/coverage -DCMAKE_BUILD_TYPE=Debug -DZESTDB_COVERAGE=ON
+    - name: build
+      run: cmake --build build/coverage --parallel 6
+    - name: keep the compiled files
+      uses: *upload
+      with: *ccache-artifact
+    - name: run tests
+      working-directory: build/coverage
+      run: ./zestdb_tests
+    - name: report
+      run: |
+        mkdir -p coverage
+        gcovr --root . --filter 'src/' --exclude 'src/lib/' --gcov-ignore-errors=no_working_dir_found --gcov-ignore-parse-errors=negative_hits.warn_once_per_file --html-details coverage/index.html --txt coverage/summary.txt build/coverage
+        { echo '## Coverage of src/'; echo '```'; cat coverage/summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+    - uses: *upload
+      with:
+        name: coverage
+        path: coverage/
+
+  # Lets `format` skip the next runs on the same code
+  passed:
+    needs: [ format, build, build-windows, clang-tidy, sanitize-asan, sanitize-tsan, docker, build-arm64, coverage ]
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+    - run: echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > run.txt
+    - uses: *upload
+      with:
+        name: passed-${{ github.base_ref }}-${{ needs.format.outputs.code }}
+        path: run.txt
+        overwrite: true

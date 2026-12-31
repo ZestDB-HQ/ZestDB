@@ -10,6 +10,7 @@
 
 #include "KeyHash.hpp"
 #include "ShardManager.hpp"
+#include "testPort.hpp"
 
 using namespace Zest;
 namespace fs = std::filesystem;
@@ -20,7 +21,7 @@ public:
     fs::path testDir;
 
     ShardManagerFixture() {
-        testDir = fs::temp_directory_path() / ("zestdb_test_smgr_" + std::to_string(reinterpret_cast<uintptr_t>(this)));
+        testDir = fs::temp_directory_path() / ("zestdb_test_smgr_" + std::to_string(testPort()));
         fs::create_directories(testDir);
         settings.DbPath = testDir;
         settings.SegSize = 100000;

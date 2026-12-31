@@ -9,6 +9,7 @@
 #include <mutex>
 
 #include "IndexManager.hpp"
+#include "testPort.hpp"
 
 using namespace Zest;
 namespace fs = std::filesystem;
@@ -19,7 +20,7 @@ public:
     fs::path testDir;
 
     IndexManagerFixture() {
-        testDir = fs::temp_directory_path() / ("zestdb_test_im_" + std::to_string(reinterpret_cast<uintptr_t>(this)));
+        testDir = fs::temp_directory_path() / ("zestdb_test_im_" + std::to_string(testPort()));
         fs::create_directories(testDir);
         settings.DbPath = testDir;
         settings.IndexPath = testDir / "INDEX";

@@ -4,6 +4,7 @@
 
 #include "Settings.hpp"
 #include "StorageManager.hpp"
+#include "testPort.hpp"
 
 using namespace Zest;
 namespace fs = std::filesystem;
@@ -14,7 +15,7 @@ public:
     fs::path testDir;
 
     StorageManagerFixture() {
-        testDir = fs::temp_directory_path() / ("zestdb_test_sm_" + std::to_string(reinterpret_cast<uintptr_t>(this)));
+        testDir = fs::temp_directory_path() / ("zestdb_test_sm_" + std::to_string(testPort()));
         fs::create_directories(testDir / "seg");
         settings.DbPath = testDir;
         settings.SegSize = 256;

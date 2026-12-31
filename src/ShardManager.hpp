@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <vector>
@@ -15,22 +16,67 @@
 
 namespace Zest {
 
-    /// `check` or one write of a transaction (`multi`), already parsed.
+    /// `check` or a write of one key, already parsed: a command, or a part of a transaction (`multi`).
     struct TransactionOp {
+        // Ordered: the predicates below use ranges
         enum class Kind {
             Check,
             CheckAbsent,
             Set,
             GetSet,
+            SetNx,
+            Cas,
+            Incr,
+            JsonSet,
+            JsonDel,
+            JsonIncr,
+            Expire, // `persist` too, without a date
+            GetEx,
             Del,
-            GetDel
+            GetDel,
+            DelIf
         };
         Kind kind = Kind::Check;
-        std::string key;
-        std::string value;      // the new one, or the expected one for Check
-        uint64_t expiresAt = 0; // in ms, 0 for none
-        std::string record;     // the WAL record of a write
+        std::string key = "";
+        std::string value = "";               // the new one; transact() computes it for Incr and the Json kinds
+        std::string expected = "";            // for Check, Cas and DelIf
+        uint64_t expiresAt = 0;               // in ms, 0 for none; Cas, Incr and the Json kinds keep the one of the key
+        int64_t delta = 1;                    // for Incr and JsonIncr
+        std::vector<std::string> path = {};   // for the Json kinds
+        std::string part = "";                // the JSON to put at `path`: given for JsonSet, computed for JsonIncr
+        std::optional<std::string> base = {}; // the document that `value` was computed from
+        bool isNew = false;                   // `value` was just computed: the `before` triggers have not seen it
+
+        bool writesValue() const {
+            return this->kind >= Kind::Set && this->kind <= Kind::JsonIncr;
+        }
+
+        bool editsJson() const {
+            return this->kind >= Kind::JsonSet && this->kind <= Kind::JsonIncr;
+        }
+
+        bool changesTTL() const {
+            return this->kind == Kind::Expire || this->kind == Kind::GetEx;
+        }
+
+        bool deletes() const {
+            return this->kind >= Kind::Del;
+        }
+
+        /// True if the key must be in the state it expects: another client that changed it is a conflict.
+        bool isConditional() const {
+            return this->kind <= Kind::CheckAbsent || this->kind == Kind::SetNx || this->kind == Kind::Cas || this->kind == Kind::DelIf;
+        }
     };
+
+    /// Reads `pointer` into the path of `op`, one of the Json kinds, and checks the JSON of a JsonSet.
+    ResultType::Code setPointer(TransactionOp& op, std::string_view pointer);
+    /// Sets the value of `op`, one of the Json kinds, to `document` once changed.
+    ResultType editJson(const std::string& document, TransactionOp& op);
+    /// The WAL record of a write: `s key "value"`, or `setexat key <ms> "value"` when it has an expiry date.
+    std::string setCommand(const std::string& key, const std::string& value, uint64_t expiresAt);
+    /// The WAL record of a TTL change: `expireat key <ms>`, or `persist key` without a date.
+    std::string ttlCommand(const std::string& key, uint64_t expiresAt);
 
     /// Owns the shards, sends each key to its shard, and runs the pattern commands on every shard in parallel.
     /// Single-key methods return their shard's result unchanged; see Shard for what each one does.
@@ -48,13 +94,15 @@ namespace Zest {
         ResultType set(const std::string& key, const std::string& value, uint64_t expiresAt = 0, bool returnOld = false);
         ResultType del(const std::string& key, const std::string* expected = nullptr, bool returnOld = false);
 
-        ResultType setTTL(const std::string& key, uint64_t expiresAt);
+        ResultType setTTL(const std::string& key, uint64_t expiresAt, bool returnValue = false);
         ResultType getTTL(const std::string& key);
 
         /// Runs getBy on every shard in parallel and merges their JSON arrays, in no particular order.
-        /// With a limit, the `limit` smallest matching keys, sorted. PayloadTooLarge past MAX_REPLY_SIZE.
+        /// With a limit, the `limit` smallest matching keys, sorted; with `reverse`, sorted too, the largest first. PayloadTooLarge past MAX_REPLY_SIZE.
         /// ReadFailed, with the other entries, if a value cannot be read.
         ResultType getBy(const ValidationRule& valid);
+        /// Like getBy() with a limit, for the keys of a JSON index whose field holds `value` (see JsonIndex::normalize()).
+        ResultType findJson(const JsonIndexSettings& index, const std::string& value, const ValidationRule& valid);
         /// Without a limit, runs setBy on every shard in parallel. With a limit, writes the `limit` smallest matching keys,
         /// so replaying the same command from the WAL of an earlier version picks the same keys.
         ResultType setBy(ValidationRule& valid, const std::string& value);
@@ -93,7 +141,10 @@ namespace Zest {
         /// Runs `ops` in order as one change: nothing is applied unless every check passes and the reply fits in MAX_REPLY_SIZE.
         /// `log` gets the WAL record before anything is applied: WriteFailed cancels the transaction, any other code lets
         /// it go on and is returned. `results` receives one result per op, up to the one that stopped the transaction.
-        ResultType::Code transact(const std::vector<TransactionOp>& ops, const std::function<ResultType::Code(const std::string& key, const std::string& record)>& log, std::vector<ResultType>& results);
+        /// `check` accepts or refuses each document computed for a Json op. With `review`, nothing is applied and the code is
+        /// ValueMismatch when there are such documents (`isNew`): call it again once the triggers have seen them.
+        ResultType::Code transact(std::vector<TransactionOp>& ops, const std::function<ResultType::Code(const std::string& key, const std::string& record)>& log, std::vector<ResultType>& results,
+                                  const std::function<ResultType(const TransactionOp&)>& check = {}, bool review = false);
         /// Appends `command` to the WAL of `key`'s shard (buffered, see syncWAL()).
         bool appendToWAL(const std::string& key, const std::string& command, uint64_t* seq = nullptr);
         /// The write order lock of `key`'s shard (see Shard::writeOrderMutex()).
@@ -105,7 +156,7 @@ namespace Zest {
         /// Syncs the WAL of `key`'s shard only.
         bool syncWAL(const std::string& key);
 
-        /// The sorted matching keys of every shard, at most `valid.limit` of them (the smallest ones).
+        /// The sorted matching keys of every shard, at most `valid.limit` of them (the smallest ones, or the largest first with `reverse`).
         std::vector<std::string> firstMatchingKeys(const ValidationRule& valid, Shard::AddStats addStats = nullptr);
         /// Applies new settings to every shard.
         void reloadSettings(Settings& set);
@@ -120,6 +171,13 @@ namespace Zest {
         /// Copies the file `wal` to `<DbPath>/damaged/` if it holds writes that the replay leaves out, before a flush deletes it.
         /// `wasRead`: see WAL::holdsLostRecords(). Throws if it cannot.
         void keepLostRecords(const std::filesystem::path& wal, int shardId, bool wasRead) const;
+        /// Runs `list` on every shard in parallel. @return the first `rule.limit` keys of all, in the order of `rule`.
+        std::vector<std::string> mergeKeys(const ValidationRule& rule, const std::function<std::vector<std::string>(Shard&)>& list);
+        /// The entries of the keys that `list` gives for a rule, but those whose value `accept` refuses, as a sorted JSON array. It
+        /// goes on after these keys if none is left.
+        ResultType readFirst(const ValidationRule& valid, const std::function<std::vector<std::string>(const ValidationRule&)>& list, const std::function<bool(const std::string&)>& accept = {});
+        /// Shard::setJsonIndexes() on every shard in parallel.
+        void setJsonIndexes();
         /// Sets `hashKey` to the hash that finds the keys already in the shards.
         void chooseHash();
 

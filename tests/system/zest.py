@@ -145,14 +145,17 @@ def quote(text):
 
 
 class Commands:
-    """Random commands, each applied to a dict that maps the keys to (value, expiry date or None)."""
+    """Random commands, each applied to a dict that maps the keys to (value, expiry date or None). `latest`: False for a server
+    of 1.0, which has no `take`, `getex`, `jincr` nor empty value, and takes few commands in a `multi`."""
 
     KEYS = {"s": 250, "t": 60, "n": 12, "j": 20}  # any value (twice), a counter, a JSON document
 
-    def __init__(self, rng):
-        self.rng = rng
+    def __init__(self, rng, latest=True):
+        self.rng, self.latest = rng, latest
 
     def value(self):
+        if self.latest and self.rng.random() < 0.03:
+            return ""
         if self.rng.random() < 0.5:
             return "".join(self.rng.choices("abcdefghij", k=self.rng.choice([1, 8, 60, 70, 300, 2000])))
         return self.rng.randbytes(self.rng.choice([4, 40, 900])).hex()
@@ -160,6 +163,8 @@ class Commands:
     def next(self, data):
         """@return a command, now applied to `data`, and the code it must get"""
         draw = self.rng.random()
+        if draw < 0.03 and self.latest:
+            return "multi\n" + "\n".join(self.applied(data) for _ in range(self.rng.randrange(2, 9))), 0
         if draw < 0.03:
             return "multi\n" + "\n".join(self.single(data, in_multi=True)[0] for _ in range(self.rng.randrange(2, 9))), 0
         if draw < 0.035:
@@ -173,7 +178,22 @@ class Commands:
             for key in matching:
                 del data[key]
             return f"delby sw {prefix}", 0 if matching else None
+        if draw < 0.05 and self.latest:
+            prefix, count = self.rng.choice(["s", "s1", "t", "n1"]), self.rng.randrange(1, 5)
+            for key in sorted(key for key in data if key.startswith(prefix))[:count]:
+                del data[key]
+            return f"take sw {prefix} lim {count}", 0
         return self.single(data)
+
+    def applied(self, data):
+        """@return a command that does not stop a `multi`, now applied to `data`"""
+        while True:
+            after = dict(data)
+            command, code = self.single(after)
+            if code == 0 or (code == 200 and command.startswith(("del ", "getdel ", "expire ", "persist ", "getex "))):
+                data.clear()
+                data.update(after)
+                return command
 
     def single(self, data, in_multi=False):
         kind = self.rng.choice("ssssttnj")
@@ -191,6 +211,12 @@ class Commands:
         if name == "document":
             data[key] = (json.dumps({"a": 1, "b": {"c": new}}), None)
             return f"set {key} {quote(data[key][0])}", 0
+        if name == "jincr":
+            if exists:
+                document = json.loads(value)
+                document["a"] = document.get("a", 0) - 7
+                data[key] = (json.dumps(document), expiry)
+            return f"jincr {key} /a -7", found
         if name in ("jset", "jdel"):
             document = json.loads(value) if exists else {}
             if name == "jset" and exists:
@@ -217,10 +243,10 @@ class Commands:
         if name in ("del", "getdel"):
             data.pop(key, None)
             return f"{name} {key}", found
-        if name == "expire":
+        if name in ("expire", "getex"):
             if exists:
                 data[key] = (value, time.time() + seconds)
-            return f"expire {key} {seconds}", found
+            return f"{name} {key} {seconds}", found
         if name == "persist":
             if exists:
                 data[key] = (value, None)
@@ -241,8 +267,8 @@ class Commands:
         if kind == "n":
             return self.rng.choice(["incr", "incr", "incr", "decr", "del", "expire"])
         if kind == "j":
-            return self.rng.choice(["document", "jset", "jset", "jset", "jdel", "del"])
-        others = ["setex", "setexat", "del", "del", "getdel", "getset", "setnx", "cas", "cas", "delif", "expire", "persist"]
+            return self.rng.choice(["document", "jset", "jset", "jset", "jdel", "del"] + ["jincr"] * self.latest)
+        others = ["getex"] * self.latest + ["setex", "setexat", "del", "del", "getdel", "getset", "setnx", "cas", "cas", "delif", "expire", "persist"]
         return self.rng.choice(["set"] * 6 + others)
 
 

@@ -66,8 +66,8 @@ TEST_CASE("responseToJson affectedRows", "[utils]") {
 }
 
 TEST_CASE("responseToJson writes every byte like the JSON library", "[utils]") {
-    const auto expected = [](const std::string& text) { return R"({"affectedRows":1,"code":0,"response":)" + nlohmann::json(text).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "}"; };
-    for (int byte = 0; byte < 256; byte++) {
+    const auto expected = [](const std::string& text) { return R"({"affectedRows":1,"code":0,"response":)" + nlohmann::json(text).dump() + "}"; };
+    for (int byte = 0; byte < 128; byte++) {
         INFO("byte " << byte);
         for (const std::string& text : { std::string(1, static_cast<char>(byte)), "ab" + std::string(1, static_cast<char>(byte)) + "cd" }) {
             REQUIRE(ZestDB::responseToJson({ ResultType::Code::Success, text, 1 }) == expected(text));
@@ -76,6 +76,12 @@ TEST_CASE("responseToJson writes every byte like the JSON library", "[utils]") {
     for (const char* text : { "caf\xc3\xa9", "\xf0\x9f\x8d\x8b", "[1, 2", "{" }) {
         REQUIRE(ZestDB::responseToJson({ ResultType::Code::Success, text, 1 }) == expected(text));
     }
+}
+
+TEST_CASE("responseToJson sends a value that is not UTF-8 in base64, and an error message as text", "[utils]") {
+    REQUIRE(ZestDB::responseToJson({ ResultType::Code::Success, "\xff", 1 }) == R"({"affectedRows":1,"code":0,"response":"/w==","encoding":"base64"})");
+    REQUIRE(ZestDB::responseToJson({ ResultType::Code::Success, std::string("\x00\xfe\"", 3), 1 }) == R"({"affectedRows":1,"code":0,"response":"AP4i","encoding":"base64"})");
+    REQUIRE(ZestDB::responseToJson({ ResultType::Code::ScriptError, "bad \xff", 0 }).find("encoding") == std::string::npos);
 }
 
 TEST_CASE("responseToJson value that only looks like JSON", "[utils]") {

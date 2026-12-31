@@ -72,7 +72,7 @@ namespace Zest {
         /// The first `limit` live entries, in key order.
         std::vector<IndexEntry> getAll(unsigned int limit = UINT_MAX);
 
-        /// The first `rule.limit` live entries that match `rule`, in key order.
+        /// The first `rule.limit` live entries that match `rule`, in key order, or the last ones first with `rule.reverse`.
         std::vector<IndexEntry> findMatching(const ValidationRule& rule);
 
         /// Number of live keys that match `rule`, whatever its limit.

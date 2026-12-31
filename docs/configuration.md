@@ -38,6 +38,7 @@ Configuration is provided through `config.yaml` in the working directory. The fi
 | `MaxConnections` | 1024 | Maximum number of simultaneous client connections. |
 | `AuthTimeout` | 10 | Seconds a client has to finish the TLS handshake and authenticate. |
 | `IdleTimeout` | 300 | Seconds of inactivity before an authenticated connection is closed. One that is still sending a request or receiving a reply, even slowly, is not inactive. |
+| `JsonIndexes` | empty | List of `{prefix, pointer}` entries: the JSON fields that `jfind` can search (see [JSON indexes](#json-indexes)). |
 | `rateLimit` | unlimited | Commands per second allowed to each user that sets no limit of its own (see [rate limits](#rate-limits)). |
 | `burst` | `rateLimit` | Commands each such user may send at once. |
 | `bandwidthLimit` | unlimited | Request bytes per second allowed to each such user. |
@@ -53,6 +54,7 @@ The server refuses to start when:
 - `NetworkValidation` or `allowedReplicas` is not a valid regex.
 - A role is unknown, or a [`keyPrefix`](#limiting-a-user-to-a-key-prefix) is empty, holds a space or belongs to an `admin` or a `replica`.
 - A rate limit, `CacheMemory` or `historySize` is not positive (`burst` must be at least 1).
+- An entry of `JsonIndexes` has no prefix, a prefix with a space, or a pointer that is empty or not valid.
 - A replica has no `primary`, `user` or `password`.
 - Another ZestDB uses `DbPath`, or a data file cannot be opened, is missing or is cut (see [running the server](operations.md#running-the-server)).
 
@@ -72,6 +74,20 @@ Every key stays in memory, whatever the size of its value: about 25 bytes for a 
 - Nothing already stored is lost: a restart, a `restore` and the writes a replica receives ignore the limit.
 
 The server also needs `CacheMemory`, about 20 MB of its own and, once a replica or an `observe` has connected, the last `historySize` writes with their values, up to 256 MB, until none has been connected for an hour. An `observe … on expire` adds about 200 bytes per key that has a TTL. Keep the total under the memory of the machine or the container. The metric `zestdb_index_bytes` shows how much the keys take.
+
+## JSON indexes
+
+An entry of `JsonIndexes` lets [`jfind`](commands.md#finding-keys-by-a-json-field) find the keys that start with `prefix` by the value at `pointer`, a [JSON Pointer](commands.md#json-fields), in their JSON:
+
+```yaml
+JsonIndexes:
+  - { prefix: "user:", pointer: /address/city }
+  - { prefix: "user:", pointer: /age }
+```
+
+- `reload` applies a change. The commands wait while it builds a new index, which reads every value of the prefix. A start and a `restore` build them all again.
+- An index stays in memory, about 120 bytes per key that has the field (more for a key longer than 15 characters), on top of `IndexMemory`. Each write of the prefix reads its JSON once more per entry.
+- The entries are not replicated: a replica that must answer `jfind` needs them in its own `config.yaml`.
 
 ## Users and roles
 

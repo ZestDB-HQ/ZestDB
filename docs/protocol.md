@@ -71,7 +71,7 @@ N bytes      events, each a 4-byte length followed by `<seq> <command>`
 ```
 
 - The events come in sequence order, from `fromSeq` on, up to 1024 or about 16 MiB per frame. The sequence numbers may skip a number, taken by a write whose WAL append failed.
-- The commands are the WAL records: the effect of each write (`s`, `setexat`, `expireat`, `persist`, `d`), with one record per key for `setby` / `delby`, and a single one for a `multi`: the word `multi`, then one effect per line. A replica older than this command logs an error and misses those writes: upgrade the replicas before the primary. An expiry of the primary, seen once an `observe` asked for them, comes as `exists <key>`, which changes nothing.
+- The commands are the WAL records: the effect of each write (`s`, `setexat`, `expireat`, `persist`, `d`), with one record per key for `setby` / `delby`, and a single one for a `multi`: the word `multi`, then one effect per line. A replica too old to know a record logs an error and misses its writes: upgrade the replicas before the primary. This is the case of a `multi` for the oldest ones, and of an `expireat` or a `persist` inside a `multi`, or an empty value, up to 1.0. An expiry of the primary, seen once an `observe` asked for them, comes as `exists <key>`, which changes nothing.
 - An empty frame (length `0`) is a heartbeat, sent every second when there is nothing else: a replica that gets nothing for a few seconds can take the link as dead.
 - An event is sent once it is in the primary's WAL buffer, possibly before the batch's WAL sync. If the primary crashes in between, the replica may hold a write the primary lost; the primary's next run has a new `historyId`, so the replica then gets a full sync.
 - A replica that falls more than `historySize` writes (or 256 MB of them) behind is disconnected; at its next handshake it gets `fullsync`.
@@ -101,7 +101,7 @@ After a successful `observe` (see [observing keys](commands.md#observing-keys)),
 
 - `expire` is only sent to an `observe` with `on expire`.
 - `seq` grows with each write or expiry, with gaps for those that do not match. The events of one `multi` share the same number. It starts over when the server restarts.
-- `value` is always a string, even when it holds JSON (unlike the response of `get`). Bytes that are not valid UTF-8 are replaced, as in every response.
+- `value` is always a string, even when it holds JSON (unlike the response of `get`). The only exception is a value that is not valid UTF-8, sent as `{"base64":"..."}`.
 - An empty line is a heartbeat, sent every second when there is nothing else: a client that gets nothing for a few seconds can take the link as dead.
 - The idle timeout no longer applies. The client may send other `observe` commands, in the same batch or later; any other command sent later closes the link. The reply to a later one comes between two lines of events: it is the line that has a `code`, and no `event`. A refused `observe` leaves the others as they are.
 - With `from`, the events of the past come first, as fast as the client reads them. On a connection that has other `observe`, only the new one gets them.
@@ -118,5 +118,6 @@ Each command yields one JSON object:
 - `code`: `0` on success, otherwise the error code. Every code is listed in [return codes](return-codes.md).
 - `response`: the data returned by the command (a string, or a JSON array/object for bulk operations); empty when the command returns no data, and on errors, with [two exceptions](return-codes.md): script errors, and a `multi` that a command stopped.
 - `affectedRows`: number of affected entries.
+- `encoding`: only there, with `"base64"`, when the value is not valid UTF-8: `response` is then its bytes in base64. In the rows of `getby`, `take` and `jfind`, such a value is `{"base64":"..."}` instead of a string.
 
 Multiple commands in one request are answered with responses separated by `\r\n\r\n` and terminated by a trailing newline.

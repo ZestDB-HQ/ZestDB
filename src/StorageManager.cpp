@@ -25,9 +25,10 @@ namespace Zest {
         }
 
         /// The bytes to store for `value`: a zstd frame when it is smaller, otherwise the value as is. A value that
-        /// already starts like a zstd frame is always compressed, so that every stored frame is one written here.
+        /// already starts like a zstd frame is always compressed, so that every stored frame is one written here. So is an
+        /// empty one: no bytes at all would look like a failed read.
         std::optional<std::string> compressValue(const std::string& value) {
-            const bool mustCompress = isZstdFrame(value);
+            const bool mustCompress = value.empty() || isZstdFrame(value);
             if (value.size() > MAX_DECOMPRESSED_SIZE) {
                 // decompressValue() would refuse the frame: keep the value readable by storing it as is
                 return mustCompress ? std::nullopt : std::optional<std::string>(value);
@@ -60,26 +61,29 @@ namespace Zest {
             return out;
         }
 
-        /// The value behind `stored`, or an empty string if it is a frame that cannot be decompressed.
-        std::string decompressValue(std::string stored) {
+        /// The value behind `stored`, or nothing if it is empty (a failed read) or a frame that cannot be decompressed.
+        std::optional<std::string> decompressValue(std::string stored) {
+            if (stored.empty()) {
+                return std::nullopt;
+            }
             if (!isZstdFrame(stored)) {
                 return stored;
             }
             const unsigned long long size = ZSTD_getFrameContentSize(stored.data(), stored.size());
-            if (size == ZSTD_CONTENTSIZE_ERROR || size == ZSTD_CONTENTSIZE_UNKNOWN || size == 0 || size > MAX_DECOMPRESSED_SIZE) {
+            if (size == ZSTD_CONTENTSIZE_ERROR || size == ZSTD_CONTENTSIZE_UNKNOWN || size > MAX_DECOMPRESSED_SIZE) {
                 ZestLog(LogLevel::Error, "StorageManager - invalid zstd frame header");
-                return "";
+                return std::nullopt;
             }
             thread_local const std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> ctx(ZSTD_createDCtx(), &ZSTD_freeDCtx);
             if (!ctx) {
                 ZestLog(LogLevel::Error, "StorageManager - cannot create the zstd decompression context");
-                return "";
+                return std::nullopt;
             }
             std::string out(static_cast<size_t>(size), '\0');
             const size_t got = ZSTD_decompressDCtx(ctx.get(), out.data(), out.size(), stored.data(), stored.size());
             if (ZSTD_isError(got) || got != out.size()) {
                 ZestLog(LogLevel::Error, std::format("StorageManager - decompression failed: {}", ZSTD_isError(got) ? ZSTD_getErrorName(got) : "size mismatch"));
-                return "";
+                return std::nullopt;
             }
             return out;
         }
@@ -203,7 +207,7 @@ namespace Zest {
         return it != this->segments.end() && entry.offset + entry.size <= it->second->getWritePosition();
     }
 
-    std::string StorageManager::read(const IndexEntry& entry) {
+    std::optional<std::string> StorageManager::read(const IndexEntry& entry) {
         return decompressValue(this->readStored(entry));
     }
 

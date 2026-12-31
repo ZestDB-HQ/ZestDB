@@ -8,7 +8,7 @@ ZestDB is a fast, persistent key-value store written in C++20.
 
 ## Features
 
-- **Key-value commands** on string keys and values: `get`, `set`, `del`, TTL (`setex`, `expire`, `ttl`), atomic `incr`, `setnx`, `cas`, `delif`, `getdel` and `getset`, transactions on several keys (`multi`), JSON fields (`jget`, `jset`, `jdel`), and pattern commands (`getby`, `setby`, `delby`, `count`, `keys`) by exact key, prefix, suffix, substring or regex.
+- **Key-value commands** on string keys and values: `get`, `set`, `del`, TTL (`setex`, `expire`, `ttl`), atomic `incr`, `setnx`, `cas`, `delif`, `getdel`, `getset` and `getex`, transactions on several keys (`multi`), queues (`take`), JSON fields (`jget`, `jset`, `jdel`, `jincr`) and indexes on them (`jfind`), and pattern commands (`getby`, `setby`, `delby`, `count`, `keys`) by exact key, prefix, suffix, substring or regex.
 - **Change notifications**: `observe` pushes every write, deletion or expiry of the matching keys to a client, as it happens, and resumes after a disconnection.
 - **Durable storage**: 32 shards, each with append-only segments, an in-memory index, an LRU cache and a write-ahead log. Values are zstd-compressed when that makes them smaller, every record and value carries a CRC-32 checksum, and a shard is compacted in the background once half of its data is dead.
 - **Lua scripting**: functions called in one round trip and triggers that validate, transform or react to writes, in a sandbox with instruction and memory limits.

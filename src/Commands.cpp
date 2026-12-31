@@ -285,14 +285,26 @@ namespace Zest {
         static const std::unordered_set<std::string_view> slow = { "getby", "gb", "setby", "sb", "delby", "db", "count", "keys", "flush", "f", "save", "restore", "user", "script" };
         const std::string name = toLowerStr(firstWord(command));
         if (name == "multi") {
-            return this->waitsForDisk(); // it syncs its record itself
+            return this->waitsForDisk() || (this->scripted() && std::ranges::any_of(splitTransaction(command), [this](std::string_view c) { return this->firesSlowTrigger(c); })); // with fsyncOnWrite, it syncs its record itself
         }
         if (name != "call") {
-            return slow.contains(name);
+            return slow.contains(name) || (this->scripted() && this->firesSlowTrigger(command));
         }
         command.remove_prefix(name.size());
         std::shared_lock<std::shared_mutex> lock(this->quickCallsMtx);
         return !this->quickCalls.contains(firstWord(command)); // the change of thread would slow down the quick ones
+    }
+
+    bool ZestDB::firesSlowTrigger(std::string_view command) const {
+        using enum TriggerEvent;
+        static const std::unordered_map<std::string_view, TriggerEvent> writes = {
+            { "set", Set },  { "s", Set },    { "setex", Set }, { "setexat", Set }, { "setnx", Set }, { "cas", Set },   { "getset", Set }, { "incr", Set },
+            { "decr", Set }, { "jset", Set }, { "jdel", Set },  { "del", Del },     { "d", Del },     { "delif", Del }, { "getdel", Del },
+        };
+        const std::string_view name = firstWord(command);
+        const auto write = writes.find(toLowerStr(name));
+        command.remove_prefix(name.size());
+        return write != writes.end() && this->scriptEngine->maySlowDown(write->second, firstWord(command));
     }
 
     uint64_t ZestDB::commandCost(std::string_view command) {
@@ -1373,7 +1385,7 @@ namespace Zest {
             const std::string name(words[1]);
             const auto start = std::chrono::steady_clock::now();
             result = this->call(name, args);
-            const bool quick = std::chrono::steady_clock::now() - start < QUICK_CALL;
+            const bool quick = std::chrono::steady_clock::now() - start < ScriptEngine::QUICK_RUN;
             std::shared_lock<std::shared_mutex> known(this->quickCallsMtx);
             if (result.code != ResultType::Code::FunctionNotFound && quick != this->quickCalls.contains(name)) {
                 known.unlock();

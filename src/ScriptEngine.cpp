@@ -427,6 +427,11 @@ namespace Zest {
         return this->anyTrigger.load(std::memory_order_relaxed);
     }
 
+    bool ScriptEngine::maySlowDown(TriggerEvent event, std::string_view key) const {
+        std::shared_lock<std::shared_mutex> lock(this->registryMtx);
+        return std::ranges::any_of(this->registry.triggers, [&](const Trigger& t) { return !t.quick && t.event == event && t.rule.matches(key); });
+    }
+
     /// Calls `fn` with `args`, which are copied into Lua inside the protected call: too many or too large, they fail the call.
     /// sol2 would copy them before it, where a Lua error ends the server.
     static sol::protected_function_result callWith(const sol::protected_function& fn, const std::vector<std::string_view>& args) {
@@ -457,7 +462,7 @@ namespace Zest {
             return { ResultType::Code::Success };
         }
         LuaContext& ctx = *this->stateForThisThread().ctx;
-        const std::vector<std::string> matching = this->matchingTriggers(TriggerPhase::Before, event, key);
+        const auto matching = this->matchingTriggers(TriggerPhase::Before, event, key);
         if (matching.empty()) {
             return { ResultType::Code::Success };
         }
@@ -467,19 +472,22 @@ namespace Zest {
         if (!scope.ok) {
             return { ResultType::Code::ScriptLimitExceeded, std::format("{}: scripts nested more than {} levels", LIMIT_MARK, MAX_DEPTH) };
         }
-        for (const std::string& name : matching) {
+        for (const auto& [name, quick] : matching) {
             auto it = ctx.triggers.find(name);
             if (it == ctx.triggers.end()) {
                 return { ResultType::Code::ScriptError, std::format("trigger {} is not loaded", name) };
             }
+            const auto start = std::chrono::steady_clock::now();
             if (event == TriggerEvent::Del) {
                 sol::protected_function_result result = callWith(it->second, { key });
+                this->recordRun(name, quick, start);
                 if (!result.valid()) {
                     return failure(result, ResultType::Code::TriggerRejected, name);
                 }
                 continue;
             }
             sol::protected_function_result result = callWith(it->second, { key, value });
+            this->recordRun(name, quick, start);
             if (!result.valid()) {
                 return failure(result, ResultType::Code::TriggerRejected, name);
             }
@@ -496,7 +504,7 @@ namespace Zest {
             return { ResultType::Code::Success };
         }
         LuaContext& ctx = *this->stateForThisThread().ctx;
-        const std::vector<std::string> matching = this->matchingTriggers(TriggerPhase::After, event, key);
+        const auto matching = this->matchingTriggers(TriggerPhase::After, event, key);
         if (matching.empty()) {
             return { ResultType::Code::Success };
         }
@@ -506,12 +514,14 @@ namespace Zest {
         if (!scope.ok) {
             return { ResultType::Code::ScriptLimitExceeded, std::format("{}: scripts nested more than {} levels", LIMIT_MARK, MAX_DEPTH) };
         }
-        for (const std::string& name : matching) {
+        for (const auto& [name, quick] : matching) {
             auto it = ctx.triggers.find(name);
             if (it == ctx.triggers.end()) {
                 return { ResultType::Code::ScriptError, std::format("trigger {} is not loaded", name) };
             }
+            const auto start = std::chrono::steady_clock::now();
             sol::protected_function_result result = event == TriggerEvent::Set ? callWith(it->second, { key, value }) : callWith(it->second, { key });
+            this->recordRun(name, quick, start);
             if (!result.valid()) {
                 return failure(result, ResultType::Code::ScriptError, name);
             }
@@ -998,15 +1008,27 @@ namespace Zest {
         });
     }
 
-    std::vector<std::string> ScriptEngine::matchingTriggers(TriggerPhase phase, TriggerEvent event, std::string_view key) const {
+    std::vector<std::pair<std::string, bool>> ScriptEngine::matchingTriggers(TriggerPhase phase, TriggerEvent event, std::string_view key) const {
         std::shared_lock<std::shared_mutex> lock(this->registryMtx);
-        std::vector<std::string> matching;
+        std::vector<std::pair<std::string, bool>> matching;
         for (const Trigger& t : this->registry.triggers) {
             if (t.phase == phase && t.event == event && t.rule.matches(key)) {
-                matching.push_back(t.name);
+                matching.emplace_back(t.name, t.quick);
             }
         }
         return matching;
+    }
+
+    void ScriptEngine::recordRun(const std::string& name, bool known, std::chrono::steady_clock::time_point start) {
+        const bool quick = std::chrono::steady_clock::now() - start < QUICK_RUN;
+        if (quick == known) {
+            return;
+        }
+        std::unique_lock<std::shared_mutex> lock(this->registryMtx);
+        const auto trigger = std::ranges::find(this->registry.triggers, name, &Trigger::name);
+        if (trigger != this->registry.triggers.end()) {
+            trigger->quick = quick;
+        }
     }
 
     bool ScriptEngine::isValidName(std::string_view name) {

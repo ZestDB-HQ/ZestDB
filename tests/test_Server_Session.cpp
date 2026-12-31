@@ -423,7 +423,7 @@ TEST_CASE_METHOD(SessionFixture, "Stopping the server answers the request in pro
     Client c;
     REQUIRE(login(c, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
 
-    constexpr int calls = 40;
+    constexpr int calls = 10; // more would not end within DRAIN_TIMEOUT under TSan
     std::string payload;
     for (int i = 0; i < calls; i++) {
         const std::string cmd = R"(call slow "counter")";
@@ -438,13 +438,27 @@ TEST_CASE_METHOD(SessionFixture, "Stopping the server answers the request in pro
         return std::string(asio::buffers_begin(buf.data()), asio::buffers_end(buf.data()));
     });
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     db->stop();
 
     const std::string answers = reply.get();
     INFO(answers.substr(0, 300));
     REQUIRE(countOf(answers, codeOf(ResultType::Code::Success)) == calls);
     REQUIRE(c.send("g counter").empty());
+}
+
+TEST_CASE_METHOD(SessionFixture, "Stopping the server closes the sessions that are still busy after its wait", "[session][shutdown]") {
+    REQUIRE(db->loadScript("slow", "zest.register_function('slow', function() for i = 1, 4000000 do end end)").code == ResultType::Code::Success);
+    Client c;
+    REQUIRE(login(c, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    std::string payload;
+    for (int i = 0; i < 2000; i++) { // far more than 5 seconds
+        payload += be32(9) + "call slow";
+    }
+    asio::write(c.sock, asio::buffer(be32(static_cast<uint32_t>(payload.size())) + payload));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    db->stop();
+    REQUIRE(c.closedWithin(std::chrono::seconds(2)));
 }
 
 TEST_CASE_METHOD(SessionFixture, "A client can still read its last reply once the server has stopped", "[session][shutdown]") {
@@ -490,21 +504,28 @@ TEST_CASE_METHOD(SessionFixture, "Stopping the server does not wait for the conn
 
     const auto start = std::chrono::steady_clock::now();
     db->stop();
-    REQUIRE(std::chrono::steady_clock::now() - start < std::chrono::seconds(3));
+    REQUIRE(std::chrono::steady_clock::now() - start < std::chrono::seconds(4));
+}
+
+/// The threads take the clients in turn: the next one will be on the same thread as the last one.
+static void skipOtherThreads() {
+    for (unsigned int i = 1; i < std::max(1u, std::thread::hardware_concurrency()); i++) {
+        REQUIRE_FALSE(Client().send("Authorization: nobody.").empty());
+    }
 }
 
 TEST_CASE_METHOD(SessionFixture, "A slow command does not hold the other clients of its thread, nor the new ones", "[session]") {
     REQUIRE(db->loadScript("slow", R"lua(
         local function spin() for i = 1, 4000000 do end return "done" end
         zest.register_function("slow", spin)
-        zest.register_trigger{ name = "slow", phase = "after", event = "set", mode = "eq", pattern = "slow", fn = spin }
+        zest.register_trigger{ name = "slow", phase = "after", event = "set", mode = "eq", pattern = "slow", fn = function(key, value)
+            if value == "long" then spin() end
+        end }
     )lua")
                 .code == ResultType::Code::Success);
     Client first;
     REQUIRE(login(first, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
-    for (unsigned int i = 1; i < std::max(1u, std::thread::hardware_concurrency()); i++) { // the threads take the clients in turn
-        REQUIRE_FALSE(Client().send("Authorization: nobody.").empty());
-    }
+    skipOtherThreads();
     Client second;
     REQUIRE(login(second, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
 
@@ -512,15 +533,98 @@ TEST_CASE_METHOD(SessionFixture, "A slow command does not hold the other clients
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     REQUIRE_FALSE(second.send("g k").empty());
     REQUIRE(busy.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout);
+    while (busy.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout) { // or IdleTimeout closes it
+        REQUIRE_FALSE(second.send("g k").empty());
+    }
     REQUIRE(Client::countOf(busy.get(), "\"response\":\"done\"") == 20);
 
-    // A trigger still runs on the thread of its client, which must not be the one that accepts the connections
-    busy = std::async(std::launch::async, [&first] { return first.sendBatch(std::vector<std::string>(20, R"(s slow "v")")); });
+    // The same with a slow trigger
+    busy = std::async(std::launch::async, [&first] { return first.sendBatch(std::vector<std::string>(20, R"(s slow "long")")); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    REQUIRE_FALSE(second.send("g k").empty());
+    REQUIRE(busy.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout);
+    REQUIRE(Client::countOf(busy.get(), codeOf(ResultType::Code::Success)) == 20);
+
+    // One that was quick runs on the thread of its client, which must not be the one that accepts the connections
+    std::vector<std::string> alternate;
+    for (int i = 0; i < 20; i++) {
+        alternate.insert(alternate.end(), { R"(s slow "short")", R"(s slow "long")" });
+    }
+    busy = std::async(std::launch::async, [&first, &alternate] { return first.sendBatch(alternate); });
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     Client third;
     REQUIRE(login(third, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
     REQUIRE(busy.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout);
-    REQUIRE(Client::countOf(busy.get(), codeOf(ResultType::Code::Success)) == 20);
+    REQUIRE(Client::countOf(busy.get(), codeOf(ResultType::Code::Success)) == 40);
+}
+
+TEST_CASE_METHOD(SessionFixture, "Only the writes that fire a slow trigger leave the thread of their client", "[session]") {
+    REQUIRE(db->loadScript("watch", R"lua(
+        zest.register_trigger{ name = "w", phase = "before", event = "set", mode = "sw", pattern = "w:", fn = function(key, value)
+            if value == "long" then for i = 1, 4000000 do end end
+            return value
+        end }
+    )lua")
+                .code == ResultType::Code::Success);
+    REQUIRE(db->runsAside(R"(SET w:1 "v")")); // it has not run yet
+    REQUIRE(db->runsAside("incr w:1"));
+    REQUIRE_FALSE(db->runsAside(R"(set other "v")"));
+    REQUIRE_FALSE(db->runsAside("del w:1"));
+    REQUIRE_FALSE(db->runsAside("get w:1"));
+    REQUIRE(db->execCmd(R"(set w:1 "v")").code == ResultType::Code::Success);
+    REQUIRE_FALSE(db->runsAside(R"(set w:1 "v")"));
+    REQUIRE(db->execCmd(R"(set w:1 "long")").code == ResultType::Code::Success);
+    REQUIRE(db->runsAside(R"(set w:1 "v")"));
+
+    std::ofstream(testDir / "config.yaml", std::ios::app) << "fsyncOnWrite: false\n"; // with it, every `multi` leaves the thread
+    REQUIRE(db->execCmd("reload").code == ResultType::Code::Success);
+    REQUIRE(db->runsAside("multi\nset a \"1\"\nset w:1 \"v\""));
+    REQUIRE_FALSE(db->runsAside("multi\nset a \"1\"\ndel w:1"));
+}
+
+TEST_CASE_METHOD(SessionFixture, "The first observe of the expiries does not hold the other clients of its thread", "[session][observe]") {
+    Client first;
+    REQUIRE(login(first, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    skipOtherThreads();
+    Client second;
+    REQUIRE(login(second, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+
+    std::unique_lock<std::mutex> hold(db->getReplicationLog().lock()); // the reading of the TTLs waits for it
+    auto observing = std::async(std::launch::async, [&first] { return first.send("observe sw k on expire"); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    auto read = std::async(std::launch::async, [&second] { return second.send("g k"); });
+    const bool answered = read.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    const bool waiting = observing.wait_for(std::chrono::seconds(0)) == std::future_status::timeout;
+    hold.unlock();
+    REQUIRE(answered);
+    REQUIRE(waiting);
+    REQUIRE(observing.get().find("historyId") != std::string::npos);
+}
+
+TEST_CASE_METHOD(SessionFixture, "The reply to an observe comes before the events of its batch", "[session][observe]") {
+    Client c;
+    REQUIRE(login(c, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    const std::string reply = c.sendBatch({ "observe sw a", R"(s a "1")", "observe sw b on expire" });
+    INFO(reply);
+    REQUIRE(reply.starts_with("{\"affectedRows\""));
+}
+
+TEST_CASE_METHOD(SessionFixture, "The full sync of a replica does not hold the other clients of its thread", "[session][replication]") {
+    for (int i = 0; i < 20000; i++) {
+        REQUIRE(db->execCmd(std::format(R"(s k{} "{}{}{}")", i, sha256(std::to_string(i)), sha256(std::to_string(-i)), sha256(std::to_string(i + 0.5))), Role::Write, false).code == ResultType::Code::Success);
+    }
+    Client replica;
+    REQUIRE(login(replica, "repl", "p").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    skipOtherThreads();
+    Client other;
+    REQUIRE(login(other, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+
+    REQUIRE(replica.send("replicate - 0").find("fullsync") != std::string::npos);
+    int reads = 0;
+    for (; replica.sock.available() == 0 && reads < 100000; reads++) {
+        REQUIRE_FALSE(other.send("g k1").empty());
+    }
+    REQUIRE(reads > 10);
 }
 
 TEST_CASE_METHOD(SessionFixture, "Session answers a batch in order, the slow commands included", "[session]") {

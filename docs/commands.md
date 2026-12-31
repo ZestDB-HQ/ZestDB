@@ -231,7 +231,7 @@ observe sw sensor: from 5f0c...e1 1043    # also the changes made since number 1
 - Without `from`, only the changes made after the reply are sent.
 - It works on a replica too, with the writes it receives from its primary.
 - The first `observe` makes the server keep its last `historySize` writes in memory, until it restarts. From then on, `setby` and `delby` are logged key by key, which makes them slower on many keys.
-- The first `on expire` reads the TTL of every key, about 1.5 seconds for a million keys that have one, during which the other connections of the same thread wait. The dates then stay in memory, about 200 bytes per key with a TTL, until the server restarts or a `restore`.
+- The first `on expire` reads the TTL of every key, about 1.5 seconds for a million keys that have one. The other connections go on meanwhile. The dates then stay in memory, about 200 bytes per key with a TTL, until the server restarts or a `restore`.
 
 ### Resuming after a disconnection
 

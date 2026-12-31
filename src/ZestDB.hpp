@@ -225,6 +225,8 @@ namespace Zest {
         bool waitsForDisk();
         /// True if `command` can take long: a Session runs it on another thread than its IO thread, which serves other clients.
         bool runsAside(std::string_view command);
+        /// True if `command`, alone or in a `multi`, writes a key whose triggers may be slow.
+        bool firesSlowTrigger(std::string_view command) const;
         /// True if `token` is valid for `username`.
         bool validateToken(const std::string& username, const std::string& token);
         /// The role of `username` if `token` is valid (compared in constant time), nullopt otherwise. The first login of a user
@@ -521,9 +523,8 @@ namespace Zest {
 
         static thread_local bool unsyncedWrites; // see takeUnsyncedWrites()
 
-        static constexpr std::chrono::milliseconds QUICK_CALL{ 5 };
         std::shared_mutex quickCallsMtx;
-        std::set<std::string, std::less<>> quickCalls; // the functions whose last `call` took less than QUICK_CALL
+        std::set<std::string, std::less<>> quickCalls; // the functions whose last `call` took less than ScriptEngine::QUICK_RUN
 
         std::mutex authFailuresMtx;
         std::map<std::pair<std::string, std::string>, std::pair<unsigned int, std::chrono::steady_clock::time_point>> authFailures; // (user, address) -> failures, locked until

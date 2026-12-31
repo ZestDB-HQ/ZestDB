@@ -569,8 +569,6 @@ namespace Zest {
             std::lock_guard<std::mutex> logLock(this->replicationLog->lock());
             this->followsExpiries = true;
         }
-        // shortcut: read on the caller's IO thread, which stalls its other sessions meanwhile (about 1.5 s for a million keys with
-        // a date); move it to a worker if large databases make that noticeable
         for (const auto& shard : this->shardManager->getShards()) {
             shard->forEachExpiry([this](const std::string& key, uint64_t expiresAt) {
                 std::lock_guard<std::mutex> logLock(this->replicationLog->lock());

@@ -35,7 +35,7 @@ ZestDB follows a layered design where each layer is independently testable:
 - Main thread: runs the HTTP stats server, which has its own worker threads.
 - Console thread: reads the commands typed in the interactive REPL.
 - Asio IO threads (one `io_context` per CPU core): each TCP/SSL session stays on one thread, which reads its requests, runs its quick commands and sends its replies. One more thread only accepts the connections.
-- Slow command threads (one per CPU core): they run `getby`, `setby`, `delby`, `count`, `keys`, `flush`, `save`, `restore`, `user`, `script`, the `call` of a function whose last run took 5 ms or more (or that has not run yet), and `multi` with `fsyncOnWrite`. The other sessions of the IO thread go on meanwhile, while the rest of the batch waits for its turn. A slow trigger still holds the IO thread of the client whose write fires it.
+- Slow command threads (one per CPU core): they run `getby`, `setby`, `delby`, `count`, `keys`, `flush`, `save`, `restore`, `user`, `script`, the `call` of a function whose last run took 5 ms or more (or that has not run yet), the writes to a key watched by such a trigger, and `multi` with `fsyncOnWrite`. They also read the TTLs for an `observe … on expire`, and archive the database for a new replica. The other sessions of the IO thread go on meanwhile, while the rest of the batch waits for its turn. A function or a trigger that was quick and becomes slow still holds the IO thread once.
 - WAL sync threads (one per CPU core), with `fsyncOnWrite`: they sync the WALs at the end of a request that writes, so that the IO threads never wait for the disk.
 - Per-shard compactor threads: index and segment compaction.
 - Global flush thread: periodic disk synchronization.

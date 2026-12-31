@@ -123,7 +123,7 @@ namespace Zest {
         /// Closes the session if it is the link of a replica or an observer. Must run on the session's executor.
         void closeIfStream();
 
-        /// Closes the connection at once, whatever it is doing. Must run on the session's executor.
+        /// Closes the connection at once, whatever it is doing. Must run on the session's executor, or once no thread runs it.
         void kill() {
             this->close_stream();
         }
@@ -150,8 +150,10 @@ namespace Zest {
         /// Runs the commands left in `batch_`, syncs the WAL once, then calls finish_batch(). Stops at a slow command, and goes on
         /// once it has run on another thread.
         void run_batch();
+        /// True if `command` is an `observe … on expire` that the user may run: reading the TTL of every key takes long the first time.
+        bool observes_expiries(const std::string& command) const;
         /// Runs `work` in `pool`, then `next` on the IO thread. Closes the session without acknowledging the batch if `work`
-        /// returns false: its writes could not be synced.
+        /// throws, or returns false: its writes could not be synced.
         void run_aside(ThreadPool& pool, std::function<bool()> work, std::function<void()> next);
         /// Sends the replies of the batch, then reads the next request.
         void finish_batch();
@@ -180,9 +182,10 @@ namespace Zest {
         /// Turns the session into the sender of a replica: from `fromSeq` on, every write of the replication log is
         /// sent to it, and a heartbeat when there is none.
         void start_stream(uint64_t fromSeq);
-        /// Full sync: archives the database, sends the header item `<seq> snapshot <bytes>` and the archive's bytes, then
-        /// streams from `<seq>`.
+        /// Full sync: archives the database on another thread, then calls send_snapshot().
         void start_fullsync();
+        /// Sends the header item `<seq> snapshot <bytes>` and the archive's bytes, then streams from `<seq>`.
+        void send_snapshot();
         /// Sends the next chunk of the snapshot, or starts the stream once it is all sent.
         void send_snapshot_chunk();
         /// Sends the events after the cursor, MAX_EVENTS_PER_FRAME at most, unless a write is in progress (its end
@@ -278,7 +281,7 @@ namespace Zest {
         } batch_;
 
         Aside& pools_;
-        bool aside_ = false; // the batch goes on in another thread
+        bool aside_ = false; // the batch, or the archive of a full sync, goes on in another thread
 
         std::deque<std::string> write_queue_;
         size_t unsent_ = 0;              // bytes of write_queue_

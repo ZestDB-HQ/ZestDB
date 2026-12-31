@@ -239,13 +239,18 @@ namespace Zest {
     template <typename Visitor>
     void IndexManager::forEachMatching(const ValidationRule& rule, Visitor&& visit) const {
         const uint64_t now = nowMs();
-        this->memoryTree.scan(rule.from, [&](std::string_view key, const Location& loc) {
-            if (rule.isPast(key)) {
+        const auto visitLive = [&](std::string_view key, const Location& loc) {
+            if (rule.reverse ? key < rule.from : rule.isPast(key)) {
                 return false;
             }
             const bool expired = loc.expiresAt != 0 && loc.expiresAt <= now;
             return expired || (rule.func && !rule.func(key)) || visit(key, loc);
-        });
+        };
+        if (rule.reverse) {
+            this->memoryTree.scanBack(rule.to, visitLive);
+        } else {
+            this->memoryTree.scan(rule.from, visitLive);
+        }
     }
 
     IndexEntry IndexManager::search(const std::string& key) {

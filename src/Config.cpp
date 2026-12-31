@@ -23,6 +23,7 @@
 
 #include "File.hpp"
 #include "IndexManager.hpp"
+#include "JsonPointer.hpp"
 #include "Logger.hpp"
 #include "ZestDB.hpp"
 #include "lib/json.hpp"
@@ -387,6 +388,22 @@ namespace Zest {
                 } catch (const std::regex_error& e) {
                     ZestLog(LogLevel::Critical, "Invalid NetworkValidation regex: " + std::string(e.what()));
                     throw std::runtime_error("Invalid NetworkValidation regex");
+                }
+            }
+
+            if (node.contains("JsonIndexes") && !node["JsonIndexes"].is_null()) {
+                for (auto& entry : node["JsonIndexes"]) {
+                    warnUnknown(entry, "JsonIndexes", { "prefix", "pointer" });
+                    const JsonIndexSettings def{ getOr<std::string>(entry, "prefix", ""), getOr<std::string>(entry, "pointer", "") };
+                    if (def.prefix.empty() || def.prefix.find_first_of(" \t\r\n") != std::string::npos) {
+                        throw std::runtime_error("JsonIndexes: prefix must be a non-empty string without spaces");
+                    }
+                    if (def.pointer.empty() || !parseJsonPointer(def.pointer)) {
+                        throw std::runtime_error(std::format("JsonIndexes: '{}' is not a JSON Pointer to a field, such as /city", def.pointer));
+                    }
+                    if (std::ranges::find(result.JsonIndexes, def) == result.JsonIndexes.end()) {
+                        result.JsonIndexes.push_back(def);
+                    }
                 }
             }
 
@@ -830,6 +847,10 @@ namespace Zest {
         j["MaxConnections"] = this->settings.MaxConnections;
         j["AuthTimeout"] = this->settings.AuthTimeout;
         j["IdleTimeout"] = this->settings.IdleTimeout;
+        j["JsonIndexes"] = json::array();
+        for (const JsonIndexSettings& index : this->settings.JsonIndexes) {
+            j["JsonIndexes"].push_back({ { "prefix", index.prefix }, { "pointer", index.pointer } });
+        }
         return j.dump(-1, ' ', false, json::error_handler_t::replace);
     }
 

@@ -47,8 +47,10 @@ namespace Zest {
         const bool looksLikeJson = !resp.response.empty() && (resp.response.front() == '[' || resp.response.front() == '{');
         if (looksLikeJson && json::accept(resp.response)) {
             out += resp.response;
-        } else {
+        } else if (resp.code != ResultType::Code::Success && resp.code != ResultType::Code::WalWriteFailed) { // a message
             appendJsonString(out, resp.response);
+        } else if (!appendIfUtf8(out, resp.response)) {
+            out += '"' + toBase64(resp.response) + "\",\"encoding\":\"base64\"";
         }
         out += '}';
         return out;
@@ -394,31 +396,35 @@ namespace Zest {
     }
 
     ResultType ZestDB::jset(const std::string& key, std::string_view pointer, const std::string* value) {
-        const auto path = parseJsonPointer(pointer);
-        if (!path || (!value && path->empty())) {
-            return { ResultType::Code::InvalidPointer };
-        }
-        // The parser accepts a BOM, but only at the start of a document
-        if (value && (value->starts_with("\xEF\xBB\xBF") || !json::accept(*value))) {
-            return { ResultType::Code::JsonOnly };
-        }
-        if (const ResultType::Code code = this->checkKey(key); code != ResultType::Code::Success) {
+        TransactionOp op{ .kind = value ? TransactionOp::Kind::JsonSet : TransactionOp::Kind::JsonDel, .key = key, .part = value ? *value : "" };
+        const ResultType::Code valid = setPointer(op, pointer);
+        return valid == ResultType::Code::Success ? this->changeJson(std::move(op)) : ResultType{ valid };
+    }
+
+    ResultType ZestDB::jincr(const std::string& key, std::string_view pointer, int64_t delta) {
+        TransactionOp op{ .kind = TransactionOp::Kind::JsonIncr, .key = key, .delta = delta };
+        const ResultType::Code valid = setPointer(op, pointer);
+        return valid == ResultType::Code::Success ? this->changeJson(std::move(op)) : ResultType{ valid };
+    }
+
+    ResultType ZestDB::changeJson(TransactionOp op) {
+        if (const ResultType::Code code = this->checkKey(op.key); code != ResultType::Code::Success) {
             return { code };
         }
         while (true) {
             IndexEntry readAt{ "", INVALID_OFFSET, INVALID_SEGMENT_ID, 0, false };
-            ResultType stored = this->shardManager->peek(key, &readAt);
+            ResultType stored = this->shardManager->peek(op.key, &readAt);
             if (stored.code != ResultType::Code::Success) {
                 return stored;
             }
-            if (!json::accept(stored.response)) {
-                return { ResultType::Code::NotJson };
+            ResultType edited = editJson(stored.response, op);
+            if (edited.code != ResultType::Code::Success) {
+                return edited;
             }
-            std::optional<std::string> updated = value ? jsonSet(stored.response, *path, *value) : jsonRemove(stored.response, *path);
-            if (!updated) {
-                return { ResultType::Code::PathNotFound };
+            ResultType result = this->cas(op.key, stored.response, std::move(op.value), &readAt);
+            if (result.code == ResultType::Code::Success && op.kind == TransactionOp::Kind::JsonIncr) {
+                result.response = op.part;
             }
-            ResultType result = this->cas(key, stored.response, std::move(*updated), &readAt);
             if (result.code != ResultType::Code::ValueMismatch) {
                 return result;
             }
@@ -436,10 +442,6 @@ namespace Zest {
             return { code };
         }
 
-        if (value.empty()) {
-            return { ResultType::Code::EmptyValue };
-        }
-
         if (enforce && !this->validateValue(value)) {
             return { ResultType::Code::InvalidValue };
         }
@@ -455,34 +457,6 @@ namespace Zest {
         }
 
         return { ResultType::Code::Success };
-    }
-
-    /// Adds `value` to `out` between double quotes, with `"` and `\` escaped: the form a command (and so a WAL record) expects.
-    static void appendQuoted(std::string& out, std::string_view value) {
-        out += '"';
-        size_t pos = 0;
-        for (size_t next = value.find_first_of("\"\\"); next != std::string_view::npos; next = value.find_first_of("\"\\", next + 1)) {
-            out += value.substr(pos, next - pos);
-            out += '\\';
-            pos = next;
-        }
-        out += value.substr(pos);
-        out += '"';
-    }
-
-    /// The WAL record of a write: `s key "value"`, or `setexat key <ms> "value"` when it has an expiry date.
-    static std::string setCommand(const std::string& key, const std::string& value, uint64_t expiresAt) {
-        std::string out;
-        out.reserve(key.size() + value.size() + 40);
-        out += expiresAt != 0 ? "setexat " : "s ";
-        out += key;
-        out += ' ';
-        if (expiresAt != 0) {
-            out += std::to_string(expiresAt);
-            out += ' ';
-        }
-        appendQuoted(out, value);
-        return out;
     }
 
     bool ZestDB::scripted() const {
@@ -753,7 +727,7 @@ namespace Zest {
         return this->afterWrite(TriggerEvent::Set, key, value, result);
     }
 
-    ResultType ZestDB::setTTL(const std::string& key, uint64_t expiresAt) {
+    ResultType ZestDB::setTTL(const std::string& key, uint64_t expiresAt, bool returnValue) {
         const bool enforce = !this->unchecked();
 
         if (enforce && this->settings.readOnly) {
@@ -765,8 +739,8 @@ namespace Zest {
         }
 
         std::unique_lock<std::mutex> order = this->shardManager->lockWrites(key);
-        ResultType result = this->shardManager->setTTL(key, expiresAt);
-        return this->logWrite(key, expiresAt != 0 ? std::format("expireat {} {}", key, expiresAt) : std::format("persist {}", key), result);
+        ResultType result = this->shardManager->setTTL(key, expiresAt, returnValue);
+        return this->logWrite(key, ttlCommand(key, expiresAt), result);
     }
 
     ResultType ZestDB::getTTL(const std::string& key) {
@@ -823,9 +797,6 @@ namespace Zest {
     }
 
     ResultType ZestDB::transact(std::vector<TransactionOp>& ops, std::vector<ResultType>& results) {
-        using Kind = TransactionOp::Kind;
-        const auto isSet = [](const TransactionOp& op) { return op.kind == Kind::Set || op.kind == Kind::GetSet; };
-        const auto isDel = [](const TransactionOp& op) { return op.kind == Kind::Del || op.kind == Kind::GetDel; };
         const auto stoppedAt = [&results](size_t i, const ResultType& cause) -> ResultType {
             results.assign(i, { ResultType::Code::Success });
             results.push_back(cause);
@@ -836,9 +807,11 @@ namespace Zest {
         for (size_t i = 0; i < ops.size(); i++) {
             const TransactionOp& op = ops[i];
             ResultType check = { ResultType::Code::Success };
-            if (isSet(op)) {
+            if (op.kind == TransactionOp::Kind::Incr) {
+                check = this->checkWrite(op.key, "0");
+            } else if (op.writesValue() && !op.editsJson()) {
                 check = this->checkWrite(op.key, op.value);
-            } else if (isDel(op)) {
+            } else if (op.editsJson() || op.changesTTL() || op.deletes()) {
                 check = this->checkDel(op.key);
             } else {
                 check.code = this->checkKey(op.key);
@@ -850,12 +823,10 @@ namespace Zest {
         for (size_t i = 0; i < ops.size(); i++) {
             TransactionOp& op = ops[i];
             ResultType before = { ResultType::Code::Success };
-            if (isSet(op)) {
+            if (op.writesValue() && op.kind != TransactionOp::Kind::Incr && !op.editsJson()) {
                 before = this->beforeWrite(op.key, op.value);
-                op.record = setCommand(op.key, op.value, op.expiresAt);
-            } else if (isDel(op)) {
+            } else if (op.deletes()) {
                 before = this->beforeDel(op.key);
-                op.record = "d " + op.key;
             }
             if (before.code != ResultType::Code::Success) {
                 return stoppedAt(i, before);
@@ -870,8 +841,20 @@ namespace Zest {
             // could otherwise keep a part of the transaction without the record that completes it
             return this->replaying.load() || this->shardManager->syncWAL(key) ? ResultType::Code::Success : ResultType::Code::WalWriteFailed;
         };
-        results.clear();
-        const ResultType::Code code = this->shardManager->transact(ops, log, results);
+        const auto check = [this](const TransactionOp& op) { return this->checkWrite(op.key, op.value); };
+        ResultType::Code code = ResultType::Code::ValueMismatch;
+        while (code == ResultType::Code::ValueMismatch) { // the triggers have not seen the last version of a JSON document
+            for (size_t i = 0; i < ops.size(); i++) {
+                if (std::exchange(ops[i].isNew, false)) {
+                    ResultType before = this->beforeWrite(ops[i].key, ops[i].value);
+                    if (before.code != ResultType::Code::Success) {
+                        return stoppedAt(i, before);
+                    }
+                }
+            }
+            results.clear();
+            code = this->shardManager->transact(ops, log, results, check, this->scripted());
+        }
         if (code == ResultType::Code::WriteFailed) {
             results.clear();
         }
@@ -882,9 +865,10 @@ namespace Zest {
         long long affectedRows = 0;
         for (size_t i = 0; i < ops.size(); i++) {
             affectedRows += results[i].affectedRows;
-            if (isSet(ops[i])) {
+            if (ops[i].writesValue()) {
                 results[i] = this->afterWrite(TriggerEvent::Set, ops[i].key, ops[i].value, results[i]);
-            } else if (isDel(ops[i])) {
+            } else if (ops[i].deletes()) {
+                ops[i].value = results[i].response; // the only copy left, for take(): the error of a trigger replaces the response
                 results[i] = this->afterWrite(TriggerEvent::Del, ops[i].key, "", results[i]);
             }
         }
@@ -905,6 +889,62 @@ namespace Zest {
     ResultType ZestDB::getBy(ValidationRule& valid) {
         valid.restrictTo(ScriptEngine::callerPrefix());
         return withinTime(valid, [&] { return this->shardManager->getBy(valid); });
+    }
+
+    ResultType ZestDB::findJson(std::string_view prefix, std::string_view pointer, std::string_view value, ValidationRule rule) {
+        const auto& indexes = this->settings.JsonIndexes;
+        const auto index = std::ranges::find_if(indexes, [&](const JsonIndexSettings& def) { return def.prefix == prefix && def.pointer == pointer; });
+        if (index == indexes.end()) {
+            return { ResultType::Code::IndexNotFound };
+        }
+        const std::optional<std::string> wanted = JsonIndex::normalize(value);
+        if (!wanted) {
+            return { ResultType::Code::JsonOnly };
+        }
+        rule.restrictTo(ScriptEngine::callerPrefix());
+        return this->shardManager->findJson(*index, *wanted, rule);
+    }
+
+    ResultType ZestDB::take(ValidationRule rule) {
+        if (this->settings.readOnly) {
+            return { ResultType::Code::ReadOnly };
+        }
+        rule.restrictTo(ScriptEngine::callerPrefix());
+        while (true) {
+            std::vector<TransactionOp> ops;
+            ResultType found = withinTime(rule, [&] {
+                for (std::string& key : this->shardManager->firstMatchingKeys(rule)) {
+                    ops.push_back({ .kind = TransactionOp::Kind::GetDel, .key = std::move(key) });
+                }
+                return ResultType{ ResultType::Code::Success, "[]" };
+            });
+            if (found.code != ResultType::Code::Success || ops.empty()) {
+                return found;
+            }
+            std::vector<ResultType> results;
+            ResultType reply = this->transact(ops, results);
+            if (reply.code == ResultType::Code::ReadFailed) {
+                return { reply.code, ops[results.size() - 1].key }; // this one blocks the others until it is deleted
+            }
+            if (reply.code != ResultType::Code::Success && reply.code != ResultType::Code::WalWriteFailed) {
+                return { reply.code, results.empty() ? "" : results.back().response };
+            }
+            reply.response = "[";
+            reply.affectedRows = 0;
+            for (size_t i = 0; i < ops.size(); i++) {
+                if (results[i].code == ResultType::Code::KeyNotFound) {
+                    continue; // another client took it
+                }
+                if (results[i].code != ResultType::Code::Success) {
+                    reply.code = results[i].code;
+                }
+                Shard::addRow(reply, ops[i].key, ops[i].value, rule);
+            }
+            if (reply.affectedRows > 0) {
+                reply.response += ']';
+                return reply;
+            }
+        }
     }
 
     /// Counts one row of setby / delby in `result`, which keeps the code of a row that did not reach the disk.
@@ -939,10 +979,6 @@ namespace Zest {
 
         if (enforce && this->settings.readOnly) {
             return { ResultType::Code::ReadOnly };
-        }
-
-        if (value.empty()) {
-            return { ResultType::Code::EmptyValue };
         }
 
         if (enforce && !this->validateValue(value)) {

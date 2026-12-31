@@ -559,21 +559,41 @@ TEST_CASE_METHOD(ScriptFixture, "zest.multi applies every command or none", "[sc
         end)
         local function fails(commands, message)
             local done, err = pcall(zest.multi, commands)
-            assert(not done and tostring(err):find(message, 1, true), tostring(err))
+            assert(not done and tostring(err):find(message, 1, true), message .. " expected, not " .. tostring(err))
             assert(not zest.exists("b"))
         end
+        zest.register_function("writes", function()
+            zest.set("n", "5")
+            zest.set("empty", "")
+            zest.set("doc", '{"n":1}')
+            local r = zest.multi({
+                { "incr", "n" }, { "incr", "n", -2 }, { "setnx", "lock", "me", 60 }, { "cas", "n", "4", "40" }, { "delif", "n", "40" },
+                { "jincr", "doc", "/n", 4 }, { "jset", "doc", "/a", "[]" }, { "jdel", "doc", "/a" }, { "getex", "doc", 60 },
+                { "persist", "lock" }, { "expire", "missing", 60 }, { "getex", "missing", 60 }, { "getdel", "empty" },
+            })
+            assert(r[1] == 6 and r[2] == 4 and r[3] == true and r[4] == true and r[5] == true and r[6] == 5)
+            assert(r[7] == true and r[8] == true and r[9] == '{"n":5}' and r[10] == true and r[11] == false and r[12] == nil and r[13] == "")
+            assert(zest.ttl("lock") == -1 and zest.ttl("doc") > 0 and not zest.exists("n"))
+            assert(zest.multi({ { "setnx", "lock", "you" } }) == nil and zest.multi({ { "cas", "lock", "you", "x" } }) == nil)
+            assert(zest.getex("lock", 60) == "me" and zest.ttl("lock") > 0 and zest.getex("missing", 60) == nil)
+            assert(zest.jincr("doc", "/n") == 6 and zest.jincr("doc", "/new", -3) == -3)
+        end)
         zest.register_function("errors", function()
+            zest.set("text", "x")
             fails({}, "a list of commands is expected")
             fails({ { "set", "b", "1" }, nil, { "set", "c", "1" } }, "without nil")
             fails({ { "set", "b", "1" }, "del b" }, "command 2: a table is expected")
-            fails({ { "set", "b", "1" }, { "incr", "n" } }, "command 2: unknown command 'incr'")
+            fails({ { "set", "b", "1" }, { "keys", "n" } }, "command 2: unknown command 'keys'")
             fails({ { "set", "b", 1 } }, "command 1: the value must be a string")
             fails({ { "check", "n", 100 } }, "command 1: the value must be a string")
             fails({ { "set" , "b" } }, "command 1: the value must be a string")
             fails({ { "del" } }, "command 1: the key must be a string")
             fails({ { "set", "b", "1", 1.5 } }, "the ttl must be a whole number")
             fails({ { "set", "b", "1", 0 } }, "positive")
-            fails({ { "set", "b", "1" }, { "set", "c", "" } }, "code 203: command 2 of zest.multi")
+            fails({ { "set", "b", "1" }, { "set", ("c"):rep(300), "1" } }, "code 201: command 2 of zest.multi")
+            fails({ { "set", "b", "1" }, { "incr", "text" } }, "code 205: command 2 of zest.multi")
+            fails({ { "set", "b", "1" }, { "jset", "doc", "nope", "1" } }, "code 114: command 2 of zest.multi")
+            fails({ { "set", "b", "1" }, { "incr", "n", 1.5 } }, "command 2: the increment must be a whole number")
             fails({ { "set", "b", "1" }, { "set", "up:b", "bad" } }, "code 603: command 2 of zest.multi: ")
             -- The transaction is applied, as with zest.set
             local done, err = pcall(zest.multi, { { "set", "late", "1" } })
@@ -581,12 +601,34 @@ TEST_CASE_METHOD(ScriptFixture, "zest.multi applies every command or none", "[sc
         end)
     )lua")
                 .code == ResultType::Code::Success);
-    for (const char* name : { "ok", "conflict", "errors" }) {
+    for (const char* name : { "ok", "conflict", "writes", "errors" }) {
         const ResultType r = db->execCmd(std::format("call {}", name));
         INFO(name << ": " << r.response);
         REQUIRE(r.code == ResultType::Code::Success);
     }
     REQUIRE(load("early", R"lua(zest.multi({ { "set", "a", "1" } }))lua").code == ResultType::Code::ScriptError);
+}
+
+TEST_CASE_METHOD(ScriptFixture, "before triggers see the JSON documents and the conditional writes of a multi", "[scripts][triggers][multi]") {
+    REQUIRE(load("seen", R"lua(
+        zest.register_trigger{ name = "doc", phase = "before", event = "set", mode = "sw", pattern = "doc",
+            fn = function(key, value) if value:find("bad") then error("refused") end return (value:gsub("}$", ',"seen":true}')) end }
+        zest.register_trigger{ name = "keep", phase = "before", event = "del", mode = "eq", pattern = "keep",
+            fn = function() error("kept") end }
+    )lua")
+                .code == ResultType::Code::Success);
+    db->execCmd(R"(s n "1")");
+    db->execCmd(R"(s keep "1")");
+    REQUIRE(db->execCmd("multi\nset doc \"{\\\"n\\\":1}\"\njincr doc /n\nincr n").code == ResultType::Code::Success);
+    const auto doc = nlohmann::json::parse(db->get("doc").response);
+    REQUIRE(doc["n"] == 2);
+    REQUIRE(doc["seen"] == true);
+    REQUIRE(db->get("n").response == "2");
+    REQUIRE(db->execCmd("multi\nincr n\njset doc /a \"\\\"bad\\\"\"").code == ResultType::Code::TriggerRejected);
+    REQUIRE(db->execCmd("multi\nincr n\ndelif keep \"1\"").code == ResultType::Code::TriggerRejected);
+    REQUIRE(db->execCmd("take eq keep").code == ResultType::Code::TriggerRejected);
+    REQUIRE(db->get("n").response == "2");
+    REQUIRE(db->get("keep").response == "1");
 }
 
 TEST_CASE_METHOD(ScriptFixture, "the zest API maps to the database commands", "[scripts][call]") {

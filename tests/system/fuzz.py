@@ -40,6 +40,7 @@ SCRIPTS += [
         "error({})",
         "return string.format(a or '%q', 1/0, 2, 3)",
         "return zest.jset(a, b, '1')",
+        "local r = zest.multi({{'incr', a}, {'jincr', b, '/a'}, {'getex', b, 5}, {'cas', a, '1', ''}, {'jset', b, '/a', '2'}}) return r and #r",
     )
 ]
 SCRIPTS += [
@@ -67,7 +68,8 @@ def rule():
 
 def tail():
     number, key = pick(NUMBERS), pick(KEYS)
-    return pick(["", "", f" lim {number}", f" after {key}", f" lim {number} after {key}", " lim", " after", f" after {key} lim {number}"])
+    options = [f" lim {number}", f" after {key}", f" between {key} {pick(KEYS)}", " rev", " lim", " after", " between k"]
+    return "".join(rng.sample(options, k=pick([0, 0, 1, 2, 3])))
 
 
 def damaged(frame):
@@ -88,13 +90,15 @@ def command():
             f"{name} {key}",
             f"getset {key} {quote(value())}",
             f"{pick(['setex', 'setexat'])} {key} {number} {quote(value())}",
-            f"{pick(['expire', 'expireat', 'incr', 'decr'])} {key} {number}",
+            f"{pick(['expire', 'expireat', 'getex', 'incr', 'decr'])} {key} {number}",
             f"setnx {key} {quote(value())}{pick(['', ' ex', f' ex {number}'])}",
             f"{pick(['check', 'delif'])} {key} {pick([quote(value()), 'absent'])}",
             f"cas {key} {quote(value())} {quote(value())}",
             f"{pick(['jget', 'jdel'])} {key} {pointer}",
             f"jset {key} {pointer} {quote(value())}",
-            f"{pick(['getby', 'delby', 'count', 'keys'])} {rule()}{tail()}",
+            f"jincr {key} {pointer} {number}",
+            f"jfind {pick(['k', 'k', 'user:'])} {pick(['/a', '/a', pointer])} {quote(pick([pick(DOCUMENTS), '1', number]))}{tail()}",
+            f"{pick(['getby', 'delby', 'count', 'keys', 'take'])} {rule()}{tail()}",
             f"setby {rule()} {quote(value())}{tail()}",
             f"call f{rng.randrange(7)} {arguments_of_call}",
             f"script load {pick(['s1', 's2', 's3', '../x', 'é', ''])} {quote(pick(SCRIPTS))}",
@@ -114,6 +118,7 @@ def command():
 server = Server(
     args.zestdb, "fuzz", users=(("t", "admin"), ("reader", "read"), ("rep", "replica")), CompactingInterval=1, SegSize=20000,
     MaxValueSize=9000, IndexMemory=pick(["0", "3MB"]), CacheSize=pick([0, 5, 1000]), NetworkValidation="'.*'",
+    JsonIndexes="[{prefix: k, pointer: /a}, {prefix: 'user:', pointer: /a/b}]",
     env={"ASAN_OPTIONS": "detect_leaks=1:exitcode=77", "UBSAN_OPTIONS": "print_stacktrace=1"},
 ).start()  # fmt: skip
 codes, problems, recent, client = collections.Counter(), [], collections.deque(maxlen=30), None

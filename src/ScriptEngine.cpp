@@ -876,6 +876,27 @@ namespace Zest {
             return r.code == ResultType::Code::Success;
         });
 
+        zest.set_function("jincr", [this, requireRun](const std::string& key, const std::string& pointer, sol::optional<int64_t> delta) {
+            requireRun("jincr");
+            ResultType r = this->db.jincr(key, pointer, delta.value_or(1));
+            if (r.code != ResultType::Code::Success) {
+                fail(r);
+            }
+            return std::stoll(r.response);
+        });
+
+        zest.set_function("getex", [this, requireRun, expiryOf](sol::this_state ts, const std::string& key, int64_t seconds) {
+            requireRun("getex");
+            ResultType r = this->db.setTTL(key, expiryOf("getex", seconds), true);
+            if (r.code == ResultType::Code::KeyNotFound) {
+                return sol::make_object(ts, sol::lua_nil);
+            }
+            if (r.code != ResultType::Code::Success) {
+                fail(r);
+            }
+            return sol::make_object(ts, r.response);
+        });
+
         zest.set_function("getdel", [this, requireRun](sol::this_state ts, const std::string& key) {
             requireRun("getdel");
             ResultType r = this->db.del(key, nullptr, true);
@@ -900,7 +921,10 @@ namespace Zest {
         zest.set_function("multi", [this, requireRun, expiryOf](sol::this_state ts, const sol::table& commands) -> sol::object {
             requireRun("multi");
             using Kind = TransactionOp::Kind;
-            static const std::unordered_map<std::string, Kind> kinds = { { "check", Kind::Check }, { "set", Kind::Set }, { "getset", Kind::GetSet }, { "del", Kind::Del }, { "getdel", Kind::GetDel } };
+            static const std::unordered_map<std::string, Kind> kinds = {
+                { "check", Kind::Check },    { "set", Kind::Set },       { "getset", Kind::GetSet },  { "setnx", Kind::SetNx }, { "cas", Kind::Cas }, { "incr", Kind::Incr },     { "jset", Kind::JsonSet }, { "jdel", Kind::JsonDel },
+                { "jincr", Kind::JsonIncr }, { "expire", Kind::Expire }, { "persist", Kind::Expire }, { "getex", Kind::GetEx }, { "del", Kind::Del }, { "getdel", Kind::GetDel }, { "delif", Kind::DelIf },
+            };
             std::vector<TransactionOp> ops(commands.size());
             // With a nil in the list, the size of a Lua table may leave out the commands after it
             if (ops.empty() || static_cast<size_t>(std::distance(commands.begin(), commands.end())) != ops.size()) {
@@ -928,17 +952,63 @@ namespace Zest {
                 }
                 op.kind = kind->second;
                 op.key = text(2, "key");
-                if (op.kind == Kind::Check && sol::object(command[3]).get_type() == sol::type::lua_nil) {
-                    op.kind = Kind::CheckAbsent;
-                } else if (op.kind != Kind::Del && op.kind != Kind::GetDel) {
-                    op.value = text(3, "value");
-                }
-                if (op.kind == Kind::Set || op.kind == Kind::GetSet) {
-                    const sol::object ttl = command[4];
-                    if (ttl.get_type() != sol::type::lua_nil && !ttl.is<int64_t>()) {
-                        refuse("the ttl must be a whole number");
+                const auto isNil = [&command](int index) { return sol::object(command[index]).get_type() == sol::type::lua_nil; };
+                const auto number = [&](int index, const char* what) -> int64_t {
+                    const sol::object field = command[index];
+                    if (!field.is<int64_t>()) {
+                        refuse(std::format("the {} must be a whole number", what));
                     }
-                    op.expiresAt = expiryOf("multi", ttl.as<sol::optional<int64_t>>());
+                    return field.as<int64_t>();
+                };
+                switch (op.kind) {
+                case Kind::Check:
+                    if (isNil(3)) {
+                        op.kind = Kind::CheckAbsent;
+                    } else {
+                        op.expected = text(3, "value");
+                    }
+                    break;
+                case Kind::DelIf:
+                    op.expected = text(3, "value");
+                    break;
+                case Kind::Cas:
+                    op.expected = text(3, "expected value");
+                    op.value = text(4, "value");
+                    break;
+                case Kind::Set:
+                case Kind::GetSet:
+                case Kind::SetNx:
+                    op.value = text(3, "value");
+                    if (!isNil(4)) {
+                        op.expiresAt = expiryOf("multi", number(4, "ttl"));
+                    }
+                    break;
+                case Kind::Expire:
+                case Kind::GetEx:
+                    if (name != "persist") {
+                        op.expiresAt = expiryOf("multi", number(3, "ttl"));
+                    }
+                    break;
+                case Kind::JsonSet:
+                case Kind::JsonDel:
+                case Kind::JsonIncr:
+                    if (op.kind == Kind::JsonSet) {
+                        op.part = text(4, "value");
+                    }
+                    if (const ResultType::Code valid = setPointer(op, text(3, "pointer")); valid != ResultType::Code::Success) {
+                        fail({ valid, std::format("command {} of zest.multi", i + 1) });
+                    }
+                    if (op.kind == Kind::JsonIncr && !isNil(4)) {
+                        op.delta = number(4, "increment");
+                    }
+                    break;
+                case Kind::Incr:
+                    if (!isNil(3)) {
+                        op.delta = number(3, "increment");
+                    }
+                    break;
+                default:
+                    break;
                 }
             }
 
@@ -960,10 +1030,24 @@ namespace Zest {
                     }
                     fail(result);
                 }
-                if (ops[i].kind != Kind::GetSet && ops[i].kind != Kind::GetDel) {
+                switch (ops[i].kind) {
+                case Kind::GetSet:
+                    if (!result.response.empty()) {
+                        out[i + 1] = result.response;
+                    }
+                    break;
+                case Kind::GetDel:
+                case Kind::GetEx:
+                    if (!missing) {
+                        out[i + 1] = result.response;
+                    }
+                    break;
+                case Kind::Incr:
+                case Kind::JsonIncr:
+                    out[i + 1] = std::stoll(result.response);
+                    break;
+                default:
                     out[i + 1] = !missing;
-                } else if (!result.response.empty()) {
-                    out[i + 1] = result.response;
                 }
             }
             return out;

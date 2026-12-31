@@ -7,6 +7,7 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <openssl/evp.h>
 #include <regex>
 #include <sstream>
 #include <thread>
@@ -29,15 +30,51 @@ namespace Zest {
         std::mutex compactionTurnMtx;
     } // namespace
 
-    void appendJsonString(std::string& out, std::string_view text) {
+    bool appendIfUtf8(std::string& out, std::string_view text) {
         if (std::ranges::all_of(text, [](char c) { return c >= ' ' && c <= '~' && c != '"' && c != '\\'; })) {
             // Nothing to escape or to check: far cheaper than the library
             out += '"';
             out += text;
             out += '"';
-        } else {
+            return true;
+        }
+        try {
+            out += nlohmann::json(text).dump();
+            return true;
+        } catch (const nlohmann::json::type_error&) {
+            return false;
+        }
+    }
+
+    void appendJsonString(std::string& out, std::string_view text) {
+        if (!appendIfUtf8(out, text)) {
             out += nlohmann::json(text).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
         }
+    }
+
+    void appendJsonValue(std::string& out, std::string_view value) {
+        if (!appendIfUtf8(out, value)) {
+            out += "{\"base64\":\"" + toBase64(value) + "\"}";
+        }
+    }
+
+    std::string toBase64(std::string_view bytes) {
+        std::string out((bytes.size() + 2) / 3 * 4 + 1, '\0'); // with the null that OpenSSL adds
+        EVP_EncodeBlock(reinterpret_cast<unsigned char*>(out.data()), reinterpret_cast<const unsigned char*>(bytes.data()), static_cast<int>(bytes.size()));
+        out.pop_back();
+        return out;
+    }
+
+    ResultType addInteger(std::string_view text, int64_t delta) {
+        int64_t current = 0;
+        const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), current);
+        if (ec != std::errc() || end != text.data() + text.size()) {
+            return { ResultType::Code::NotAnInteger };
+        }
+        if ((delta > 0 && current > INT64_MAX - delta) || (delta < 0 && current < INT64_MIN - delta)) {
+            return { ResultType::Code::IntegerOverflow };
+        }
+        return { ResultType::Code::Success, std::to_string(current + delta), 1 };
     }
 
     Shard::Shard(Settings& baseSettings, int shardIdNum, bool cleanStop)
@@ -249,7 +286,62 @@ namespace Zest {
         if (used) {
             removeAllBut(*used);
         }
+        this->pruneJsonIndexes();
         this->compactionCount++;
+    }
+
+    void Shard::setJsonIndexes(const std::vector<JsonIndexSettings>& wanted) {
+        std::unique_lock<std::shared_mutex> lock(this->readMtx);
+        std::vector<JsonIndex> kept;
+        for (const JsonIndexSettings& def : wanted) {
+            const auto existing = std::ranges::find(this->jsonIndexes, def, &JsonIndex::definition);
+            if (existing != this->jsonIndexes.end()) {
+                kept.push_back(std::move(*existing));
+                continue;
+            }
+            JsonIndex& index = kept.emplace_back(def);
+            ValidationRule rule;
+            rule.restrictTo(def.prefix);
+            this->indexManager->forEachPage(
+                [&](const std::vector<IndexEntry>& page) {
+                    for (const IndexEntry& entry : page) {
+                        if (const std::optional<std::string> value = this->storageManager->read(entry)) {
+                            index.put(entry.key, *value);
+                        }
+                    }
+                    return true;
+                },
+                rule);
+        }
+        this->jsonIndexes = std::move(kept);
+    }
+
+    std::vector<std::string> Shard::findJson(const JsonIndexSettings& wanted, std::string_view value, const ValidationRule& rule) {
+        std::shared_lock<std::shared_mutex> lock(this->readMtx);
+        const auto index = std::ranges::find(this->jsonIndexes, wanted, &JsonIndex::definition);
+        return index != this->jsonIndexes.end() ? index->find(value, rule) : std::vector<std::string>();
+    }
+
+    void Shard::pruneJsonIndexes() {
+        const auto isGone = [this](const std::string& key) { return this->findLocked(key).segmentId == INVALID_SEGMENT_ID; };
+        std::vector<std::string> gone;
+        {
+            std::shared_lock<std::shared_mutex> lock(this->readMtx);
+            for (const JsonIndex& index : this->jsonIndexes) {
+                std::ranges::copy_if(index.keys(), std::back_inserter(gone), isGone);
+            }
+        }
+        if (gone.empty()) {
+            return;
+        }
+        std::unique_lock<std::shared_mutex> lock(this->readMtx);
+        for (const std::string& key : gone) {
+            if (isGone(key)) { // not written again meanwhile
+                for (JsonIndex& index : this->jsonIndexes) {
+                    index.erase(key);
+                }
+            }
+        }
     }
 
     std::unordered_set<uint32_t> Shard::moveLiveValues(uint32_t current, unsigned long segSize) {
@@ -326,11 +418,11 @@ namespace Zest {
             }
             seenKeys.insert(entries[i].key);
 
-            std::string value = this->storageManager->read(entries[i]);
-            if (value.empty()) {
+            const std::optional<std::string> value = this->storageManager->read(entries[i]);
+            if (!value) {
                 continue;
             }
-            this->cache->put(entries[i].key, value, entries[i].expiresAt);
+            this->cache->put(entries[i].key, *value, entries[i].expiresAt);
             if (this->cache->size() <= static_cast<size_t>(numKeysInserted)) {
                 break; // CacheMemory is reached: the next values would only evict these ones
             }
@@ -354,17 +446,17 @@ namespace Zest {
         entry = this->indexManager->search(key);
 
         if (entry.segmentId != INVALID_SEGMENT_ID && !entry.isTombstone) {
-            std::string value = this->storageManager->read(entry);
-            if (value.empty()) {
+            std::optional<std::string> value = this->storageManager->read(entry);
+            if (!value) {
                 return { ResultType::Code::ReadFailed };
             }
 
-            this->cache->offer(key, value, entry.expiresAt);
+            this->cache->offer(key, *value, entry.expiresAt);
 
             auto end = std::chrono::high_resolution_clock::now();
             double latency = std::chrono::duration<double, std::milli>(end - start).count();
             this->perfMonitor.addGetStats(true, latency);
-            return { ResultType::Code::Success, std::move(value), 1 };
+            return { ResultType::Code::Success, std::move(*value), 1 };
         }
 
         auto end = std::chrono::high_resolution_clock::now();
@@ -447,15 +539,20 @@ namespace Zest {
 
         // Only refresh a key that is already cached: writes must not evict the keys that are read often
         this->cache->update(entry.key, value, entry.expiresAt);
+        for (JsonIndex& index : this->jsonIndexes) {
+            index.put(entry.key, value);
+        }
     }
 
-    bool Shard::existsLocked(const std::string& key) {
-        const IndexEntry entry = this->indexManager->search(key);
-        return entry.segmentId != INVALID_SEGMENT_ID && !entry.isTombstone;
+    IndexEntry Shard::findLocked(const std::string& key) {
+        return this->indexManager->search(key);
     }
 
     bool Shard::removeLocked(const std::string& key) {
         this->cache->remove(key);
+        for (JsonIndex& index : this->jsonIndexes) {
+            index.erase(key);
+        }
         IndexEntry entry = this->indexManager->search(key);
         if (entry.segmentId == INVALID_SEGMENT_ID || entry.isTombstone) {
             return false;
@@ -494,8 +591,17 @@ namespace Zest {
         return { ResultType::Code::KeyNotFound };
     }
 
-    ResultType Shard::setTTL(const std::string& key, uint64_t expiresAt) {
+    ResultType Shard::setTTL(const std::string& key, uint64_t expiresAt, bool returnValue) {
         std::unique_lock<std::shared_mutex> lock(this->readMtx);
+
+        ResultType stored;
+        if (returnValue) {
+            uint64_t unused = 0;
+            stored = this->readLocked(key, unused);
+            if (stored.code != ResultType::Code::Success) {
+                return stored;
+            }
+        }
 
         IndexEntry entry = this->indexManager->search(key);
         if (entry.segmentId == INVALID_SEGMENT_ID || entry.isTombstone) {
@@ -504,8 +610,12 @@ namespace Zest {
 
         entry.expiresAt = expiresAt;
         this->indexManager->update(key, entry);
-        this->cache->remove(key);
-        return { ResultType::Code::Success, "", 1 };
+        if (returnValue) {
+            this->cache->offer(key, stored.response, expiresAt); // like a get
+        } else {
+            this->cache->remove(key);
+        }
+        return { ResultType::Code::Success, std::move(stored.response), 1 };
     }
 
     ResultType Shard::getTTL(const std::string& key) {
@@ -531,7 +641,7 @@ namespace Zest {
         reply.response += reply.affectedRows > 0 ? ",{" : "{";
         appendJsonString(reply.response, key);
         reply.response += ':';
-        appendJsonString(reply.response, value);
+        appendJsonValue(reply.response, value);
         reply.response += '}';
         reply.affectedRows++;
         return rule.fitsInReply(reply.response.size() - before);
@@ -549,7 +659,7 @@ namespace Zest {
         this->indexManager->forEachPage(
             [&](const std::vector<IndexEntry>& page) {
                 for (const IndexEntry& entry : page) {
-                    std::string value;
+                    std::optional<std::string> value;
                     if (lock.owns_lock()) {
                         value = this->storageManager->read(entry);
                     } else {
@@ -557,11 +667,13 @@ namespace Zest {
                         if (current.code == ResultType::Code::KeyNotFound) {
                             continue;
                         }
-                        value = std::move(current.response);
+                        if (current.code == ResultType::Code::Success) {
+                            value = std::move(current.response);
+                        }
                     }
-                    if (value.empty()) {
+                    if (!value) {
                         reply.code = ResultType::Code::ReadFailed; // with the rows that can be read
-                    } else if (!addRow(reply, entry.key, value, valid)) {
+                    } else if (!addRow(reply, entry.key, *value, valid)) {
                         reply.code = ResultType::Code::PayloadTooLarge;
                         return false;
                     }
@@ -603,9 +715,7 @@ namespace Zest {
             newEntry.key = entry.key;
             newEntry.expiresAt = entry.expiresAt; // setby changes the value, not the expiry
 
-            this->indexManager->insert(newEntry);
-
-            this->cache->update(newEntry.key, value, newEntry.expiresAt);
+            this->applyLocked(newEntry, value);
 
             matchCount++;
         }
@@ -633,6 +743,9 @@ namespace Zest {
 
             this->indexManager->update(entry.key, tombstoneEntry);
             this->cache->remove(entry.key);
+            for (JsonIndex& index : this->jsonIndexes) {
+                index.erase(entry.key);
+            }
 
             matchCount++;
         }
@@ -660,40 +773,32 @@ namespace Zest {
         if (entry.segmentId == INVALID_SEGMENT_ID || entry.isTombstone) {
             return { ResultType::Code::KeyNotFound };
         }
-        std::string value = this->storageManager->read(entry);
-        if (value.empty()) {
+        std::optional<std::string> value = this->storageManager->read(entry);
+        if (!value) {
             return { ResultType::Code::ReadFailed };
         }
         expiresAt = entry.expiresAt;
         if (readAt) {
             *readAt = entry;
         }
-        return { ResultType::Code::Success, std::move(value), 1 };
+        return { ResultType::Code::Success, std::move(*value), 1 };
     }
 
     ResultType Shard::incr(const std::string& key, int64_t delta, uint64_t& expiresAt) {
         std::unique_lock<std::shared_mutex> lock(this->readMtx);
 
-        int64_t current = 0;
         ResultType stored = this->readLocked(key, expiresAt);
-        if (stored.code == ResultType::Code::Success) {
-            const std::string& value = stored.response;
-            auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), current);
-            if (ec != std::errc() || end != value.data() + value.size()) {
-                return { ResultType::Code::NotAnInteger };
-            }
-        } else if (stored.code != ResultType::Code::KeyNotFound) {
+        if (stored.code != ResultType::Code::Success && stored.code != ResultType::Code::KeyNotFound) {
             return stored;
         }
-
-        if ((delta > 0 && current > INT64_MAX - delta) || (delta < 0 && current < INT64_MIN - delta)) {
-            return { ResultType::Code::IntegerOverflow };
+        ResultType sum = addInteger(stored.code == ResultType::Code::Success ? stored.response : "0", delta);
+        if (sum.code != ResultType::Code::Success) {
+            return sum;
         }
-        const std::string result = std::to_string(current + delta);
 
-        ResultType written = this->writeLocked(key, result, expiresAt);
+        ResultType written = this->writeLocked(key, sum.response, expiresAt);
         if (written.code == ResultType::Code::Success) {
-            written.response = result;
+            written.response = std::move(sum.response);
         }
         return written;
     }

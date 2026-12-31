@@ -62,6 +62,7 @@ While a file is being loaded, it may only call `register_function` and `register
 | `zest.exists(key)` | `true` / `false` |
 | `zest.ttl(key)` | Seconds left, `-1` without a TTL, `-2` if the key does not exist |
 | `zest.expire(key, seconds)` / `zest.persist(key)` | `true` if the key exists; `seconds` as the `ttl` of `zest.set` |
+| `zest.getex(key, seconds)` | The value, or `nil`; the key now expires after `seconds` |
 | `zest.incr(key [, n])` | The new value (a missing key counts as 0) |
 | `zest.setnx(key, value [, ttl])` | `true` if the key was created; `ttl` as in `zest.set` |
 | `zest.cas(key, expected, value)` | `true` if the value was replaced |
@@ -69,9 +70,10 @@ While a file is being loaded, it may only call `register_function` and `register
 | `zest.jget(key, pointer)` | The JSON text at a [JSON Pointer](commands.md#json-fields), or `nil` if the key or the field does not exist |
 | `zest.jset(key, pointer, json)` | `true` if the field was replaced or added, `false` if the key or its parent does not exist |
 | `zest.jdel(key, pointer)` | `true` if the field was deleted |
+| `zest.jincr(key, pointer [, n])` | The new value of the field (a missing one counts as 0); an error if the key does not exist |
 | `zest.getdel(key)` | The value of the deleted key, or `nil` if it did not exist |
-| `zest.getset(key, value [, ttl])` | The value it replaced, or `nil` if there was none; without `ttl`, the key has no TTL |
-| `zest.multi(commands)` | Apply several writes together, or none: the list of their results, or `nil` if a check failed (see [transactions](#transactions)) |
+| `zest.getset(key, value [, ttl])` | The value it replaced, or `nil` if there was none (or if it was empty); without `ttl`, the key has no TTL |
+| `zest.multi(commands)` | Apply several writes together, or none: the list of their results, or `nil` if a condition failed (see [transactions](#transactions)) |
 | `zest.count([mode, pattern])` | The number of live keys |
 | `zest.keys([mode, pattern [, lim]])` | A table of keys, sorted; with `lim` (a positive number), the `lim` smallest ones |
 | `zest.call(name, ...)` | Runs the function `name`, which another script may have registered, as `call name ...` does: the arguments are converted with `tostring`, and the result is the response, a string (`""` for `nil`). An unknown function fails with code `602`. Calls nested more than 16 levels stop with `604`. |
@@ -105,18 +107,18 @@ Triggers run for these commands:
 | --- | --- | --- |
 | `s`, `setex`, `setexat` | ✓ | ✓ |
 | `setnx`, `cas`, `getset` | ✓ | ✓ |
-| `jset`, `jdel` | ✓ (whole new document; may run again if another client changes the key meanwhile) | ✓ |
-| `del`, `delif`, `getdel` | ✓ | ✓ |
+| `jset`, `jdel`, `jincr` | ✓ (whole new document; may run again if another client changes the key meanwhile) | ✓ |
+| `del`, `delif`, `getdel`, `take` | ✓ | ✓ |
 | `setby` / `delby` | ✓ (once per row) | ✓ (once per row) |
-| `multi` | ✓ (once per write) | ✓ (once per write) |
+| `multi` | ✓ (once per write, as for the command alone) | ✓ (once per write) |
 | `zest.set`, `zest.del`, `zest.multi`... from a script | ✓ | ✓ |
 | `incr` / `decr` | | ✓ (only `after`, since the value is computed under the shard lock) |
-| `expire`, `expireat`, `persist`, keys removed by their TTL | | |
+| `expire`, `expireat`, `persist`, `getex`, keys removed by their TTL | | |
 
 Some behaviours to know:
 
 - **When several triggers match a write**, they run in the order they were registered. Each `before` trigger receives the value returned by the previous one.
-- **The value a `before` trigger returns is checked again** like any value: it must not be empty, must fit in `MaxValueSize`, and must be valid JSON when `jsonOnly` is enabled.
+- **The value a `before` trigger returns is checked again** like any value: it must fit in `MaxValueSize`, and must be valid JSON when `jsonOnly` is enabled.
 - **`setby` / `delby` write and log each key on its own while a trigger is loaded**, which is slower than one operation for all of them. They also do so once a replica or an observer has connected, for a user limited to a key prefix, and with a `lim`.
 - **A trigger without `mode` and `pattern`** runs Lua on every write of its event.
 - **Each write made by a trigger is logged in the WAL** as its own effect. When the WAL is replayed after a crash, the triggers are not run again.
@@ -159,10 +161,18 @@ end)
 | `{ "check", key, expected }` | `true`; without `expected`, or with `nil`, the key must not exist |
 | `{ "set", key, value [, ttl] }` | `true` |
 | `{ "getset", key, value [, ttl] }` | The value it replaced, or `nil` |
+| `{ "setnx", key, value [, ttl] }` | `true`; the key must not exist |
+| `{ "cas", key, expected, value }` | `true`; the key must hold `expected` |
+| `{ "incr", key [, n] }` | The new value, a number |
+| `{ "jset", key, pointer, json }` / `{ "jdel", key, pointer }` | `true` |
+| `{ "jincr", key, pointer [, n] }` | The new value of the field, a number |
+| `{ "expire", key, seconds }` / `{ "persist", key }` | `true` if the key exists |
+| `{ "getex", key, seconds }` | The value, or `nil` |
 | `{ "del", key }` | `true` if the key existed |
 | `{ "getdel", key }` | The deleted value, or `nil` |
+| `{ "delif", key, expected }` | `true`; the key must hold `expected` |
 
-- It returns `nil` if a check fails. Nothing was applied: read the values again and retry.
+- It returns `nil` if a `check`, a `setnx`, a `cas` or a `delif` fails. Nothing was applied: read the values again and retry.
 - Any other failure raises an error that names the command by its position, from 1. Nothing was applied, except when an `after` trigger fails: the writes then stay, as with `zest.set`.
 - Keys and values are strings: convert a number with `tostring`.
 - Only the commands of the list are grouped, not the rest of the script. A complete version is in [`bank.lua`](https://github.com/ZestDB-HQ/ZestDB/blob/main/examples/lua-scripts/bank.lua).

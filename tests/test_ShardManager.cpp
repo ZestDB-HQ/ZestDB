@@ -464,7 +464,7 @@ TEST_CASE_METHOD(ShardManagerFixture, "ShardManager refuses a reply over MAX_REP
     REQUIRE(sm.getBy(rule).response.size() == half.size() + std::string(R"([{"a":""}])").size());
 
     // Refused before anything is deleted
-    const std::vector<TransactionOp> ops = { { TransactionOp::Kind::GetDel, "a", "", 0, "d a" }, { TransactionOp::Kind::GetDel, "b", "", 0, "d b" } };
+    std::vector<TransactionOp> ops = { { .kind = TransactionOp::Kind::GetDel, .key = "a" }, { .kind = TransactionOp::Kind::GetDel, .key = "b" } };
     std::vector<ResultType> results;
     const auto log = [](const std::string&, const std::string&) { return ResultType::Code::Success; };
     REQUIRE(sm.transact(ops, log, results) == ResultType::Code::PayloadTooLarge);
@@ -494,7 +494,8 @@ TEST_CASE_METHOD(ShardManagerFixture, "ShardManager shows a transaction to a reg
         return ResultType::Code::Success;
     };
     std::vector<ResultType> results;
-    REQUIRE(sm.transact({ { TransactionOp::Kind::Set, "a", "new", 0, "set a new" } }, log, results) == ResultType::Code::Success);
+    std::vector<TransactionOp> ops = { { .kind = TransactionOp::Kind::Set, .key = "a", .value = "new" } };
+    REQUIRE(sm.transact(ops, log, results) == ResultType::Code::Success);
     REQUIRE(rows.get() == R"([{"a":"new"}])");
     REQUIRE(count.get() == 1);
     REQUIRE(keys.get() == 1);

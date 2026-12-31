@@ -7,7 +7,7 @@ from zest import Client, Commands, Server, arguments, same
 
 args = arguments(__doc__, "old", "new")
 for how in ("stop", "kill"):
-    commands, data = Commands(random.Random(how)), {}
+    commands, data = Commands(random.Random(how), latest=False), {}
     server = Server(args.old, how, fsyncOnWrite="false", MaxValueSize=2500, SegSize=128000).start()
 
     def write(client, count):
@@ -33,6 +33,7 @@ for how in ("stop", "kill"):
     server.binary = args.new
     client = Client(server.start().port)
     check(client, data, "database opened")
+    commands.latest = True
     write(client, 1000)
     server.kill()
     client = Client(server.start().port)

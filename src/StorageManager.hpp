@@ -3,6 +3,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -26,9 +27,9 @@ namespace Zest {
         /// `INVALID_SEGMENT_ID` if the write failed.
         IndexEntry append(const std::string& value);
 
-        /// Reads, checks and decompresses the value at `entry`'s location, or returns an empty string if the segment does
+        /// Reads, checks and decompresses the value at `entry`'s location, or returns nothing if the segment does
         /// not exist, the read fails, the bytes do not match `entry.valueCrc` or the decompression fails.
-        std::string read(const IndexEntry& entry);
+        std::optional<std::string> read(const IndexEntry& entry);
 
         /// Appends the stored bytes of `entry` again, as they are, to the current segment. It only opens a new segment if
         /// `mayOpen`: that changes the list of segments, which the reads use without `mtx`.

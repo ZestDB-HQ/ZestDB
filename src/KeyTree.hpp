@@ -52,6 +52,12 @@ namespace Zest {
             }
         }
 
+        /// Same, in reverse order from the last key < `end`, or the last of all if it is empty.
+        template <typename Visitor>
+        void scanBack(std::string_view end, Visitor&& visit) const {
+            this->scanBack(*this->root, this->height, end, visit);
+        }
+
         size_t size() const {
             return this->keyCount;
         }
@@ -134,6 +140,29 @@ namespace Zest {
 
             size_t childOf(std::string_view key) const;
         };
+
+        /// scanBack() below `node`, which is `level` nodes above the leaves. @return false once `visit` did.
+        template <typename Visitor>
+        static bool scanBack(const Node& node, size_t level, std::string_view end, Visitor& visit) {
+            if (level > 0) {
+                const auto& inner = static_cast<const Inner&>(node);
+                for (size_t i = end.empty() ? inner.children.size() : inner.childOf(end) + 1; i-- > 0;) {
+                    if (!scanBack(*inner.children[i], level - 1, end, visit)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            const auto& leaf = static_cast<const Leaf&>(node);
+            std::string key;
+            for (size_t i = end.empty() ? leaf.count : leaf.lowerBound(end); i-- > 0;) {
+                leaf.readKey(i, key);
+                if (!visit(std::string_view(key), leaf.location(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
 
         std::unique_ptr<Node> root;
         size_t height = 0; // inner nodes above each leaf

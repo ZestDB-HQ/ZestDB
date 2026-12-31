@@ -114,6 +114,8 @@ namespace Zest {
         /// Replaces or adds the JSON `value` at `pointer`, without a value deletes what is there. The rest of the document
         /// and the TTL are kept. Written with cas, so another write is never lost: it starts over on a conflict.
         ResultType jset(const std::string& key, std::string_view pointer, const std::string* value);
+        /// Adds `delta` to the integer at `pointer`, 0 if there is none, in the same way. The new number is the response.
+        ResultType jincr(const std::string& key, std::string_view pointer, int64_t delta);
         /// Stores `value` (expiry date in ms, 0 for none), with validation, triggers and WAL.
         /// With `returnOld`, `response` holds the value it replaced, empty if there was none.
         ResultType set(const std::string& key, std::string value, uint64_t expiresAt = 0, bool returnOld = false);
@@ -127,12 +129,20 @@ namespace Zest {
         ResultType transact(std::vector<TransactionOp>& ops, std::vector<ResultType>& results);
 
         /// Sets (absolute date in ms) or removes (0) the expiry of an existing key. Logged in the WAL; runs no trigger.
-        ResultType setTTL(const std::string& key, uint64_t expiresAt);
+        /// With `returnValue`, `response` holds its value.
+        ResultType setTTL(const std::string& key, uint64_t expiresAt, bool returnValue = false);
         /// Seconds before `key` expires, `-1` without expiry, `-2` if it does not exist.
         ResultType getTTL(const std::string& key);
 
         /// The matching keys and their values as a JSON array of `{key: value}` objects; with a limit, the smallest keys, sorted.
         ResultType getBy(ValidationRule& valid);
+        /// The entries that match `rule` and hold the JSON `value` at `pointer`, sorted, like getBy(). IndexNotFound unless
+        /// `JsonIndexes` has this prefix and pointer.
+        ResultType findJson(std::string_view prefix, std::string_view pointer, std::string_view value, ValidationRule rule);
+        /// Deletes the first `rule.limit` matching keys in one transaction, and returns them like getBy(). Empty only if there is
+        /// none left: it starts over when other clients took them all first. If an `after` trigger fails, the code is its error,
+        /// but every value is there.
+        ResultType take(ValidationRule rule);
         /// Writes `value` to every matching key. Goes key by key through set() while triggers are loaded.
         ResultType setBy(ValidationRule& valid, const std::string& value);
         /// Deletes every matching key. Goes key by key through del() while triggers are loaded.
@@ -324,7 +334,7 @@ namespace Zest {
         std::string prometheusMetrics();
 
         /// Serialises a result as `{"affectedRows":..,"code":..,"response":..}`. A response that is valid JSON (array or
-        /// object) is embedded as is, anything else becomes a JSON string.
+        /// object) is embedded as is, anything else becomes a JSON string, in base64 with `"encoding":"base64"` if it is not UTF-8.
         static std::string responseToJson(const ResultType& resp);
 
     private:
@@ -374,19 +384,12 @@ namespace Zest {
         // One handler per command (Commands.cpp): parse the arguments, call the method, return its result
 
         ResultType cmdGet(Command& c);
-        ResultType cmdSet(Command& c);
-        ResultType cmdSetex(Command& c);
-        ResultType cmdExpire(Command& c);
-        ResultType cmdPersist(Command& c);
+        ResultType cmdOneKey(Command& c); // `check` and every write of one key
+        ResultType cmdJget(Command& c);
+        ResultType cmdTake(Command& c);
+        ResultType cmdJfind(Command& c);
         ResultType cmdTtl(Command& c);
-        ResultType cmdSetnx(Command& c);
-        ResultType cmdCas(Command& c);
-        ResultType cmdDelif(Command& c);
-        ResultType cmdCheck(Command& c);
-        ResultType cmdJson(Command& c);
         ResultType cmdMulti(Command& c);
-        ResultType cmdIncr(Command& c);
-        ResultType cmdDel(Command& c);
         ResultType cmdGetBy(Command& c);
         ResultType cmdSetBy(Command& c);
         ResultType cmdDelBy(Command& c);
@@ -408,8 +411,12 @@ namespace Zest {
         ResultType cmdScript(Command& c);
         ResultType cmdCall(Command& c);
 
-        /// Parses `check` or one write of a `multi`. UnknownCommand for a command that a transaction cannot hold.
+        /// Parses `check` or a write of one key. UnknownCommand for another command, which a transaction cannot hold.
         static ResultType::Code parseTransactionOp(const Command& c, TransactionOp& op);
+        /// Parses the `[<mode> <pattern>] [between <a> <b>] [lim <n>] [after <key>] [rev]` of `keys`, `getby` and `take`.
+        ResultType::Code parseSelection(const std::vector<std::string_view>& words, ValidationRule& rule) const;
+        /// Applies `op`, one of the Json kinds, with cas: it starts over on a conflict.
+        ResultType changeJson(TransactionOp op);
         /// The result of a `multi` that was not applied: which command stopped it, and why.
         static ResultType transactionError(ResultType::Code code, size_t index, const ResultType& cause);
 
@@ -443,7 +450,7 @@ namespace Zest {
         ResultType replace(const std::string& key, std::string value);
         /// incr that also returns the key's expiry date, needed to log the new value with it.
         ResultType incrBy(const std::string& key, int64_t delta, uint64_t& expiresAt);
-        /// Checks a write: read-only mode, key and value sizes, empty value, jsonOnly. Most checks are skipped during the
+        /// Checks a write: read-only mode, key and value sizes, jsonOnly. Most checks are skipped during the
         /// WAL replay, so a stricter configuration does not drop data that was accepted before.
         ResultType checkWrite(const std::string& key, const std::string& value) const;
         /// Loads config.yaml, then creates DbPath and locks it. Throws if another server uses it.
@@ -471,10 +478,13 @@ namespace Zest {
         /// it writes after its date. The caller holds the log's lock and the write order lock of the keys.
         /// @return the changed keys and the dates they had, to put back if the record cannot be written.
         std::vector<std::pair<std::string, uint64_t>> followExpiries(const std::string& command);
-        /// Adds the expiry of `key` to the replication log; the caller holds the log's lock.
+        /// Adds the expiry of `key` to the replication log, and to `expiredKeys` for the triggers; the caller holds the log's lock.
         void pushExpiry(const std::string& key);
         /// Adds the expiry of every key whose date has passed to the replication log.
         void logExpiries();
+        /// Runs the `expire` triggers of the keys that expired since the last call, then the scheduled functions due since `last`
+        /// (in seconds since the epoch), which becomes now.
+        void runDueScripts(int64_t& last);
 
         /// Deletes what a crash during an archive or a restore left. Only once the database is open: `.restore-previous` may be
         /// the only good copy until then.
@@ -548,6 +558,7 @@ namespace Zest {
         bool followsExpiries = false;                          // `expiries` follows the writes
         std::mutex expiryStartMtx;                             // held by a whole startExpiryEvents()
         std::optional<uint64_t> expiriesSince;                 // what startExpiryEvents() returned; guarded by expiryStartMtx or an exclusive writeMtx
+        std::vector<std::string> expiredKeys;                  // whose `expire` triggers must run; guarded by the replication log's lock
         std::unique_ptr<Replicator> replicator;                // on a replica only
         std::filesystem::path configDir;
         std::string historyId;
@@ -569,6 +580,7 @@ namespace Zest {
         std::jthread flushThread;
         std::jthread saveThread;
         std::jthread expiryThread; // runs logExpiries(), from the first startExpiryEvents() on
+        std::jthread scriptThread; // runs runDueScripts(), except on a replica
     };
 
     /// Hex-encoded SHA-256 of `str`.

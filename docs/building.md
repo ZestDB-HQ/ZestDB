@@ -169,11 +169,11 @@ To spare the machines of GitHub:
 
 ### Version
 
-`zestdb --version` prints the version. Each release takes the next one: `release.yml` adds one to the last number published (`1.0.0`, `1.0.1`...), puts the git tag `v<version>` on the commit, then builds the image and the binaries with this version. Nothing has to be edited, and a merge that does not change the server takes no version.
+`zestdb --version` prints the version. Each release takes the next one: `release.yml` adds one to the last number published (`1.1.0`, `1.1.1`...), puts the git tag `v<version>` on the commit, then builds the image and the binaries with this version. Nothing has to be edited, and a merge that does not change the server takes no version.
 
-For a new minor or major version, change `project(ZestDB VERSION 1.0 ...)` in `CMakeLists.txt` in a pull request: the last number starts again at 0.
+For a new minor or major version, change `project(ZestDB VERSION 1.1 ...)` in `CMakeLists.txt` in a pull request: the last number starts again at 0.
 
-The other builds print `1.0-dev`, and the image of `dev` prints `1.0-dev-<commit>`. To build a given version yourself: `cmake -DZESTDB_VERSION=1.0.0 ...`, or `docker build --build-arg VERSION=1.0.0 .`
+The other builds print `1.1-dev`, and the image of `dev` prints `1.1-dev-<commit>`. To build a given version yourself: `cmake -DZESTDB_VERSION=1.1.0 ...`, or `docker build --build-arg VERSION=1.1.0 .`
 
 ## Documentation site
 
@@ -192,8 +192,8 @@ zensical serve
 
 | Branch | Role | Receives pull requests from |
 | --- | --- | --- |
-| `main` | Released code; each merge that changes the server publishes a version | `release/*` and `hotfix/*` branches (or `dev`) |
-| `dev` | The default branch, which a new pull request targets: integration of the next release; each merge that changes the server publishes the `dev` image | feature branches, and `main` after a hotfix |
+| `main` | The default branch, with the released code; each merge that changes the server publishes a version | `release/*` and `hotfix/*` branches (or `dev`) |
+| `dev` | Integration of the next release; each merge that changes the server publishes the `dev` image | feature branches, and `main` after a hotfix |
 | anything else | Work in progress, no rules | |
 
 `main` and `dev` are protected by two repository rulesets:
@@ -227,7 +227,7 @@ A third ruleset forbids moving or deleting a tag `v*`, as `release.yml` finds th
 │   ├── Metrics.cpp               # Prometheus metrics served at /metrics
 │   ├── RateLimiter.{hpp,cpp}     # per-user token buckets (rate and bandwidth limits)
 │   ├── ReplicationLog.{hpp,cpp}  # in-memory history of writes for the replicas and observers
-│   ├── ExpiryQueue.hpp           # expiry dates in order, for `observe ... on expire`
+│   ├── ExpiryQueue.hpp           # expiry dates in order, for `observe ... on expire` and the triggers
 │   ├── Replicator.{hpp,cpp}      # replica: link to the primary, full sync, stream
 │   ├── ScriptEngine.{hpp,cpp}    # Lua scripts, functions and triggers
 │   ├── Server.{hpp,cpp}          # Asio TCP/SSL server, protocol and observers

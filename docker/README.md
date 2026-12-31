@@ -3,8 +3,8 @@
 ZestDB is a sharded key-value store written in C++20. Each of its 32 shards has its own write-ahead log, append-only data segments, in-memory index and LRU cache, and the server answers over a length-prefixed TCP protocol (optionally TLS).
 
 - `get` / `set` / `del`, plus `setex`, `expire`, `ttl` and `persist` for keys that expire
-- Atomic `incr` / `decr`, `setnx`, `cas`, `delif`, `getdel` and `getset`, transactions on several keys with `multi`, and `jget` / `jset` / `jdel` on the fields of a JSON value
-- Pattern commands: `getby`, `setby`, `delby`, `count` and `keys` by exact key, prefix, suffix, substring or regex, with `lim`, and `after` to read `keys` and `getby` page by page
+- Atomic `incr` / `decr`, `setnx`, `cas`, `delif`, `getdel`, `getset` and `getex`, transactions on several keys with `multi`, queues with `take`, `jget` / `jset` / `jdel` / `jincr` on the fields of a JSON value, and `jfind` to search by one of them
+- Pattern commands: `getby`, `setby`, `delby`, `count` and `keys` by exact key, prefix, suffix, substring or regex, with `lim`; `keys` and `getby` also read a range (`between`), the last keys first (`rev`), or page by page (`after`)
 - Change notifications: `observe` pushes every write, deletion or expiry of the matching keys to a client
 - Lua scripting: functions called in one round trip, and triggers that validate, transform or react to writes, in a sandbox
 - Replication: a primary streams its writes to replicas, which catch up after a disconnection or get a full sync

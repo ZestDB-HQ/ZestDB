@@ -7,6 +7,7 @@
 #include <thread>
 
 #include "IndexManager.hpp"
+#include "JsonIndex.hpp"
 #include "LRUCache.hpp"
 #include "PerfMonitoring.hpp"
 #include "Settings.hpp"
@@ -15,8 +16,18 @@
 
 namespace Zest {
 
-    /// Appends `text` to `out` as a JSON string.
+    /// Appends `text` to `out` as a JSON string. False, without a change, if it is not UTF-8.
+    bool appendIfUtf8(std::string& out, std::string_view text);
+    /// Same, with the bytes that are not UTF-8 replaced.
     void appendJsonString(std::string& out, std::string_view text);
+    /// Appends a value to `out`: a JSON string, or `{"base64":"..."}` if it is not UTF-8.
+    void appendJsonValue(std::string& out, std::string_view value);
+    std::string toBase64(std::string_view bytes);
+    /// The bytes behind `text`, written by toBase64().
+    std::string fromBase64(std::string_view text);
+
+    /// `text`, an integer, plus `delta` as the response; NotAnInteger or IntegerOverflow otherwise.
+    ResultType addInteger(std::string_view text, int64_t delta);
 
     /// One partition of the keyspace: a self-contained storage engine with its own index, value segments, cache, WAL,
     /// statistics and compactor thread, under `<DbPath>/shards/<id>/`.
@@ -46,7 +57,8 @@ namespace Zest {
         ResultType del(const std::string& key, const std::string* expected = nullptr, bool returnOld = false);
 
         /// Sets or (with 0) removes the expiry date of an existing key, without rewriting its value.
-        ResultType setTTL(const std::string& key, uint64_t expiresAt);
+        /// With `returnValue`, `response` holds its value.
+        ResultType setTTL(const std::string& key, uint64_t expiresAt, bool returnValue = false);
         /// Seconds before `key` expires, rounded up, as the response: `-1` without expiry, `-2` if it does not exist.
         ResultType getTTL(const std::string& key);
 
@@ -84,6 +96,12 @@ namespace Zest {
         /// `addStats` is the command to count the call as, null for none (setby / delby with a limit).
         using AddStats = void (PerfMonitoring::*)(bool isCacheMiss, double latency);
         std::vector<std::string> matchingKeys(const ValidationRule& valid, AddStats addStats = nullptr);
+
+        /// Keeps one JSON index for each entry of `wanted`: builds the new ones, which reads the values of their prefix, and drops
+        /// the others. No write may run meanwhile.
+        void setJsonIndexes(const std::vector<JsonIndexSettings>& wanted);
+        /// JsonIndex::find() in the index of `wanted`. Some of the keys may no longer exist.
+        std::vector<std::string> findJson(const JsonIndexSettings& wanted, std::string_view value, const ValidationRule& rule);
 
         /// fsyncs the segments and the index. The requests go on meanwhile: only the writes made before the call are sure to be
         /// on disk. @return false if either failed.
@@ -145,8 +163,8 @@ namespace Zest {
 
         /// Reads a value from the cache or the disk, and its expiry date; the caller holds `readMtx`.
         ResultType readLocked(const std::string& key, uint64_t& expiresAt, IndexEntry* readAt = nullptr);
-        /// True if `key` exists, from the index only; the caller holds `readMtx`.
-        bool existsLocked(const std::string& key);
+        /// Where the value of `key` is, from the index only, with INVALID_SEGMENT_ID if it does not exist; the caller holds `readMtx`.
+        IndexEntry findLocked(const std::string& key);
         /// Writes a value to the segments, where nothing points to it until applyLocked(). The segment id of the entry is
         /// INVALID_SEGMENT_ID if the write failed. The caller holds `readMtx` exclusively.
         IndexEntry storeLocked(const std::string& key, const std::string& value, uint64_t expiresAt);
@@ -185,6 +203,8 @@ namespace Zest {
         std::unique_lock<std::mutex> settleWAL();
         /// pushIndex() once the WAL is settled, if at least `size` bytes wait for it.
         void pushSettled(size_t size);
+        /// Drops the expired keys from the JSON indexes.
+        void pruneJsonIndexes();
         /// Writes a value; the caller holds `readMtx` exclusively.
         ResultType writeLocked(const std::string& key, const std::string& value, uint64_t expiresAt);
 
@@ -192,6 +212,7 @@ namespace Zest {
         std::unique_ptr<IndexManager> indexManager;
         std::unique_ptr<StorageManager> storageManager;
         std::unique_ptr<LRUCache> cache;
+        std::vector<JsonIndex> jsonIndexes; // guarded by `readMtx`
 
         std::shared_mutex readMtx;       // shared by reads, exclusive for writes and the short steps of a compaction
         std::shared_mutex compactionMtx; // exclusive during compaction, shared while an archive needs the files

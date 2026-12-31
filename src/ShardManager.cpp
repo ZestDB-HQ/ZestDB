@@ -12,7 +12,9 @@
 #include <thread>
 
 #include "File.hpp"
+#include "JsonPointer.hpp"
 #include "Logger.hpp"
+#include "lib/json.hpp"
 
 namespace Zest {
 
@@ -20,6 +22,67 @@ namespace Zest {
 
     // Few, so that the commands still get their share of the disk
     static constexpr size_t FLUSH_THREADS = 4;
+
+    ResultType::Code setPointer(TransactionOp& op, std::string_view pointer) {
+        auto path = parseJsonPointer(pointer);
+        if (!path || (op.kind == TransactionOp::Kind::JsonDel && path->empty())) {
+            return ResultType::Code::InvalidPointer;
+        }
+        op.path = std::move(*path);
+        // The parser accepts a BOM, but only at the start of a document
+        const bool valid = op.kind != TransactionOp::Kind::JsonSet || (!op.part.starts_with("\xEF\xBB\xBF") && nlohmann::json::accept(op.part));
+        return valid ? ResultType::Code::Success : ResultType::Code::JsonOnly;
+    }
+
+    ResultType editJson(const std::string& document, TransactionOp& op) {
+        if (!nlohmann::json::accept(document)) {
+            return { ResultType::Code::NotJson };
+        }
+        if (op.kind == TransactionOp::Kind::JsonIncr) {
+            ResultType sum = addInteger(jsonGet(document, op.path).value_or("0"), op.delta);
+            if (sum.code != ResultType::Code::Success) {
+                return sum;
+            }
+            op.part = std::move(sum.response);
+        }
+        std::optional<std::string> edited = op.kind == TransactionOp::Kind::JsonDel ? jsonRemove(document, op.path) : jsonSet(document, op.path, op.part);
+        if (!edited) {
+            return { ResultType::Code::PathNotFound };
+        }
+        op.value = std::move(*edited);
+        return { ResultType::Code::Success };
+    }
+
+    /// Adds `value` to `out` between double quotes, with `"` and `\` escaped: the form a command (and so a WAL record) expects.
+    static void appendQuoted(std::string& out, std::string_view value) {
+        out += '"';
+        size_t pos = 0;
+        for (size_t next = value.find_first_of("\"\\"); next != std::string_view::npos; next = value.find_first_of("\"\\", next + 1)) {
+            out += value.substr(pos, next - pos);
+            out += '\\';
+            pos = next;
+        }
+        out += value.substr(pos);
+        out += '"';
+    }
+
+    std::string setCommand(const std::string& key, const std::string& value, uint64_t expiresAt) {
+        std::string out;
+        out.reserve(key.size() + value.size() + 40);
+        out += expiresAt != 0 ? "setexat " : "s ";
+        out += key;
+        out += ' ';
+        if (expiresAt != 0) {
+            out += std::to_string(expiresAt);
+            out += ' ';
+        }
+        appendQuoted(out, value);
+        return out;
+    }
+
+    std::string ttlCommand(const std::string& key, uint64_t expiresAt) {
+        return expiresAt != 0 ? std::format("expireat {} {}", key, expiresAt) : std::format("persist {}", key);
+    }
 
     ShardManager::ShardManager(Settings& baseSettings, int numShardsCount)
         : settings(baseSettings),
@@ -40,6 +103,18 @@ namespace Zest {
         }
         fs::remove(this->cleanPath, ec); // only now, so that a start that failed fails again
         this->chooseHash();
+        this->setJsonIndexes();
+    }
+
+    void ShardManager::setJsonIndexes() {
+        std::vector<std::future<void>> built;
+        for (auto& shard : this->shards) {
+            Shard* rawShard = shard.get();
+            built.push_back(this->threadPool->enqueue([this, rawShard]() { rawShard->setJsonIndexes(this->settings.JsonIndexes); }));
+        }
+        for (auto& done : built) {
+            done.get();
+        }
     }
 
     ShardManager::~ShardManager() {
@@ -104,9 +179,9 @@ namespace Zest {
         return this->shards[static_cast<size_t>(shardId)]->cas(key, expected, value, expiresAt, readAt);
     }
 
-    ResultType ShardManager::setTTL(const std::string& key, uint64_t expiresAt) {
+    ResultType ShardManager::setTTL(const std::string& key, uint64_t expiresAt, bool returnValue) {
         int shardId = this->getShardId(key);
-        return this->shards[static_cast<size_t>(shardId)]->setTTL(key, expiresAt);
+        return this->shards[static_cast<size_t>(shardId)]->setTTL(key, expiresAt, returnValue);
     }
 
     ResultType ShardManager::getTTL(const std::string& key) {
@@ -120,35 +195,16 @@ namespace Zest {
     }
 
     ResultType ShardManager::getBy(const ValidationRule& valid) {
+        if (valid.limit != UINT_MAX || valid.reverse) {
+            return this->readFirst(valid, [this](const ValidationRule& page) { return this->firstMatchingKeys(page, &PerfMonitoring::addGetByStats); });
+        }
+
         // The shards share this counter to stop together once the reply is too large; it lives on this stack frame, which
         // outlives every task since the futures are all waited for below
         std::atomic<size_t> replySize = 0;
         ValidationRule rule = valid;
         rule.replySize = &replySize;
         ResultType reply = { ResultType::Code::Success, "[" };
-
-        if (valid.limit != UINT_MAX) {
-            ValidationRule page = valid;
-            // An empty page means the end to the client: go on if every key of this one was deleted before it was read
-            while (reply.affectedRows == 0) {
-                std::vector<std::string> keys = this->firstMatchingKeys(page, &PerfMonitoring::addGetByStats);
-                if (keys.empty()) {
-                    break;
-                }
-                for (const auto& key : keys) {
-                    const ResultType r = this->peek(key);
-                    if (r.code == ResultType::Code::ReadFailed) {
-                        reply.code = r.code;
-                    } else if (r.code == ResultType::Code::Success && !Shard::addRow(reply, key, r.response, rule)) {
-                        return { ResultType::Code::PayloadTooLarge };
-                    }
-                }
-                page.startAfter(keys.back());
-            }
-            reply.response += ']';
-            return reply;
-        }
-
         std::vector<std::future<ResultType>> futures;
 
         for (auto& shard : this->shards) {
@@ -176,22 +232,59 @@ namespace Zest {
         return reply;
     }
 
+    ResultType ShardManager::readFirst(const ValidationRule& valid, const std::function<std::vector<std::string>(const ValidationRule&)>& list, const std::function<bool(const std::string&)>& accept) {
+        std::atomic<size_t> replySize = 0;
+        ValidationRule rule = valid;
+        rule.replySize = &replySize;
+        ResultType reply = { ResultType::Code::Success, "[" };
+        ValidationRule page = valid;
+        // An empty page means the end to the client: go on if every key of this one was deleted before it was read
+        while (reply.affectedRows == 0) {
+            const std::vector<std::string> keys = list(page);
+            if (keys.empty()) {
+                break;
+            }
+            for (const auto& key : keys) {
+                const ResultType r = this->peek(key);
+                if (r.code == ResultType::Code::ReadFailed) {
+                    reply.code = r.code;
+                } else if (r.code == ResultType::Code::Success && (!accept || accept(r.response)) && !Shard::addRow(reply, key, r.response, rule)) {
+                    return { ResultType::Code::PayloadTooLarge };
+                }
+            }
+            page.startAfter(keys.back());
+        }
+        reply.response += ']';
+        return reply;
+    }
+
+    ResultType ShardManager::findJson(const JsonIndexSettings& index, const std::string& value, const ValidationRule& valid) {
+        const auto list = [&](const ValidationRule& page) { return this->mergeKeys(page, [&](Shard& shard) { return shard.findJson(index, value, page); }); };
+        const std::vector<std::string> path = parseJsonPointer(index.pointer).value_or(std::vector<std::string>{});
+        return this->readFirst(valid, list, [&](const std::string& document) { return JsonIndex::fieldOf(document, path) == value; });
+    }
+
     std::vector<std::string> ShardManager::firstMatchingKeys(const ValidationRule& valid, Shard::AddStats addStats) {
+        return this->mergeKeys(valid, [&valid, addStats](Shard& shard) { return shard.matchingKeys(valid, addStats); });
+    }
+
+    std::vector<std::string> ShardManager::mergeKeys(const ValidationRule& valid, const std::function<std::vector<std::string>(Shard&)>& list) {
         std::vector<std::future<std::vector<std::string>>> perShard;
         for (auto& shard : this->shards) {
             Shard* rawShard = shard.get();
-            perShard.push_back(this->threadPool->enqueue([rawShard, &valid, addStats]() { return rawShard->matchingKeys(valid, addStats); }));
+            perShard.push_back(this->threadPool->enqueue([rawShard, &list]() { return list(*rawShard); }));
         }
         std::vector<std::string> keys;
         for (auto& f : perShard) {
             std::vector<std::string> shardKeys = f.get();
             keys.insert(keys.end(), std::make_move_iterator(shardKeys.begin()), std::make_move_iterator(shardKeys.end()));
         }
+        const auto isBefore = [&valid](const std::string& a, const std::string& b) { return valid.isBefore(a, b); };
         if (keys.size() > valid.limit) {
-            std::nth_element(keys.begin(), keys.begin() + valid.limit, keys.end());
+            std::nth_element(keys.begin(), keys.begin() + valid.limit, keys.end(), isBefore);
             keys.resize(valid.limit);
         }
-        std::sort(keys.begin(), keys.end());
+        std::sort(keys.begin(), keys.end(), isBefore);
         return keys;
     }
 
@@ -385,7 +478,8 @@ namespace Zest {
         return { ResultType::Code::Success, "", 1 };
     }
 
-    ResultType::Code ShardManager::transact(const std::vector<TransactionOp>& ops, const std::function<ResultType::Code(const std::string&, const std::string&)>& log, std::vector<ResultType>& results) {
+    ResultType::Code ShardManager::transact(std::vector<TransactionOp>& ops, const std::function<ResultType::Code(const std::string&, const std::string&)>& log, std::vector<ResultType>& results,
+                                            const std::function<ResultType(const TransactionOp&)>& check, bool review) {
         using Kind = TransactionOp::Kind;
         const auto start = std::chrono::high_resolution_clock::now();
 
@@ -407,96 +501,165 @@ namespace Zest {
 
         // What each written key becomes: the next ops see it, the shards do not yet
         struct Pending {
-            const TransactionOp* op = nullptr; // null once deleted
-            IndexEntry entry;
+            const std::string* value = nullptr; // null once deleted
+            uint64_t expiresAt = 0;
+            IndexEntry entry{ "", INVALID_OFFSET, INVALID_SEGMENT_ID, 0, false }; // where the value is, if it is already stored
         };
 
         std::map<std::string, Pending> pending;
         const auto shardOf = [this](const std::string& key) -> Shard& { return *this->shards[static_cast<size_t>(this->getShardId(key))]; };
-        const auto read = [&](const std::string& key, bool withValue) -> ResultType {
+        const auto read = [&](const std::string& key, bool withValue, uint64_t& expiresAt) -> ResultType {
             if (const auto it = pending.find(key); it != pending.end()) {
-                const TransactionOp* op = it->second.op;
-                if (!op || (op->expiresAt != 0 && op->expiresAt <= nowMs())) {
+                const Pending& change = it->second;
+                if (!change.value || (change.expiresAt != 0 && change.expiresAt <= nowMs())) {
                     return { ResultType::Code::KeyNotFound };
                 }
-                return { ResultType::Code::Success, withValue ? op->value : "", 1 };
+                expiresAt = change.expiresAt;
+                return { ResultType::Code::Success, withValue ? *change.value : "", 1 };
             }
             if (!withValue) {
-                return shardOf(key).existsLocked(key) ? ResultType{ ResultType::Code::Success, "", 1 } : ResultType{ ResultType::Code::KeyNotFound };
+                return shardOf(key).findLocked(key).segmentId != INVALID_SEGMENT_ID ? ResultType{ ResultType::Code::Success, "", 1 } : ResultType{ ResultType::Code::KeyNotFound };
             }
-            uint64_t unused = 0;
-            return shardOf(key).readLocked(key, unused);
+            return shardOf(key).readLocked(key, expiresAt);
         };
 
         std::string record = "multi";
         size_t replySize = 0;
-        for (const TransactionOp& op : ops) {
+        bool computed = false;
+        for (TransactionOp& op : ops) {
+            uint64_t expiresAt = 0; // of the key, before this op
+            const bool withValue = op.kind != Kind::CheckAbsent && op.kind != Kind::SetNx && op.kind != Kind::Del;
+            ResultType current = op.kind == Kind::Set ? ResultType{ ResultType::Code::KeyNotFound } : read(op.key, withValue, expiresAt);
             ResultType result = { ResultType::Code::Success, "", 1 };
-            if (op.kind == Kind::Check || op.kind == Kind::CheckAbsent) {
-                result = compare(read(op.key, true), op.kind == Kind::Check ? &op.value : nullptr);
-            } else if (op.kind != Kind::Set) {
-                result = read(op.key, op.kind != Kind::Del);
-            }
-            results.push_back(result);
-            if (result.code == ResultType::Code::ReadFailed) {
-                return result.code;
-            }
-            replySize += result.response.size(); // the old value of a getset or getdel
-            if (replySize > MAX_REPLY_SIZE) {
-                results.back() = { ResultType::Code::PayloadTooLarge };
-                return ResultType::Code::PayloadTooLarge;
+            if (current.code == ResultType::Code::ReadFailed) {
+                results.push_back(current);
+                return current.code;
             }
 
             switch (op.kind) {
             case Kind::Check:
+            case Kind::Cas:
+            case Kind::DelIf:
+                result = compare(std::move(current), &op.expected);
+                break;
             case Kind::CheckAbsent:
-                if (result.code != ResultType::Code::Success) {
-                    return ResultType::Code::TransactionConflict;
-                }
+            case Kind::SetNx:
+                result = compare(std::move(current), nullptr);
                 break;
             case Kind::Set:
-            case Kind::GetSet:
-                results.back().code = ResultType::Code::Success; // getset: there may be no previous value
-                results.back().affectedRows = 1;
-                pending[op.key].op = &op;
-                record += '\n' + op.record;
+                break;
+            case Kind::GetSet: // there may be no previous value
+                result.response = std::move(current.response);
+                break;
+            case Kind::Incr:
+                result = addInteger(current.code == ResultType::Code::Success ? current.response : "0", op.delta);
+                op.value = result.response;
+                break;
+            case Kind::JsonSet:
+            case Kind::JsonDel:
+            case Kind::JsonIncr:
+                if (current.code != ResultType::Code::Success) {
+                    result = std::move(current);
+                    break;
+                }
+                if (op.base != current.response) {
+                    result = editJson(current.response, op);
+                    if (result.code == ResultType::Code::Success && check) {
+                        result = check(op);
+                    }
+                    op.base = std::move(current.response);
+                    op.isNew = true;
+                    computed = true;
+                }
+                if (result.code == ResultType::Code::Success && op.kind == Kind::JsonIncr) {
+                    result.response = op.part;
+                }
+                break;
+            case Kind::Expire:
+                op.value = std::move(current.response);
+                result = { current.code, "", current.affectedRows };
+                break;
+            case Kind::GetEx:
+                op.value = current.response;
+                result = std::move(current);
                 break;
             case Kind::Del:
             case Kind::GetDel:
-                if (result.code == ResultType::Code::Success) {
-                    pending[op.key].op = nullptr;
-                    record += '\n' + op.record;
-                }
+                result = std::move(current);
                 break;
             }
+            if (result.code == ResultType::Code::Success && op.writesValue()) {
+                result.affectedRows = 1;
+            }
+            results.push_back(result);
+            replySize += result.response.size(); // the values that a getset, a getex or a getdel returns
+            if (replySize > MAX_REPLY_SIZE) {
+                results.back() = { ResultType::Code::PayloadTooLarge };
+                return ResultType::Code::PayloadTooLarge;
+            }
+            if (result.code != ResultType::Code::Success) {
+                if (result.code == ResultType::Code::KeyNotFound && !op.isConditional() && !op.writesValue()) {
+                    continue; // nothing to delete, or no TTL to change
+                }
+                return op.isConditional() ? ResultType::Code::TransactionConflict : result.code;
+            }
+
+            if (op.kind == Kind::Check || op.kind == Kind::CheckAbsent) {
+                continue;
+            }
+            const auto [it, isFirst] = pending.try_emplace(op.key);
+            Pending& change = it->second;
+            if (op.deletes()) {
+                change = {};
+                record += "\nd " + op.key;
+            } else if (op.changesTTL()) {
+                if (isFirst) {
+                    change.entry = shardOf(op.key).findLocked(op.key);
+                }
+                change.value = &op.value;
+                change.expiresAt = op.expiresAt;
+                record += '\n' + ttlCommand(op.key, op.expiresAt);
+            } else {
+                const bool keepsTTL = op.kind == Kind::Cas || op.kind == Kind::Incr || op.editsJson();
+                change = {};
+                change.value = &op.value;
+                change.expiresAt = keepsTTL ? expiresAt : op.expiresAt;
+                record += '\n' + setCommand(op.key, op.value, change.expiresAt);
+            }
+        }
+        if (computed && review) {
+            return ResultType::Code::ValueMismatch;
         }
         if (pending.empty()) {
             return ResultType::Code::Success;
         }
 
+        std::set<std::string_view> written; // the others only change their TTL
         for (auto& [key, change] : pending) {
-            if (change.op) {
-                change.entry = shardOf(key).storeLocked(key, change.op->value, change.op->expiresAt);
+            if (change.value && change.entry.segmentId == INVALID_SEGMENT_ID) {
+                change.entry = shardOf(key).storeLocked(key, *change.value, change.expiresAt);
                 if (change.entry.segmentId == INVALID_SEGMENT_ID) {
                     return ResultType::Code::WriteFailed;
                 }
+                written.insert(key);
             }
         }
         const ResultType::Code logged = log(pending.begin()->first, record);
         if (logged == ResultType::Code::WriteFailed) {
             return logged;
         }
-        for (const auto& [key, change] : pending) {
+        for (auto& [key, change] : pending) {
             Shard& shard = shardOf(key);
-            if (change.op) {
-                shard.applyLocked(change.entry, change.op->value);
+            if (change.value) {
+                change.entry.expiresAt = change.expiresAt;
+                shard.applyLocked(change.entry, *change.value);
             } else {
                 shard.removeLocked(key);
             }
             const double latency = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - start).count();
-            if (change.op) {
+            if (written.contains(key)) {
                 shard.getPerfMonitoring().addSetStats(false, latency);
-            } else {
+            } else if (!change.value) {
                 shard.getPerfMonitoring().addDelStats(false, latency);
             }
         }
@@ -627,6 +790,7 @@ namespace Zest {
         for (auto& shard : this->shards) {
             shard->reloadSettings(set);
         }
+        this->setJsonIndexes();
     }
 
 } // namespace Zest

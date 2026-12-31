@@ -44,7 +44,7 @@ TEST_CASE_METHOD(StorageManagerFixture, "StorageManager append normal", "[storag
 TEST_CASE_METHOD(StorageManagerFixture, "StorageManager read valid segment", "[storagemanager]") {
     StorageManager sm(settings);
     auto entry = sm.append("testdata");
-    std::string readBack = sm.read(entry);
+    const auto readBack = sm.read(entry);
     REQUIRE(readBack == "testdata");
 }
 
@@ -54,8 +54,7 @@ TEST_CASE_METHOD(StorageManagerFixture, "StorageManager read non-existent segmen
     fake.segmentId = 999;
     fake.offset = 0;
     fake.size = 4;
-    std::string result = sm.read(fake);
-    REQUIRE(result.empty());
+    REQUIRE_FALSE(sm.read(fake));
 }
 
 TEST_CASE_METHOD(StorageManagerFixture, "StorageManager segment rotation", "[storagemanager]") {
@@ -93,7 +92,7 @@ TEST_CASE_METHOD(StorageManagerFixture, "StorageManager copies stored values and
 
     sm.removeUnusedSegments({}, 2);
     REQUIRE(sm.read(moved) == value);
-    REQUIRE(sm.read(entry).empty());
+    REQUIRE_FALSE(sm.read(entry));
 }
 
 TEST_CASE_METHOD(StorageManagerFixture, "StorageManager keeps a segment it cannot delete until the next compaction", "[storagemanager][compaction]") {
@@ -106,7 +105,7 @@ TEST_CASE_METHOD(StorageManagerFixture, "StorageManager keeps a segment it canno
     REQUIRE(sm.read(entry) == "value");
     fs::remove(segment / "x");
     sm.removeUnusedSegments({});
-    REQUIRE(sm.read(entry).empty());
+    REQUIRE_FALSE(sm.read(entry));
 }
 
 TEST_CASE_METHOD(StorageManagerFixture, "StorageManager refuses the values as long as it cannot create a segment", "[storagemanager]") {
@@ -192,7 +191,7 @@ TEST_CASE_METHOD(StorageManagerFixture, "StorageManager keeps a value that start
     REQUIRE(sm.read(entry) == value);
 }
 
-TEST_CASE_METHOD(StorageManagerFixture, "StorageManager returns an empty string for a corrupted frame", "[storagemanager][compression]") {
+TEST_CASE_METHOD(StorageManagerFixture, "StorageManager returns nothing for a corrupted frame", "[storagemanager][compression]") {
     IndexEntry entry;
     {
         StorageManager sm(settings);
@@ -204,7 +203,14 @@ TEST_CASE_METHOD(StorageManagerFixture, "StorageManager returns an empty string 
     seg.put('\xFF').put('\xFF');
     seg.close();
     StorageManager sm(settings);
-    REQUIRE(sm.read(entry).empty());
+    REQUIRE_FALSE(sm.read(entry));
+}
+
+TEST_CASE_METHOD(StorageManagerFixture, "StorageManager tells an empty value from a failed read", "[storagemanager]") {
+    StorageManager sm(settings);
+    const IndexEntry entry = sm.append("");
+    REQUIRE(entry.segmentId != INVALID_SEGMENT_ID);
+    REQUIRE(sm.read(entry) == "");
 }
 
 TEST_CASE_METHOD(StorageManagerFixture, "StorageManager refuses a value larger than a segment even if it compresses", "[storagemanager][compression]") {
@@ -239,5 +245,5 @@ TEST_CASE_METHOD(StorageManagerFixture, "StorageManager refuses a value that fai
         seg.put('#');
     }
     StorageManager sm(settings);
-    REQUIRE(sm.read(entry).empty());
+    REQUIRE_FALSE(sm.read(entry));
 }

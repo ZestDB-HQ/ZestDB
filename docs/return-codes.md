@@ -22,7 +22,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 
 | Code | Name | Meaning |
 | ---: | --- | --- |
-| 0 | `Success` | The command succeeded. `response` holds the data it returns (value, previous value for `getdel` / `getset`, `getby` results, `ttl`, `gcfg`, `help`), or is empty. `affectedRows` counts the entries read or modified. |
+| 0 | `Success` | The command succeeded. `response` holds the data it returns (value, previous value for `getdel` / `getset`, `getby` / `take` results, `ttl`, `gcfg`, `help`), or is empty. `affectedRows` counts the entries read or modified. |
 
 ## 1xx - Malformed command or request
 
@@ -33,16 +33,16 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | 102 | `MissingKey` | The command needs a key. |
 | 103 | `MissingValue` | The command needs a value (or `script load` needs the code). |
 | 104 | `MissingPattern` | `delby` needs a mode and a pattern; `count` / `keys` got a mode without a pattern. |
-| 105 | `MissingArguments` | Not enough arguments (`jget`, `getby`, `observe`, `expire`, `scfg`, `restore`, `script`, `call`...). |
+| 105 | `MissingArguments` | Not enough arguments (`jget`, `getby`, `take`, `jfind`, `getex`, `observe`, `expire`, `scfg`, `restore`, `script`, `call`...). |
 | 106 | `InvalidMode` | `delby`: the mode is not `re`, `eq`, `sw`, `ct` or `ew`, or the regex is invalid, too complex or uses back-references; `observe`: something other than `on` with `set`, `del` or `expire`, then `from <historyId> <seq>`, follows the pattern. |
-| 107 | `InvalidRegex` | `getby` / `setby` / `count` / `keys` / `observe`: invalid mode, or regex invalid, too complex or using back-references. `getby` / `setby` / `delby` / `count` / `keys`: regex too slow. |
-| 108 | `InvalidLimit` | `lim` is not followed by a whole number, or (`keys` / `getby`) something other than `lim <n>` or `after <key>` follows the pattern, or (`delby`) something other than `lim <n>`. |
-| 109 | `InvalidTtl` | The TTL is not a positive integer (`setex`, `expire`, `setexat`, `expireat`, `setnx` with `ex`). |
+| 107 | `InvalidRegex` | `getby` / `take` / `setby` / `count` / `keys` / `observe`: invalid mode, or regex invalid, too complex or using back-references. `getby` / `take` / `setby` / `delby` / `count` / `keys`: regex too slow. |
+| 108 | `InvalidLimit` | `lim` is not followed by a whole number, or (`keys` / `getby` / `take` / `jfind`) something other than `lim <n>`, `after <key>`, `between <a> <b>` or `rev` follows the pattern, or (`delby`) something other than `lim <n>`. |
+| 109 | `InvalidTtl` | The TTL is not a positive integer (`setex`, `expire`, `getex`, `setexat`, `expireat`, `setnx` with `ex`). |
 | 110 | `MalformedBatch` | A command length in the batch frame does not match its content. |
-| 111 | `PayloadTooLarge` | The request exceeds 1 MiB before authentication or 64 MiB after; the connection is closed. Inside a batch: the replies before it exceed 64 MiB, so this command was not run; the connection stays open. Or the reply of this `getby`, `keys` or `multi` alone would exceed 64 MiB: nothing was changed, read [page by page](commands.md#reading-page-by-page). Or the connection already has 64 `observe`. |
-| 112 | `InvalidIncrement` | The increment of `incr` / `decr` is not an integer. |
+| 111 | `PayloadTooLarge` | The request exceeds 1 MiB before authentication or 64 MiB after; the connection is closed. Inside a batch: the replies before it exceed 64 MiB, so this command was not run; the connection stays open. Or the reply of this `getby`, `take`, `jfind`, `keys` or `multi` alone would exceed 64 MiB: nothing was changed, read [page by page](commands.md#reading-page-by-page). Or the connection already has 64 `observe`. |
+| 112 | `InvalidIncrement` | The increment of `incr` / `decr` / `jincr` is not an integer. |
 | 113 | `InvalidValueFormat` | A value (or a `call` argument, or a quoted pointer) is not between double quotes, its closing quote is missing, or something other than `lim <n>` (for `setby`) or `ex <seconds>` (for `setnx`) follows it. Or the command has more words than it takes (`del a b`): nothing was done. |
-| 114 | `InvalidPointer` | `jget` / `jset` / `jdel`: the JSON Pointer does not start with `/` or has a `~` not followed by `0` or `1`, or `jdel` was given the whole document. |
+| 114 | `InvalidPointer` | `jget` / `jset` / `jdel` / `jincr`: the JSON Pointer does not start with `/` or has a `~` not followed by `0` or `1`, or `jdel` was given the whole document. |
 
 ## 2xx - Key or value
 
@@ -51,18 +51,19 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | 200 | `KeyNotFound` | The key does not exist, was deleted or has expired. |
 | 201 | `InvalidKey` | The key is longer than `MaxKeySize`, or a script gave an empty key or one with a space, a tab or a line break. |
 | 202 | `InvalidValue` | The value is longer than `MaxValueSize`. |
-| 203 | `EmptyValue` | The value is empty. |
-| 204 | `JsonOnly` | `jsonOnly` is enabled, or the command is `jset`, and the value is not valid JSON. `jset` also refuses a value that starts with a byte order mark. |
-| 205 | `NotAnInteger` | `incr` / `decr`: the stored value is not a 64-bit integer; it is left unchanged. |
-| 206 | `IntegerOverflow` | `incr` / `decr`: the result would leave the 64-bit integer range; the value is left unchanged. |
+| 203 | `EmptyValue` | `user add` / `user passwd`: the password is empty. |
+| 204 | `JsonOnly` | `jsonOnly` is enabled, or the command is `jset` or `jfind`, and the value is not valid JSON. `jset` also refuses a value that starts with a byte order mark. |
+| 205 | `NotAnInteger` | `incr` / `decr` / `jincr`: the stored value, or the field, is not a 64-bit integer; it is left unchanged. |
+| 206 | `IntegerOverflow` | `incr` / `decr` / `jincr`: the result would leave the 64-bit integer range; the value is left unchanged. |
 | 207 | `KeyExists` | `setnx`: the key already exists; its value is left unchanged. `check … absent`: the key exists. |
 | 208 | `ValueMismatch` | `cas` / `delif` / `check`: the current value differs from the expected one; it is left unchanged. |
 | 209 | `ArchiveNotFound` | `restore`: no such `.zip` file in `ArchiveStoragePath` (a path, rather than a file name, is refused the same way). |
 | 210 | `InvalidArchive` | `restore`: the file is not a readable zip, holds no `shards/` data, or has an entry that would be written outside the database folder. The database is left unchanged. |
-| 211 | `TransactionConflict` | `multi`: a `check` failed, and nothing was applied. Read the values again and retry. |
-| 212 | `NotJson` | `jget` / `jset` / `jdel`: the stored value is not valid JSON. |
-| 213 | `PathNotFound` | `jget` / `jset` / `jdel`: the pointer leads nowhere in the document; it is left unchanged. |
+| 211 | `TransactionConflict` | `multi`: a `check`, a `setnx`, a `cas` or a `delif` failed, and nothing was applied. Read the values again and retry. |
+| 212 | `NotJson` | `jget` / `jset` / `jdel` / `jincr`: the stored value is not valid JSON. |
+| 213 | `PathNotFound` | `jget` / `jset` / `jdel` / `jincr`: the pointer leads nowhere in the document; it is left unchanged. |
 | 214 | `HistoryLost` | `observe … from`: the server no longer has every change since that number, or its history is another one. Observe without `from`, then read the keys again. |
+| 215 | `IndexNotFound` | `jfind`: [`JsonIndexes`](configuration.md#json-indexes) has no entry with this prefix and this pointer. |
 
 ## 3xx - Authentication and permissions
 
@@ -108,7 +109,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 
 | Code | Name | Meaning |
 | ---: | --- | --- |
-| 600 | `ScriptError` | A script could not be loaded (invalid script name, syntax error, invalid `register_function` / `register_trigger` call, name already used by another script) or raised an error while running. |
+| 600 | `ScriptError` | A script could not be loaded (invalid script name, syntax error, invalid `register_*` call, name already used by another script) or raised an error while running. |
 | 601 | `ScriptNotFound` | `script del`: no script has this name; `script reload <name>`: `<DbPath>/scripts/<name>.lua` does not exist. |
 | 602 | `FunctionNotFound` | `call`: no registered function has this name. |
 | 603 | `TriggerRejected` | A `before` trigger rejected the write; nothing was written. |

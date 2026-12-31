@@ -26,7 +26,7 @@ ZestDB follows a layered design where each layer is independently testable:
 ```
 
 - `ZestDB` is the main facade: it parses commands, applies validation rules, and coordinates shards. It also owns the HTTP server and the background flush/archive threads. Its code is split by concern: `Commands.cpp` (parsing, and a table that maps each command name to its handler, required role and locking), `Config.cpp`, `Archive.cpp`, `Auth.cpp` and `Metrics.cpp`.
-- `ScriptEngine` holds the Lua scripts, their functions and triggers, with one Lua state per server thread (see [scripting](scripting.md)).
+- `ScriptEngine` holds the Lua scripts, their functions and triggers, with one Lua state per thread that runs them (see [scripting](scripting.md)).
 - `ShardManager` routes each key to a shard by hash and parallelizes bulk operations over the thread pool.
 - Each `Shard` owns a self-contained storage engine (index, segments, cache, WAL) and a background compactor thread.
 
@@ -35,12 +35,13 @@ ZestDB follows a layered design where each layer is independently testable:
 - Main thread: runs the HTTP stats server, which has its own worker threads.
 - Console thread: reads the commands typed in the interactive REPL.
 - Asio IO threads (one `io_context` per CPU core): each TCP/SSL session stays on one thread, which reads its requests, runs its quick commands and sends its replies. One more thread only accepts the connections.
-- Slow command threads (one per CPU core): they run `getby`, `setby`, `delby`, `count`, `keys`, `flush`, `save`, `restore`, `user`, `script`, the `call` of a function whose last run took 5 ms or more (or that has not run yet), the writes to a key watched by such a trigger, and `multi` with `fsyncOnWrite`. They also read the TTLs for an `observe … on expire`, and archive the database for a new replica. The other sessions of the IO thread go on meanwhile, while the rest of the batch waits for its turn. A function or a trigger that was quick and becomes slow still holds the IO thread once.
+- Slow command threads (one per CPU core): they run `getby`, `take`, `jfind`, `setby`, `delby`, `count`, `keys`, `flush`, `save`, `restore`, `user`, `script`, the `call` of a function whose last run took 5 ms or more (or that has not run yet), the writes to a key watched by such a trigger, and `multi` with `fsyncOnWrite`. They also read the TTLs for an `observe … on expire`, and archive the database for a new replica. The other sessions of the IO thread go on meanwhile, while the rest of the batch waits for its turn. A function or a trigger that was quick and becomes slow still holds the IO thread once.
 - WAL sync threads (64), with `fsyncOnWrite`: they sync the WALs at the end of a request that writes, so that the IO threads never wait for the disk.
 - Per-shard compactor threads: index and segment compaction.
 - Global flush thread: periodic disk synchronization.
 - Global archive (save) thread: periodic database zipping.
 - Thread pool: parallel execution of the pattern commands (`getby`, `setby`, `delby`, `count`, `keys`), one task per shard. A flush starts its own four threads, so that these commands do not wait for the disk.
+- Script thread, except on a replica: every 100 ms, it runs the `expire` triggers of the keys that have expired, then the scheduled functions that are due.
 - Replicator thread, on a replica only: the link to the primary (see [replication](#replication)).
 - Shared-mutex (`shared_mutex`) per shard allows concurrent reads while serializing writes.
 
@@ -80,10 +81,16 @@ ZestDB follows a layered design where each layer is independently testable:
 - Two limits apply: `CacheSize`, the number of values per shard, and `CacheMemory`, the memory of all the caches together (each shard gets 1/32 of it).
 - The cache reports cache-miss ratio per operation type for monitoring.
 
+## JSON indexes
+
+- For each entry of `JsonIndexes`, a shard keeps in memory a hash of the field of each of its keys, sorted by hash then by key. Nothing is on disk: it is built when the shard opens.
+- It changes with the key index, under the same lock. Expired keys leave it at the next compaction.
+- `jfind` asks every shard for the first keys that have the hash of the value, then reads these values and drops those whose field differs: two values with the same hash, or a key changed meanwhile.
+
 ## Write-ahead log (WAL)
 
 - Every successful write is appended to a WAL file, which guarantees durability across unexpected shutdowns.
-- Writes are journaled as their effect, not as the command: `setex` / `expire` as an absolute date (`setexat` / `expireat`), and `incr`, `setnx`, `cas`, `getset`, `jset`, `jdel` and values changed by a script trigger as the value they wrote (with its expiry date), and `delif` and `getdel` as a `del`. A `multi` is one record holding the effects of all its writes, in the WAL of one of its shards, so a replay applies all of them or none. Replaying the WAL therefore gives the same state, without running any trigger again.
+- Writes are journaled as their effect, not as the command: `setex` / `expire` as an absolute date (`setexat` / `expireat`), and `incr`, `setnx`, `cas`, `getset`, `jset`, `jdel`, `jincr` and values changed by a script trigger as the value they wrote (with its expiry date), `getex` as an `expireat`, and `delif` and `getdel` as a `del`. A `take` is a `multi` of these. A `multi` is one record holding the effects of all its writes, in the WAL of one of its shards, so a replay applies all of them or none. Replaying the WAL therefore gives the same state, without running any trigger again.
 - Optional `fsyncOnWrite` to force a synchronous fsync after every write. The commands of a batch share one fsync per shard, and these run at the same time. So do the clients: the writes go on during an fsync, and the next one covers all those made meanwhile, so 16 clients that write to the same shard get about 8 times the throughput of one. A request that writes waits for every shard changed since its last sync, by any client: its write may depend on a value it has read, which must not be lost alone. `call` always counts as a write. A request that only reads does not wait: it can show a value that another client has just written and that a power cut would still lose.
 - Each shard has a write order lock, held from a write until its record is appended. So the records of one key are numbered in the order its writes were applied, even when they come from several threads. A `setby` / `delby` holds the locks of every shard and is logged as one record (or key by key, when a `lim`, a trigger, a replica, an observer or a user's key prefix needs it), and a `multi` those of its shards, always taken in the same order. A `multi` also syncs its record before it changes the index, as the other shards do not sync that WAL before they write their index file: a crash cannot leave a part of it without the record that completes it. Triggers run after the lock is released.
 - On startup, WAL entries are collected, sorted by sequence number, and replayed to rebuild the in-memory state, after which the WAL is cleared. If a value cannot be written during the replay (full disk), the server refuses to start and keeps the WAL: nothing is lost, start it again once there is space.
@@ -112,7 +119,7 @@ ZestDB follows a layered design where each layer is independently testable:
 
 - `observe` reads the same `ReplicationLog`, on a primary or a replica. Each IO thread has one `ObserverHub` for all of its observers: it reads each write once, builds its JSON line once, and gives it to the observers whose rule matches.
 - An observer that resumes from an old number first reads the log on its own, one group of events after the other as its socket takes them. It joins the hub once it has caught up.
-- **Expiries.** The first `observe … on expire` fills an `ExpiryQueue`, the keys that have a TTL sorted by date, which every logged write then keeps up to date under the log's lock. A timer thread looks at it every 50 ms and adds an `expired <key>` event to the log for each date that has passed. That event takes a sequence number but is not in the WAL. A write that finds an expired key adds the event itself, before its own. The key stays in the index until the next compaction. A replica runs its own timer: it gets the events of its primary as an `exists`, which only moves its position.
+- **Expiries.** The first `observe … on expire`, or an `expire` trigger, fills an `ExpiryQueue`, the keys that have a TTL sorted by date, which every logged write then keeps up to date under the log's lock. A timer thread looks at it every 50 ms and adds an `expired <key>` event to the log for each date that has passed. That event takes a sequence number but is not in the WAL. A write that finds an expired key adds the event itself, before its own. The key stays in the index until the next compaction. A replica runs its own timer: it gets the events of its primary as an `exists`, which only moves its position.
 - A writer wakes a hub at most once every 5 ms under load, so the cost of a write hardly depends on the number of observers. Matching runs on the IO threads: many `re` observers slow the sessions that share them.
 
 ## Durability and background maintenance

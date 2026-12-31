@@ -79,6 +79,14 @@ public:
         }
         return db->execCmd(std::format("script load {} \"{}\"", name, quoted), role);
     }
+
+    /// True once `key` holds `value`, within 20 s.
+    bool eventually(const std::string& key, const std::string& value) {
+        for (int i = 0; i < 1000 && db->get(key).response != value; i++) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return db->get(key).response == value;
+    }
 };
 
 TEST_CASE_METHOD(ScriptFixture, "script load registers a function that call runs", "[scripts]") {
@@ -230,6 +238,9 @@ TEST_CASE_METHOD(ScriptFixture, "register_trigger rejects invalid definitions", 
     }
     SECTION("unknown event") {
         REQUIRE(load("t", R"lua(zest.register_trigger{ name = "t", phase = "before", event = "get", fn = function(k, v) return v end })lua").code == ResultType::Code::ScriptError);
+    }
+    SECTION("before an expiry") {
+        REQUIRE(load("t", R"lua(zest.register_trigger{ name = "t", phase = "before", event = "expire", fn = function(k) end })lua").code == ResultType::Code::ScriptError);
     }
     SECTION("unknown mode") {
         REQUIRE(load("t", R"lua(zest.register_trigger{ name = "t", phase = "before", event = "set", mode = "xx", pattern = "a", fn = function(k, v) return v end })lua").code == ResultType::Code::ScriptError);
@@ -559,21 +570,41 @@ TEST_CASE_METHOD(ScriptFixture, "zest.multi applies every command or none", "[sc
         end)
         local function fails(commands, message)
             local done, err = pcall(zest.multi, commands)
-            assert(not done and tostring(err):find(message, 1, true), tostring(err))
+            assert(not done and tostring(err):find(message, 1, true), message .. " expected, not " .. tostring(err))
             assert(not zest.exists("b"))
         end
+        zest.register_function("writes", function()
+            zest.set("n", "5")
+            zest.set("empty", "")
+            zest.set("doc", '{"n":1}')
+            local r = zest.multi({
+                { "incr", "n" }, { "incr", "n", -2 }, { "setnx", "lock", "me", 60 }, { "cas", "n", "4", "40" }, { "delif", "n", "40" },
+                { "jincr", "doc", "/n", 4 }, { "jset", "doc", "/a", "[]" }, { "jdel", "doc", "/a" }, { "getex", "doc", 60 },
+                { "persist", "lock" }, { "expire", "missing", 60 }, { "getex", "missing", 60 }, { "getdel", "empty" },
+            })
+            assert(r[1] == 6 and r[2] == 4 and r[3] == true and r[4] == true and r[5] == true and r[6] == 5)
+            assert(r[7] == true and r[8] == true and r[9] == '{"n":5}' and r[10] == true and r[11] == false and r[12] == nil and r[13] == "")
+            assert(zest.ttl("lock") == -1 and zest.ttl("doc") > 0 and not zest.exists("n"))
+            assert(zest.multi({ { "setnx", "lock", "you" } }) == nil and zest.multi({ { "cas", "lock", "you", "x" } }) == nil)
+            assert(zest.getex("lock", 60) == "me" and zest.ttl("lock") > 0 and zest.getex("missing", 60) == nil)
+            assert(zest.jincr("doc", "/n") == 6 and zest.jincr("doc", "/new", -3) == -3)
+        end)
         zest.register_function("errors", function()
+            zest.set("text", "x")
             fails({}, "a list of commands is expected")
             fails({ { "set", "b", "1" }, nil, { "set", "c", "1" } }, "without nil")
             fails({ { "set", "b", "1" }, "del b" }, "command 2: a table is expected")
-            fails({ { "set", "b", "1" }, { "incr", "n" } }, "command 2: unknown command 'incr'")
+            fails({ { "set", "b", "1" }, { "keys", "n" } }, "command 2: unknown command 'keys'")
             fails({ { "set", "b", 1 } }, "command 1: the value must be a string")
             fails({ { "check", "n", 100 } }, "command 1: the value must be a string")
             fails({ { "set" , "b" } }, "command 1: the value must be a string")
             fails({ { "del" } }, "command 1: the key must be a string")
             fails({ { "set", "b", "1", 1.5 } }, "the ttl must be a whole number")
             fails({ { "set", "b", "1", 0 } }, "positive")
-            fails({ { "set", "b", "1" }, { "set", "c", "" } }, "code 203: command 2 of zest.multi")
+            fails({ { "set", "b", "1" }, { "set", ("c"):rep(300), "1" } }, "code 201: command 2 of zest.multi")
+            fails({ { "set", "b", "1" }, { "incr", "text" } }, "code 205: command 2 of zest.multi")
+            fails({ { "set", "b", "1" }, { "jset", "doc", "nope", "1" } }, "code 114: command 2 of zest.multi")
+            fails({ { "set", "b", "1" }, { "incr", "n", 1.5 } }, "command 2: the increment must be a whole number")
             fails({ { "set", "b", "1" }, { "set", "up:b", "bad" } }, "code 603: command 2 of zest.multi: ")
             -- The transaction is applied, as with zest.set
             local done, err = pcall(zest.multi, { { "set", "late", "1" } })
@@ -581,12 +612,34 @@ TEST_CASE_METHOD(ScriptFixture, "zest.multi applies every command or none", "[sc
         end)
     )lua")
                 .code == ResultType::Code::Success);
-    for (const char* name : { "ok", "conflict", "errors" }) {
+    for (const char* name : { "ok", "conflict", "writes", "errors" }) {
         const ResultType r = db->execCmd(std::format("call {}", name));
         INFO(name << ": " << r.response);
         REQUIRE(r.code == ResultType::Code::Success);
     }
     REQUIRE(load("early", R"lua(zest.multi({ { "set", "a", "1" } }))lua").code == ResultType::Code::ScriptError);
+}
+
+TEST_CASE_METHOD(ScriptFixture, "before triggers see the JSON documents and the conditional writes of a multi", "[scripts][triggers][multi]") {
+    REQUIRE(load("seen", R"lua(
+        zest.register_trigger{ name = "doc", phase = "before", event = "set", mode = "sw", pattern = "doc",
+            fn = function(key, value) if value:find("bad") then error("refused") end return (value:gsub("}$", ',"seen":true}')) end }
+        zest.register_trigger{ name = "keep", phase = "before", event = "del", mode = "eq", pattern = "keep",
+            fn = function() error("kept") end }
+    )lua")
+                .code == ResultType::Code::Success);
+    db->execCmd(R"(s n "1")");
+    db->execCmd(R"(s keep "1")");
+    REQUIRE(db->execCmd("multi\nset doc \"{\\\"n\\\":1}\"\njincr doc /n\nincr n").code == ResultType::Code::Success);
+    const auto doc = nlohmann::json::parse(db->get("doc").response);
+    REQUIRE(doc["n"] == 2);
+    REQUIRE(doc["seen"] == true);
+    REQUIRE(db->get("n").response == "2");
+    REQUIRE(db->execCmd("multi\nincr n\njset doc /a \"\\\"bad\\\"\"").code == ResultType::Code::TriggerRejected);
+    REQUIRE(db->execCmd("multi\nincr n\ndelif keep \"1\"").code == ResultType::Code::TriggerRejected);
+    REQUIRE(db->execCmd("take eq keep").code == ResultType::Code::TriggerRejected);
+    REQUIRE(db->get("n").response == "2");
+    REQUIRE(db->get("keep").response == "1");
 }
 
 TEST_CASE_METHOD(ScriptFixture, "the zest API maps to the database commands", "[scripts][call]") {
@@ -622,6 +675,12 @@ TEST_CASE_METHOD(ScriptFixture, "the zest API maps to the database commands", "[
             for i = 1, 3 do zest.set("p" .. i, "v") end
             assert(zest.count("sw", "p") == 3)
             assert(#zest.keys("sw", "p", 2) == 2)
+            zest.set("p2", "a\0\255")
+            local first = zest.take("sw", "p")
+            assert(#first == 1 and first[1].key == "p1" and first[1].value == "v" and not zest.exists("p1"))
+            local others = zest.take("sw", "p", 10)
+            assert(#others == 2 and others[1].value == "a\0\255" and others[2].key == "p3" and #zest.take("sw", "p") == 0)
+            assert(not pcall(zest.take) and not pcall(zest.take, "sw", "p", 0) and not pcall(zest.take, "zz", "p"))
             zest.del("a")
             assert(zest.get("a") == nil)
             return "ok"
@@ -632,6 +691,32 @@ TEST_CASE_METHOD(ScriptFixture, "the zest API maps to the database commands", "[
     auto r = db->execCmd("call api");
     REQUIRE(r.code == ResultType::Code::Success);
     REQUIRE(r.response == "ok");
+}
+
+TEST_CASE_METHOD(ScriptFixture, "zest.jfind uses the JSON indexes, within the prefix of the caller", "[scripts][call][jfind]") {
+    std::ofstream(testDir / "config.yaml", std::ios::app) << "JsonIndexes:\n  - { prefix: u, pointer: /city }\n";
+    restart();
+    REQUIRE(load("find", R"lua(
+        zest.register_function("find", function(json, lim)
+            local keys = {}
+            for _, row in ipairs(zest.jfind("u", "/city", json, tonumber(lim))) do
+                assert(row.value == zest.get(row.key))
+                keys[#keys + 1] = row.key
+            end
+            return table.concat(keys, " ")
+        end)
+        zest.register_function("unknown", function() zest.jfind("u", "/name", "1") end)
+    )lua")
+                .code == ResultType::Code::Success);
+    for (const char* key : { "u1", "u2", "ua:1" }) {
+        db->execCmd(std::format(R"(s {} "{{\"city\": \"Paris\"}}")", key));
+    }
+    const std::string find = R"(call find "\"Paris\"")";
+    REQUIRE(db->execCmd(find).response == "u1 u2 ua:1");
+    REQUIRE(db->execCmd(find + R"( "2")").response == "u1 u2");
+    REQUIRE(db->execCmd(find, Role::Write, true, "bob", "ua:").response == "ua:1");
+    REQUIRE(db->execCmd(R"(call find "1")").response.empty());
+    REQUIRE(db->execCmd("call unknown").response.find("code 215") != std::string::npos);
 }
 
 TEST_CASE_METHOD(ScriptFixture, "writes made by a procedure survive a restart", "[scripts][call]") {
@@ -1068,7 +1153,7 @@ public:
 };
 
 TEST_CASE_METHOD(ExamplesFixture, "every example script loads together with the others", "[scripts][examples]") {
-    REQUIRE(loadedCount == 12);
+    REQUIRE(loadedCount == 13);
 }
 
 TEST_CASE_METHOD(ExamplesFixture, "example getting_started", "[scripts][examples]") {
@@ -1183,6 +1268,28 @@ TEST_CASE_METHOD(ExamplesFixture, "example sessions", "[scripts][examples]") {
     REQUIRE(call(R"(call session_close "tok-1")") == "unknown");
     REQUIRE(call(R"(call session_touch "tok-1" "60")") == "expired");
     REQUIRE(call("call sessions_active") == "0");
+}
+
+TEST_CASE_METHOD(ExamplesFixture, "example reservations", "[scripts][examples]") {
+    call(R"(s stock:chair "3")");
+    REQUIRE(call(R"(call hold "cart-1" "chair" "2" "600")") == "held");
+    REQUIRE(call(R"(call hold "cart-2" "chair" "2" "600")") == "out of stock");
+    REQUIRE(call(R"(jget held:cart-1 "/quantity")") == "2");
+    REQUIRE(call(R"(call hold_confirm "cart-1")") == "confirmed");
+    REQUIRE(db->execCmd(R"(call hold_confirm "cart-1")").code == ResultType::Code::ScriptError);
+    REQUIRE(call("g stock:chair") == "1");
+
+    REQUIRE(call(R"(call hold "cart-2" "chair" "1" "1")") == "held");
+    REQUIRE(db->execCmd(R"(call hold "cart-2" "chair" "1" "1")").code == ResultType::Code::ScriptError);
+    REQUIRE(call("g stock:chair") == "0");
+    REQUIRE(eventually("stock:chair", "1")); // the hold expired
+    REQUIRE(db->execCmd("g held:cart-2").code == ResultType::Code::KeyNotFound);
+
+    REQUIRE(call(R"(call hold "cart-3" "chair" "1" "600")") == "held");
+    REQUIRE(call("call holds_sweep") == "0");
+    call("d hold:cart-3"); // as if it had expired while the server was stopped
+    REQUIRE(call("call holds_sweep") == "1");
+    REQUIRE(call("g stock:chair") == "1");
 }
 
 TEST_CASE_METHOD(ExamplesFixture, "example locks", "[scripts][examples]") {
@@ -1617,4 +1724,149 @@ TEST_CASE_METHOD(ScriptFixture, "zest refuses a ttl too large for a date", "[scr
     }
     REQUIRE(db->execCmd("call expire \"4294967295\"").response == "true");
     REQUIRE(db->get("k").response == "old");
+}
+
+TEST_CASE_METHOD(ScriptFixture, "zest.now, zest.json_decode and zest.json_encode", "[scripts][zest]") {
+    REQUIRE(load("json", R"lua(
+        local defaults = zest.json_decode('{"retries":3}') -- allowed while loading
+        zest.register_function("now", zest.now)
+        zest.register_function("again", function(text) return zest.json_encode(zest.json_decode(text)) end)
+        zest.register_function("check", function()
+            local doc = zest.json_decode('{"n":7,"x":1.5,"s":"\\u00e9","l":[1,null,[]],"none":null,"yes":true}')
+            assert(defaults.retries == 3 and math.type(doc.n) == "integer" and doc.x == 1.5 and doc.s == "é" and doc.yes == true)
+            assert(#doc.l == 3 and doc.l[2] == zest.null and doc.none == zest.null and doc.other == nil)
+            doc.l[#doc.l + 1] = { a = 1 }
+            doc.n = nil
+            return zest.json_encode(doc)
+        end)
+        zest.register_function("bad", function(which)
+            local loop = {}
+            loop.loop = loop
+            local doubled = {}
+            for _ = 1, 100 do doubled = { doubled, doubled } end
+            zest.json_encode(({ key = { [2] = 1 }, hole = { 1, nil, 3, x = 1 }, mix = { 1, x = 1 }, fn = { print }, nan = 0 / 0, inf = 1 / 0,
+                                loop = loop, doubled = doubled, bytes = "\255" })[which])
+        end)
+        zest.register_function("add_tag", function(key, tag)
+            repeat
+                local text = zest.get(key)
+                local doc = zest.json_decode(text or '{"tags":[]}')
+                doc.tags[#doc.tags + 1] = tag
+                doc.updated = zest.now()
+                local new = zest.json_encode(doc)
+                local done = text and zest.cas(key, text, new) or not text and zest.setnx(key, new)
+            until done -- false: another client changed the document meanwhile, start over
+        end)
+        zest.register_function("memory", function() return #zest.json_decode("[" .. ("{},"):rep(2000000) .. "0]") end)
+    )lua")
+                .code == ResultType::Code::Success);
+
+    const auto before = static_cast<long long>(nowMs());
+    const long long now = std::stoll(db->call("now", {}).response);
+    REQUIRE(now >= before);
+    REQUIRE(now <= static_cast<long long>(nowMs()));
+
+    REQUIRE(db->call("check", {}).response == R"({"l":[1,null,[],{"a":1}],"none":null,"s":"é","x":1.5,"yes":true})");
+    for (const std::string text : { R"({"a":{},"b":[],"c":[[[]],{"d":[{}]}]})", "[]", "{}", "null", "3.0", "-9223372036854775808", "\"a\\u0000b\"", R"({"":"","1":2})" }) {
+        INFO(text);
+        const ResultType r = db->call("again", { text });
+        REQUIRE(r.code == ResultType::Code::Success);
+        REQUIRE(r.response == text);
+    }
+    REQUIRE(db->call("again", { std::string(200, '[') + std::string(200, ']') }).code == ResultType::Code::Success);
+    for (const std::string& text : { std::string(), std::string("{"), std::string("[1,]"), std::string("1 2"), std::string("\"\xff\""), std::string("1e999"), std::string(201, '[') + std::string(201, ']') }) {
+        INFO(text);
+        const ResultType r = db->call("again", { text });
+        REQUIRE(r.code == ResultType::Code::ScriptError);
+        REQUIRE(r.response.find("zest.json_decode: ") != std::string::npos);
+        REQUIRE_FALSE(r.response.ends_with("zest.json_decode: "));
+    }
+    REQUIRE(db->call("add_tag", { "doc", "a" }).code == ResultType::Code::Success); // the sample of docs/scripting.md
+    REQUIRE(db->call("add_tag", { "doc", "b" }).code == ResultType::Code::Success);
+    REQUIRE(db->get("doc").response.starts_with(R"({"tags":["a","b"],"updated":1)"));
+    for (const char* which : { "key", "hole", "mix", "fn", "nan", "inf", "loop", "bytes" }) {
+        INFO(which);
+        REQUIRE(db->call("bad", { which }).code == ResultType::Code::ScriptError);
+    }
+    REQUIRE(db->call("bad", { "doubled" }).code == ResultType::Code::ScriptLimitExceeded); // 2^100 tables in JSON
+    REQUIRE(db->call("memory", {}).code == ResultType::Code::ScriptLimitExceeded);
+    REQUIRE(db->call("again", { "[1]" }).response == "[1]");
+}
+
+TEST_CASE_METHOD(ScriptFixture, "an expire trigger runs once a key has expired", "[scripts][triggers][ttl]") {
+    REQUIRE(db->execCmd(R"(setex s:early 2 "v")").code == ResultType::Code::Success); // before the script
+    REQUIRE(load("lib", R"lua(
+        zest.register_trigger{ name = "gone", phase = "after", event = "expire", mode = "sw", pattern = "s:",
+            fn = function(key)
+                if key == "s:bad" then error("no luck") end
+                assert(zest.get(key) == nil and zest.caller() == nil)
+                zest.incr("gone:" .. key)
+            end }
+        zest.register_trigger{ name = "seen", phase = "after", event = "set", mode = "sw", pattern = "gone:",
+            fn = function(key, value) zest.set("seen", key) end }
+    )lua")
+                .code == ResultType::Code::Success);
+    REQUIRE(eventually("gone:s:early", "1"));
+    REQUIRE(eventually("seen", "gone:s:early")); // what it writes fires the other triggers
+
+    REQUIRE(db->execCmd(R"(setex s:bad 1 "v")").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd(R"(setex s:deleted 2 "v")").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd("d s:deleted").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd(R"(setex s:kept 2 "v")").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd("persist s:kept").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd(R"(setex other 1 "v")").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd(R"(setex s:last 3 "v")").code == ResultType::Code::Success);
+    REQUIRE(eventually("gone:s:last", "1"));  // the error of `s:bad` stopped nothing
+    REQUIRE(db->count({}).affectedRows == 4); // s:kept, seen and one gone: for each of the two others
+
+    // They stay on after a restart, and after a restore, which forgets the dates
+    restart();
+    REQUIRE(db->execCmd(R"(setex s:restart 1 "v")").code == ResultType::Code::Success);
+    REQUIRE(eventually("gone:s:restart", "1"));
+    REQUIRE(db->execCmd("save").code == ResultType::Code::Success);
+    const std::string archive = nlohmann::json::parse(db->execCmd("lsaves").response).at(0);
+    REQUIRE(db->execCmd("restore " + archive).code == ResultType::Code::Success);
+    REQUIRE(db->execCmd(R"(setex s:restored 1 "v")").code == ResultType::Code::Success);
+    REQUIRE(eventually("gone:s:restored", "1"));
+}
+
+TEST_CASE_METHOD(ScriptFixture, "a scheduled function runs on its own until its script is dropped", "[scripts][schedule]") {
+    REQUIRE(load("bad", R"lua(zest.register_schedule("f", 0, function() end))lua").code == ResultType::Code::ScriptError);
+    REQUIRE(load("bad", R"lua(zest.register_function("f", print) zest.register_schedule("f", 1, print))lua").code == ResultType::Code::ScriptError);
+    REQUIRE(load("jobs", R"lua(
+        zest.register_schedule("fails", 1, function() error("no luck") end)
+        zest.register_schedule("tick", 1, function(...)
+            assert(select("#", ...) == 0 and zest.caller() == nil)
+            return zest.incr("ticks")
+        end)
+        zest.register_schedule("yearly", 31536000, function() return zest.incr("years") end)
+    )lua")
+                .code == ResultType::Code::Success);
+    REQUIRE(eventually("ticks", "2"));
+    REQUIRE(db->execCmd("call yearly").response == "1"); // also a function like the others
+    restart();
+    REQUIRE(eventually("ticks", "4"));
+    REQUIRE(db->get("years").response == "1");
+
+    REQUIRE(db->dropScript("jobs").code == ResultType::Code::Success);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // the end of a run in progress
+    const std::string ticks = db->get("ticks").response;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    REQUIRE(db->get("ticks").response == ticks);
+}
+
+TEST_CASE_METHOD(EngineFixture, "ScriptEngine::due gives the functions with a round date since the last look", "[scripts][engine][schedule]") {
+    REQUIRE(engine
+                .load("lib", R"lua(
+        zest.register_function("never", print)
+        zest.register_schedule("minute", 60, print)
+        zest.register_schedule("hour", 3600, print)
+    )lua")
+                .code == ResultType::Code::Success);
+    using Names = std::vector<std::string>;
+    REQUIRE(engine.due(3600, 3659).empty());
+    REQUIRE(engine.due(3659, 3660) == Names{ "minute" });
+    REQUIRE(engine.due(7199, 7200) == Names{ "minute", "hour" });
+    REQUIRE(engine.due(7100, 20000) == Names{ "minute", "hour" }); // once, however many were missed
+    REQUIRE(engine.due(7200, 3500).empty());                       // the clock went back
 }

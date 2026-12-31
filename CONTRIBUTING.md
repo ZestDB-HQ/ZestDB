@@ -11,7 +11,7 @@ Bug reports, ideas and pull requests are welcome.
 1. Fork the repository, and create a branch from `dev`.
 2. Build and test it with `make` and `make tests`. [Building and testing](docs/building.md) lists the requirements and the Windows commands.
 3. Format the code with `make format` (clang-format 21).
-4. Open a pull request into `dev`. `main` only receives the releases.
+4. Open a pull request into `dev`: GitHub suggests `main`, which only receives the releases, so change the base branch.
 
 A maintainer has to approve the CI run of a pull request that comes from a fork. The CI builds and tests on Linux and Windows, then checks the format, clang-tidy and the sanitizers. Every check must pass, and every review comment must be resolved, before the merge.
 

@@ -1,4 +1,4 @@
-<!-- The target is `dev`; `main` only receives the releases. -->
+<!-- Check the base branch above: it must be `dev`, and GitHub suggests `main`, which only receives the releases. -->
 
 ## What this changes, and why
 

@@ -34,6 +34,16 @@ namespace {
         return same && it == expected.end();
     }
 
+    bool sameBackFrom(const KeyTree& tree, const Reference& expected, const std::string& end) {
+        auto it = end.empty() ? expected.end() : expected.lower_bound(end);
+        bool same = true;
+        tree.scanBack(end, [&](std::string_view key, const Location& loc) {
+            same = it != expected.begin() && (--it)->first == key && isAt(loc, it->second);
+            return same;
+        });
+        return same && it == expected.begin();
+    }
+
     /// Few different bytes, among them the smallest and the largest, so that keys share prefixes and collide.
     /// Some belong to a family that shares a short or a very long prefix.
     std::string randomKey(std::mt19937& rng) {
@@ -77,7 +87,7 @@ TEST_CASE("KeyTree does the same as std::map", "[keytree]") {
         same = same && tree.size() == expected.size() && found.has_value() == (it != expected.end()) && (!found || isAt(*found, it->second));
         if (i % 5000 == 0) {
             i % 10000 == 0 ? tree.shrink() : tree.squeeze();
-            same = same && sameFrom(tree, expected, "") && sameFrom(tree, expected, probe);
+            same = same && sameFrom(tree, expected, "") && sameFrom(tree, expected, probe) && sameBackFrom(tree, expected, "") && sameBackFrom(tree, expected, probe);
         }
     }
     REQUIRE(same);

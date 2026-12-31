@@ -22,10 +22,11 @@ namespace Zest {
         After
     };
 
-    /// Which write a trigger watches.
+    /// What a trigger watches: a write, or the end of a TTL.
     enum class TriggerEvent {
         Set,
-        Del
+        Del,
+        Expire // `after` only: the key is already gone
     };
 
     /// A trigger registered by a script. The Lua function itself lives in each thread's Lua state, found by `name`.
@@ -42,6 +43,7 @@ namespace Zest {
     struct ScriptFunction {
         std::string name;
         std::string script;
+        int64_t every = 0; // seconds between two runs by the server itself, 0 for none
     };
 
     /// Lua scripting: loads the scripts of `<DbPath>/scripts/`, keeps the registry of their functions and triggers,
@@ -118,7 +120,12 @@ namespace Zest {
         /// Runs the `before` triggers of `event` that match `key`. For `set`, each one receives `value` and returns the
         /// value to store, which replaces `value`. An error raised by a trigger gives TriggerRejected with its message.
         ResultType before(TriggerEvent event, const std::string& key, std::string& value);
-        /// Runs the `after` triggers of `event` that match `key`, with the value that was stored (empty for `del`).
+        /// True if a trigger of the `expire` event is loaded. As cheap as hasTriggers().
+        bool hasExpiryTriggers() const;
+        /// The scheduled functions to run at `now`, the previous look being at `last` (in seconds since the epoch): those with
+        /// a multiple of their period in between, so that a restart or a reload does not delay them.
+        std::vector<std::string> due(int64_t last, int64_t now) const;
+        /// Runs the `after` triggers of `event` that match `key`, with the value that was stored (empty for the other events).
         ResultType after(TriggerEvent event, const std::string& key, const std::string& value);
 
         /// Runs the function `name` with `args` as Lua strings. Its first return value, converted with `tostring`, is
@@ -150,6 +157,8 @@ namespace Zest {
         std::vector<std::pair<std::string, bool>> matchingTriggers(TriggerPhase phase, TriggerEvent event, std::string_view key) const;
         /// Updates the `quick` of the trigger `name`, which was `known`, after a run that began at `start`.
         void recordRun(const std::string& name, bool known, std::chrono::steady_clock::time_point start);
+        /// Updates the flags below after a change of the registry; the caller holds registryMtx.
+        void registryChanged();
         /// 1 to 64 letters, digits, `_` or `-`: a name that is safe as a file name.
         static bool isValidName(std::string_view name);
 
@@ -162,6 +171,7 @@ namespace Zest {
 
         std::atomic<uint64_t> generation{ 0 }; // bumped on every change; a thread whose state is older rebuilds it
         std::atomic<bool> anyTrigger{ false };
+        std::atomic<bool> anyExpiryTrigger{ false };
     };
 
 } // namespace Zest

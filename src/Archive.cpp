@@ -394,6 +394,7 @@ namespace Zest {
                 // The dates are those of the previous data: the next observer that wants the expiries reads them again
                 std::lock_guard<std::mutex> logLock(this->replicationLog->lock());
                 this->expiries.clear();
+                this->expiredKeys.clear();
                 this->followsExpiries = false;
                 this->expiriesSince.reset();
             }

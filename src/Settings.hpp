@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 // Fixed at compile time: the shard of a key depends on it, so changing it makes an existing database unreadable
 #define NUM_SHARDS 32
@@ -30,6 +31,7 @@ namespace Zest {
         std::string from;                           // the first key of the range
         std::string to;                             // the first key after the range, empty for no end
         unsigned int limit = UINT_MAX;              // `lim <n>`, UINT_MAX without one
+        bool reverse = false;                       // `rev`: the last keys first
         // Set by ShardManager during a command that returns the matching keys: the bytes every shard has added to the reply
         std::atomic<size_t>* replySize = nullptr;
         // With a regex only: nanoseconds it may still use, over all the threads. Each key brings TIME_PER_KEY, so that a large
@@ -54,9 +56,24 @@ namespace Zest {
             this->endBefore(key + '\0');
         }
 
-        /// Also requires the key to sort after `key` (`after <key>`), in byte order.
+        /// Also requires the key to be between `first` and `last`, both included, in byte order.
+        void restrictToRange(const std::string& first, const std::string& last) {
+            this->from = std::max(this->from, first);
+            this->endBefore(last + '\0');
+        }
+
+        /// Also requires the key to come after `key` (`after <key>`): in byte order, or before it with `reverse`.
         void startAfter(const std::string& key) {
-            this->from = std::max(this->from, key + '\0');
+            if (this->reverse) {
+                this->endBefore(key);
+            } else {
+                this->from = std::max(this->from, key + '\0');
+            }
+        }
+
+        /// True if `a` comes before `b` in the reply.
+        bool isBefore(std::string_view a, std::string_view b) const {
+            return this->reverse ? b < a : a < b;
         }
 
         bool matches(std::string_view key) const {
@@ -126,6 +143,7 @@ namespace Zest {
             NotJson = 212,
             PathNotFound = 213,
             HistoryLost = 214,
+            IndexNotFound = 215,
 
             AuthFailed = 300,
             PermissionDenied = 301,
@@ -193,6 +211,14 @@ namespace Zest {
         bool operator==(const ReplicationSettings&) const = default;
     };
 
+    /// An entry of `JsonIndexes`: finds the keys that start with `prefix` by the value at `pointer` in their JSON.
+    struct JsonIndexSettings {
+        std::string prefix;
+        std::string pointer;
+
+        bool operator==(const JsonIndexSettings&) const = default;
+    };
+
     /// The configuration read from config.yaml (see docs/configuration.md for each field).
     /// Each shard keeps a copy in which DbPath, IndexPath and WalPath point to its own files.
     /// The initial values are the defaults of a field missing from config.yaml (loadConfig reads them from here).
@@ -233,6 +259,8 @@ namespace Zest {
         bool jsonOnly = false;
         bool readOnly = false;
         bool fsyncOnWrite = true;
+
+        std::vector<JsonIndexSettings> JsonIndexes;
 
         UserLimits defaultLimits; // the top-level rateLimit, burst and bandwidthLimit, for the users that set none
 

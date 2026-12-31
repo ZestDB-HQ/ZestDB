@@ -159,7 +159,7 @@ In CI, the summary is shown on the run's page and the HTML report is attached as
   - from `main`: the image as `latest`, `<version>` and `sha-<commit>`, for amd64 and arm64, and a [GitHub release](https://github.com/ZestDB-HQ/ZestDB/releases) with the binaries for Linux and Windows (x64) and the messages of the commits since the last one;
   - from `dev`: the image as `dev` and `dev-sha-<commit>`, for amd64 only.
 
-  It needs the `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` repository secrets.
+  It needs the secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` in the environment `docker-hub`, which only `main` and `dev` can use.
 
 To spare the machines of GitHub:
 
@@ -199,11 +199,13 @@ zensical serve
 `main` and `dev` are protected by two repository rulesets:
 
 - no direct push: every change goes through a pull request (no approval required);
-- the checks must pass: `build`, `build-windows` and `docker` on both, plus `format`, `clang-tidy`, `sanitize-asan` and `sanitize-tsan` on `dev` (`coverage` and `build-arm64` do not block a merge);
+- the checks must pass: `build`, `build-windows`, `docker`, `format`, `clang-tidy`, `sanitize-asan` and `sanitize-tsan` on both, plus `build-arm64` on `main` (`coverage` does not block a merge);
 - review threads must be resolved;
 - no force-push, no deletion.
 
 The branch must be up to date with its target, and only merge commits are allowed. This keeps `main` and `dev` sharing their history, which squashing would break.
+
+A third ruleset forbids moving or deleting a tag `v*`, as `release.yml` finds the next version from them.
 
 ## Project structure
 

@@ -192,14 +192,14 @@ zensical serve
 
 | Branch | Role | Receives pull requests from |
 | --- | --- | --- |
-| `main` | Released code; each merge publishes a version | `release/*` and `hotfix/*` branches (or `dev`) |
-| `dev` | Integration of the next release; each merge publishes `dev` | feature branches, and `main` after a hotfix |
+| `main` | Released code; each merge that changes the server publishes a version | `release/*` and `hotfix/*` branches (or `dev`) |
+| `dev` | Integration of the next release; each merge that changes the server publishes the `dev` image | feature branches, and `main` after a hotfix |
 | anything else | Work in progress, no rules | |
 
 `main` and `dev` are protected by two repository rulesets:
 
 - no direct push: every change goes through a pull request (no approval required);
-- the checks must pass: `build`, `build-windows` and `docker` on both, plus `format`, `clang-tidy`, `sanitize-asan` and `sanitize-tsan` on `dev` (`coverage` is informative);
+- the checks must pass: `build`, `build-windows` and `docker` on both, plus `format`, `clang-tidy`, `sanitize-asan` and `sanitize-tsan` on `dev` (`coverage` and `build-arm64` do not block a merge);
 - review threads must be resolved;
 - no force-push, no deletion.
 
@@ -213,7 +213,7 @@ The branch must be up to date with its target, and only merge commits are allowe
 ├── config.yaml                   # runtime configuration
 ├── Dockerfile                    # multi-stage image build
 ├── docker/config.yaml            # default configuration of the image
-├── .github/workflows/            # CI, release and documentation pipelines
+├── .github/                      # CI, release and documentation pipelines
 ├── docs/                         # documentation
 ├── mkdocs.yml                    # documentation site (with requirements-docs.txt)
 ├── src/                          # C++ source

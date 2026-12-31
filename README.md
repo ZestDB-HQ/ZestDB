@@ -23,7 +23,7 @@ make            # builds bin/zestdb; CMake downloads the dependencies
 ./bin/zestdb    # starts the server (port 7321), the HTTP stats (port 1237) and a REPL
 ```
 
-The binaries for Linux and Windows (x64) are on the [releases page](https://github.com/ZestDB-HQ/ZestDB/releases). On Linux, they need glibc 2.38 and OpenSSL 3 (Ubuntu 24.04, Debian 13 or later).
+The binaries for Linux and Windows (x64) are on the [releases page](https://github.com/ZestDB-HQ/ZestDB/releases). On Linux, they need glibc 2.38 and OpenSSL 3 (Ubuntu 24.04, Debian 13 or later). Their `config.yaml` has no user account and accepts every address: add your users to it.
 
 Or with Docker:
 
@@ -44,7 +44,7 @@ zestdb> incr visits
 {"affectedRows":1,"code":0,"response":"1"}
 ```
 
-The provided `config.yaml` has a development account (`bob`/`bob`) and only accepts local connections. Replace the account before opening the server to other addresses.
+The `config.yaml` of the repository has a development account (`bob`/`bob`) and only accepts local connections. Replace the account before opening the server to other addresses.
 
 ## Clients
 
@@ -78,7 +78,7 @@ Also as a website with search: **<https://zestdb-hq.github.io/ZestDB/>**
 | [Return codes](docs/return-codes.md) | Every response code |
 | [Operations](docs/operations.md) | Docker, connections, archives, replication, slow commands, health checks, monitoring, audit log |
 | [Architecture](docs/architecture.md) | How the storage engine works |
-| [Building and testing](docs/building.md) | Dependencies, Windows build, tests, CI, branches |
+| [Building and testing](docs/building.md) | Dependencies, Windows build, tests, CI, releases, branches |
 | [Benchmarks](docs/benchmarks.md) | Full results and how to run them |
 | [Examples](examples/) | One for each feature: Lua and Python scripts, a FastAPI app, TLS, replication, Prometheus and Grafana, and a full shop with an admin panel |
 

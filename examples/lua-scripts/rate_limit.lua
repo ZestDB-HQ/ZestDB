@@ -1,8 +1,7 @@
 -- Rate limiting with a counter and a TTL (fixed window).
 --
 -- The first request of a window creates the counter and gives it the window as
--- TTL; when it expires, the next request starts a new window. Scripts have no
--- clock (os is not available): the TTL is the clock.
+-- TTL; when it expires, the next request starts a new window.
 --
 --   call allow "api-key-42" "100" "60"   -> "allowed" for the first 100 calls of the minute,
 --                                           then "blocked:<seconds before the window resets>"

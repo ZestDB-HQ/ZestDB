@@ -26,7 +26,7 @@ ZestDB follows a layered design where each layer is independently testable:
 ```
 
 - `ZestDB` is the main facade: it parses commands, applies validation rules, and coordinates shards. It also owns the HTTP server and the background flush/archive threads. Its code is split by concern: `Commands.cpp` (parsing, and a table that maps each command name to its handler, required role and locking), `Config.cpp`, `Archive.cpp`, `Auth.cpp` and `Metrics.cpp`.
-- `ScriptEngine` holds the Lua scripts, their functions and triggers, with one Lua state per server thread (see [scripting](scripting.md)).
+- `ScriptEngine` holds the Lua scripts, their functions and triggers, with one Lua state per thread that runs them (see [scripting](scripting.md)).
 - `ShardManager` routes each key to a shard by hash and parallelizes bulk operations over the thread pool.
 - Each `Shard` owns a self-contained storage engine (index, segments, cache, WAL) and a background compactor thread.
 
@@ -41,6 +41,7 @@ ZestDB follows a layered design where each layer is independently testable:
 - Global flush thread: periodic disk synchronization.
 - Global archive (save) thread: periodic database zipping.
 - Thread pool: parallel execution of the pattern commands (`getby`, `setby`, `delby`, `count`, `keys`), one task per shard. A flush starts its own four threads, so that these commands do not wait for the disk.
+- Script thread, except on a replica: every 100 ms, it runs the `expire` triggers of the keys that have expired, then the scheduled functions that are due.
 - Replicator thread, on a replica only: the link to the primary (see [replication](#replication)).
 - Shared-mutex (`shared_mutex`) per shard allows concurrent reads while serializing writes.
 
@@ -118,7 +119,7 @@ ZestDB follows a layered design where each layer is independently testable:
 
 - `observe` reads the same `ReplicationLog`, on a primary or a replica. Each IO thread has one `ObserverHub` for all of its observers: it reads each write once, builds its JSON line once, and gives it to the observers whose rule matches.
 - An observer that resumes from an old number first reads the log on its own, one group of events after the other as its socket takes them. It joins the hub once it has caught up.
-- **Expiries.** The first `observe … on expire` fills an `ExpiryQueue`, the keys that have a TTL sorted by date, which every logged write then keeps up to date under the log's lock. A timer thread looks at it every 50 ms and adds an `expired <key>` event to the log for each date that has passed. That event takes a sequence number but is not in the WAL. A write that finds an expired key adds the event itself, before its own. The key stays in the index until the next compaction. A replica runs its own timer: it gets the events of its primary as an `exists`, which only moves its position.
+- **Expiries.** The first `observe … on expire`, or an `expire` trigger, fills an `ExpiryQueue`, the keys that have a TTL sorted by date, which every logged write then keeps up to date under the log's lock. A timer thread looks at it every 50 ms and adds an `expired <key>` event to the log for each date that has passed. That event takes a sequence number but is not in the WAL. A write that finds an expired key adds the event itself, before its own. The key stays in the index until the next compaction. A replica runs its own timer: it gets the events of its primary as an `exists`, which only moves its position.
 - A writer wakes a hub at most once every 5 ms under load, so the cost of a write hardly depends on the number of observers. Matching runs on the IO threads: many `re` observers slow the sessions that share them.
 
 ## Durability and background maintenance

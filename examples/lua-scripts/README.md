@@ -11,6 +11,7 @@ Each file is a complete script you can load as is. Together they cover the whole
 | [`bank.lua`](bank.lua) | Deposits, withdrawals and transfers between accounts, in a transaction |
 | [`rate_limit.lua`](rate_limit.lua) | Limit an API key to N requests per minute |
 | [`sessions.lua`](sessions.lua) | Login sessions with a sliding expiration |
+| [`reservations.lua`](reservations.lua) | Stock held for a cart, given back when the hold expires, with an hourly check |
 | [`locks.lua`](locks.lua) | A lock shared between workers |
 | [`tokens.lua`](tokens.lua) | Password resets that work once, API keys replaced without a cut |
 | [`profiles.lua`](profiles.lua) | User profiles in JSON, changed one field at a time |

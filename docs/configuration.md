@@ -73,7 +73,7 @@ Every key stays in memory, whatever the size of its value: about 25 bytes for a 
 - The room of the deleted keys is used again at once. That of expired keys comes back when a write needs it, a few seconds after they expire.
 - Nothing already stored is lost: a restart, a `restore` and the writes a replica receives ignore the limit.
 
-The server also needs `CacheMemory`, about 20 MB of its own and, once a replica or an `observe` has connected, the last `historySize` writes with their values, up to 256 MB, until none has been connected for an hour. An `observe … on expire` adds about 200 bytes per key that has a TTL. Keep the total under the memory of the machine or the container. The metric `zestdb_index_bytes` shows how much the keys take.
+The server also needs `CacheMemory`, about 20 MB of its own and, once a replica or an `observe` has connected, the last `historySize` writes with their values, up to 256 MB, until none has been connected for an hour. An `observe … on expire` adds about 200 bytes per key that has a TTL. An `expire` [trigger](scripting.md#expiries) takes both for as long as it is loaded. Keep the total under the memory of the machine or the container. The metric `zestdb_index_bytes` shows how much the keys take.
 
 ## JSON indexes
 

@@ -138,7 +138,7 @@ jfind user: /address/city "\"Paris\"" lim 100    # the first 100, then `after` t
 ## Expiration (TTL)
 
 - `setex`, `expire`, `ttl` and `persist` give keys a time to live; the expiry is stored as an absolute date in the index.
-- Expired keys are invisible to every command and are dropped at the next compaction. An [`observe … on expire`](#observing-keys) tells when a key expires.
+- Expired keys are invisible to every command and are dropped at the next compaction. An [`observe … on expire`](#observing-keys) tells when a key expires, and a Lua [trigger](scripting.md#expiries) can react to it.
 
 ## Atomic operations
 
@@ -286,7 +286,7 @@ observe sw sensor: from 5f0c...e1 1043    # also the changes made since number 1
 - Several `observe` can share a connection, up to 64 (code `111` past that), sent together or later. A change that several of them want is sent once. To stop one, close the connection.
 - Without `from`, only the changes made after the reply are sent.
 - It works on a replica too, with the writes it receives from its primary.
-- The first `observe` makes the server keep its last `historySize` writes in memory. Meanwhile, `setby` and `delby` are logged key by key, which makes them slower on many keys. Both stop once no `observe` nor replica has been connected for an hour.
+- The first `observe` makes the server keep its last `historySize` writes in memory. Meanwhile, `setby` and `delby` are logged key by key, which makes them slower on many keys. Both stop once no `observe` nor replica has been connected for an hour, unless an `expire` [trigger](scripting.md#expiries) is loaded.
 - The first `on expire` reads the TTL of every key, about 1.5 seconds for a million keys that have one. The other connections go on meanwhile. The dates then stay in memory, about 200 bytes per key with a TTL, until then or a `restore`.
 
 ### Resuming after a disconnection

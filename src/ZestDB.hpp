@@ -478,10 +478,13 @@ namespace Zest {
         /// it writes after its date. The caller holds the log's lock and the write order lock of the keys.
         /// @return the changed keys and the dates they had, to put back if the record cannot be written.
         std::vector<std::pair<std::string, uint64_t>> followExpiries(const std::string& command);
-        /// Adds the expiry of `key` to the replication log; the caller holds the log's lock.
+        /// Adds the expiry of `key` to the replication log, and to `expiredKeys` for the triggers; the caller holds the log's lock.
         void pushExpiry(const std::string& key);
         /// Adds the expiry of every key whose date has passed to the replication log.
         void logExpiries();
+        /// Runs the `expire` triggers of the keys that expired since the last call, then the scheduled functions due since `last`
+        /// (in seconds since the epoch), which becomes now.
+        void runDueScripts(int64_t& last);
 
         /// Deletes what a crash during an archive or a restore left. Only once the database is open: `.restore-previous` may be
         /// the only good copy until then.
@@ -555,6 +558,7 @@ namespace Zest {
         bool followsExpiries = false;                          // `expiries` follows the writes
         std::mutex expiryStartMtx;                             // held by a whole startExpiryEvents()
         std::optional<uint64_t> expiriesSince;                 // what startExpiryEvents() returned; guarded by expiryStartMtx or an exclusive writeMtx
+        std::vector<std::string> expiredKeys;                  // whose `expire` triggers must run; guarded by the replication log's lock
         std::unique_ptr<Replicator> replicator;                // on a replica only
         std::filesystem::path configDir;
         std::string historyId;
@@ -576,6 +580,7 @@ namespace Zest {
         std::jthread flushThread;
         std::jthread saveThread;
         std::jthread expiryThread; // runs logExpiries(), from the first startExpiryEvents() on
+        std::jthread scriptThread; // runs runDueScripts(), except on a replica
     };
 
     /// Hex-encoded SHA-256 of `str`.

@@ -4,6 +4,7 @@
 #include <cctype>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <cstdlib>
 #include <format>
 #include <fstream>
@@ -27,6 +28,8 @@ namespace Zest {
         constexpr int HOOK_STEP = 1000;                   // the instruction hook runs every HOOK_STEP instructions
         constexpr size_t MAX_MEMORY = size_t{ 64 } << 20; // per Lua state, so per server thread
         constexpr int MAX_DEPTH = 16;                     // scripts and triggers nested in one another
+        constexpr size_t MAX_JSON_DEPTH = 200;            // arrays and objects nested in one another
+        constexpr const char* JSON_ARRAY = "zest.array";  // metatable of the decoded arrays: an empty one stays an array
         // Starts every limit message. It is also how a limit is recognised after crossing Lua frames: a nested call
         // fails, its message becomes a Lua error, and the outer call finds the mark in it.
         constexpr const char* LIMIT_MARK = "script limit reached";
@@ -151,6 +154,156 @@ namespace Zest {
             ZestLog(LogLevel::Debug, std::format("Script {}: {}", what, full));
             const std::string message = full.substr(0, full.find("\nstack traceback:"));
             return { outOfMemory || message.find(LIMIT_MARK) != std::string::npos ? ResultType::Code::ScriptLimitExceeded : fallback, message };
+        }
+
+        /// Builds the Lua value of a JSON text on the stack while nlohmann parses it: only Lua, which has a memory limit, holds it.
+        struct JsonReader {
+            lua_State* L;
+            std::vector<lua_Integer> open = {}; // the open arrays, with their size so far, and objects, with -1
+            std::string error = "";
+
+            /// Puts the value on top of the stack in the open array or object.
+            bool add() {
+                if (!this->open.empty() && this->open.back() < 0) {
+                    lua_rawset(this->L, -3);
+                } else if (!this->open.empty()) {
+                    lua_rawseti(this->L, -2, ++this->open.back());
+                }
+                return true;
+            }
+
+            bool null() {
+                lua_pushlightuserdata(this->L, nullptr);
+                return this->add();
+            }
+
+            bool boolean(bool value) {
+                lua_pushboolean(this->L, value);
+                return this->add();
+            }
+
+            bool number_integer(int64_t value) {
+                lua_pushinteger(this->L, value);
+                return this->add();
+            }
+
+            bool number_unsigned(uint64_t value) {
+                return value <= INT64_MAX ? this->number_integer(static_cast<int64_t>(value)) : this->number_float(static_cast<double>(value), "");
+            }
+
+            bool number_float(double value, const std::string&) {
+                lua_pushnumber(this->L, value);
+                return this->add();
+            }
+
+            bool string(const std::string& value) {
+                lua_pushlstring(this->L, value.data(), value.size());
+                return this->add();
+            }
+
+            bool binary(const nlohmann::json::binary_t&) {
+                return false; // JSON text has none
+            }
+
+            bool start_object(size_t) {
+                return this->start(-1);
+            }
+
+            bool start_array(size_t) {
+                return this->start(0) && luaL_newmetatable(this->L, JSON_ARRAY) >= 0 && lua_setmetatable(this->L, -2) != 0;
+            }
+
+            bool key(const std::string& name) {
+                lua_pushlstring(this->L, name.data(), name.size());
+                return true;
+            }
+
+            bool end_object() {
+                this->open.pop_back();
+                return this->add();
+            }
+
+            bool end_array() {
+                return this->end_object();
+            }
+
+            bool parse_error(size_t, const std::string&, const nlohmann::json::exception& e) {
+                this->error = e.what();
+                return false;
+            }
+
+        private:
+            bool start(lua_Integer size) {
+                if (this->open.size() == MAX_JSON_DEPTH) {
+                    this->error = std::format("nested more than {} levels", MAX_JSON_DEPTH);
+                    return false;
+                }
+                luaL_checkstack(this->L, 5, "JSON");
+                lua_newtable(this->L);
+                this->open.push_back(size);
+                return true;
+            }
+        };
+
+        /// The JSON of the Lua value on top of the stack, which stays there. `room` is the memory it may still take: a table
+        /// that holds the same one several times can be far larger in JSON than in Lua.
+        nlohmann::json toJson(lua_State* L, size_t& room, size_t depth = 0) {
+            const int type = lua_type(L, -1);
+            const size_t size = 64 + (type == LUA_TSTRING ? lua_rawlen(L, -1) : 0);
+            if (size > room) {
+                throw std::runtime_error(std::format("{}: not enough memory", LIMIT_MARK));
+            }
+            room -= size;
+            switch (type) {
+            case LUA_TNIL:
+            case LUA_TLIGHTUSERDATA: // zest.null, the only one that scripts see
+                return nullptr;
+            case LUA_TBOOLEAN:
+                return lua_toboolean(L, -1) != 0;
+            case LUA_TSTRING:
+                return std::string(lua_tostring(L, -1), lua_rawlen(L, -1));
+            case LUA_TNUMBER:
+                if (lua_isinteger(L, -1)) {
+                    return static_cast<int64_t>(lua_tointeger(L, -1));
+                }
+                if (!std::isfinite(lua_tonumber(L, -1))) {
+                    throw std::runtime_error("zest.json_encode: JSON has no infinite number nor NaN");
+                }
+                return lua_tonumber(L, -1);
+            case LUA_TTABLE:
+                break;
+            default:
+                throw std::runtime_error(std::format("zest.json_encode: JSON has no {}", lua_typename(L, type)));
+            }
+            if (depth == MAX_JSON_DEPTH) {
+                throw std::runtime_error(std::format("zest.json_encode: nested more than {} levels", MAX_JSON_DEPTH));
+            }
+            luaL_checkstack(L, 5, "JSON");
+
+            const auto count = static_cast<lua_Integer>(lua_rawlen(L, -1));
+            const bool isArray = count > 0 || luaL_getmetafield(L, -1, "__name") != LUA_TNIL;
+            if (isArray && count == 0) {
+                lua_pop(L, 1);
+            }
+            nlohmann::json out = isArray ? nlohmann::json::array() : nlohmann::json::object();
+            lua_Integer fields = 0;
+            for (lua_pushnil(L); lua_next(L, -2) != 0; lua_pop(L, 1)) {
+                fields++;
+                if (!isArray && lua_type(L, -2) == LUA_TSTRING) {
+                    std::string name(lua_tostring(L, -2), lua_rawlen(L, -2));
+                    room -= std::min(room, name.size());
+                    out.emplace(std::move(name), toJson(L, room, depth + 1));
+                } else if (!isArray || fields > count) {
+                    throw std::runtime_error("zest.json_encode: a table must be a list, without nil, or have strings as keys");
+                }
+            }
+            for (lua_Integer i = 1; isArray && i <= count; i++, lua_pop(L, 1)) {
+                if (lua_rawgeti(L, -1, i) == LUA_TNIL) {
+                    throw std::runtime_error("zest.json_encode: a table must be a list, without nil, or have strings as keys");
+                }
+                out.push_back(toJson(L, room, depth + 1));
+            }
+            return out;
         }
 
         /// True if a name of `added` is already in `taken`.
@@ -313,8 +466,7 @@ namespace Zest {
 
         std::unique_lock<std::shared_mutex> lock(this->registryMtx);
         this->registry = std::move(fresh);
-        this->anyTrigger = !this->registry.triggers.empty();
-        this->generation++;
+        this->registryChanged();
         ZestLog(LogLevel::Info, std::format("Scripts: {} loaded, {} failed", loaded.size(), failed.size()));
 
         nlohmann::json j = { { "loaded", loaded }, { "failed", failed } };
@@ -378,8 +530,7 @@ namespace Zest {
         std::move(added.functions.begin(), added.functions.end(), std::back_inserter(this->registry.functions));
         std::move(added.triggers.begin(), added.triggers.end(), std::back_inserter(this->registry.triggers));
         this->registry.scripts[name] = code;
-        this->anyTrigger = !this->registry.triggers.empty();
-        this->generation++;
+        this->registryChanged();
         return { ResultType::Code::Success };
     }
 
@@ -398,8 +549,7 @@ namespace Zest {
         this->registry.scripts.erase(name);
         std::erase_if(this->registry.functions, [&name](const ScriptFunction& f) { return f.script == name; });
         std::erase_if(this->registry.triggers, [&name](const Trigger& t) { return t.script == name; });
-        this->anyTrigger = !this->registry.triggers.empty();
-        this->generation++;
+        this->registryChanged();
         return { ResultType::Code::Success };
     }
 
@@ -423,8 +573,29 @@ namespace Zest {
         this->generation++;
     }
 
+    void ScriptEngine::registryChanged() {
+        this->anyTrigger = !this->registry.triggers.empty();
+        this->anyExpiryTrigger = std::ranges::any_of(this->registry.triggers, [](const Trigger& t) { return t.event == TriggerEvent::Expire; });
+        this->generation++;
+    }
+
     bool ScriptEngine::hasTriggers() const {
         return this->anyTrigger.load(std::memory_order_relaxed);
+    }
+
+    bool ScriptEngine::hasExpiryTriggers() const {
+        return this->anyExpiryTrigger.load(std::memory_order_relaxed);
+    }
+
+    std::vector<std::string> ScriptEngine::due(int64_t last, int64_t now) const {
+        std::shared_lock<std::shared_mutex> lock(this->registryMtx);
+        std::vector<std::string> due;
+        for (const ScriptFunction& f : this->registry.functions) {
+            if (f.every > 0 && now / f.every > last / f.every) {
+                due.push_back(f.name);
+            }
+        }
+        return due;
     }
 
     bool ScriptEngine::maySlowDown(TriggerEvent event, std::string_view key) const {
@@ -649,14 +820,17 @@ namespace Zest {
                 throw std::runtime_error(std::format("zest.{} can only be called while the script loads", what));
             }
         };
-        auto requireRun = [&ctx](const char* what) {
-            if (ctx.mode != LuaContext::Mode::Run) {
-                throw std::runtime_error(std::format("zest.{} cannot be called while the script loads", what));
-            }
-            // Here too: a few slow calls take long before the count hook runs again
+        // The count hook checks the time too, but a few slow calls take long before it runs again
+        auto requireTime = [&ctx] {
             if (const char* late = ctx.limits.late()) {
                 throw std::runtime_error(std::format("{}: {}", LIMIT_MARK, late));
             }
+        };
+        auto requireRun = [&ctx, requireTime](const char* what) {
+            if (ctx.mode != LuaContext::Mode::Run) {
+                throw std::runtime_error(std::format("zest.{} cannot be called while the script loads", what));
+            }
+            requireTime();
         };
         // An optional TTL in seconds as an absolute date, 0 without one
         auto expiryOf = [](const char* what, const sol::optional<int64_t>& ttl) -> uint64_t {
@@ -694,14 +868,43 @@ namespace Zest {
             ZestLog(it->second, "Lua: " + message);
         });
 
-        zest.set_function("register_function", [&ctx, requireLoad](const std::string& name, sol::protected_function fn) {
-            requireLoad("register_function");
+        zest.set_function("now", [] { return static_cast<int64_t>(nowMs()); });
+
+        zest["null"] = sol::lightuserdata_value(nullptr);
+
+        zest.set_function("json_decode", [requireTime](sol::this_state ts, const std::string& text) {
+            requireTime();
+            JsonReader reader{ ts };
+            if (!nlohmann::json::sax_parse(text, &reader)) {
+                throw std::runtime_error("zest.json_decode: " + reader.error);
+            }
+            return sol::stack_object(ts, -1);
+        });
+
+        zest.set_function("json_encode", [requireTime](const sol::object& value, sol::this_state ts) {
+            requireTime();
+            value.push(ts);
+            size_t room = MAX_MEMORY;
+            return toJson(ts, room).dump();
+        });
+
+        const auto addFunction = [&ctx, requireLoad](const char* what, const std::string& name, sol::protected_function fn, int64_t every) {
+            requireLoad(what);
             if (name.empty() || !ctx.functions.emplace(name, std::move(fn)).second) {
-                throw std::runtime_error(std::format("register_function: invalid or duplicate name '{}'", name));
+                throw std::runtime_error(std::format("{}: invalid or duplicate name '{}'", what, name));
             }
             if (ctx.registry) {
-                ctx.registry->functions.push_back({ name, ctx.script });
+                ctx.registry->functions.push_back({ name, ctx.script, every });
             }
+        };
+
+        zest.set_function("register_function", [addFunction](const std::string& name, sol::protected_function fn) { addFunction("register_function", name, std::move(fn), 0); });
+
+        zest.set_function("register_schedule", [addFunction](const std::string& name, int64_t seconds, sol::protected_function fn) {
+            if (seconds <= 0) {
+                throw std::runtime_error("register_schedule: the period must be a positive number of seconds");
+            }
+            addFunction("register_schedule", name, std::move(fn), seconds);
         });
 
         zest.set_function("register_trigger", [&ctx, requireLoad, ruleFrom](const sol::table& def) {
@@ -716,8 +919,13 @@ namespace Zest {
             if (!phase || (*phase != "before" && *phase != "after")) {
                 throw std::runtime_error("register_trigger: phase must be \"before\" or \"after\"");
             }
-            if (!event || (*event != "set" && *event != "del")) {
-                throw std::runtime_error("register_trigger: event must be \"set\" or \"del\"");
+            static const std::unordered_map<std::string, TriggerEvent> events = { { "set", TriggerEvent::Set }, { "del", TriggerEvent::Del }, { "expire", TriggerEvent::Expire } };
+            const auto watched = events.find(event.value_or(""));
+            if (watched == events.end()) {
+                throw std::runtime_error("register_trigger: event must be \"set\", \"del\" or \"expire\"");
+            }
+            if (watched->second == TriggerEvent::Expire && *phase != "after") {
+                throw std::runtime_error("register_trigger: phase must be \"after\" for the event \"expire\"");
             }
             if (fn.get_type() != sol::type::function) {
                 throw std::runtime_error("register_trigger: fn must be a function");
@@ -727,7 +935,7 @@ namespace Zest {
                 throw std::runtime_error(std::format("register_trigger: duplicate name '{}'", *name));
             }
             if (ctx.registry) {
-                ctx.registry->triggers.push_back({ *name, ctx.script, *phase == "before" ? TriggerPhase::Before : TriggerPhase::After, *event == "set" ? TriggerEvent::Set : TriggerEvent::Del, std::move(rule) });
+                ctx.registry->triggers.push_back({ *name, ctx.script, *phase == "before" ? TriggerPhase::Before : TriggerPhase::After, watched->second, std::move(rule) });
             }
         });
 

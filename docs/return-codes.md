@@ -109,7 +109,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 
 | Code | Name | Meaning |
 | ---: | --- | --- |
-| 600 | `ScriptError` | A script could not be loaded (invalid script name, syntax error, invalid `register_function` / `register_trigger` call, name already used by another script) or raised an error while running. |
+| 600 | `ScriptError` | A script could not be loaded (invalid script name, syntax error, invalid `register_*` call, name already used by another script) or raised an error while running. |
 | 601 | `ScriptNotFound` | `script del`: no script has this name; `script reload <name>`: `<DbPath>/scripts/<name>.lua` does not exist. |
 | 602 | `FunctionNotFound` | `call`: no registered function has this name. |
 | 603 | `TriggerRejected` | A `before` trigger rejected the write; nothing was written. |

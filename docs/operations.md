@@ -14,6 +14,7 @@ It logs the reason and stops at once, without losing anything, when:
 
 - **Another ZestDB uses the same `DbPath`.** The server holds a lock on the file `LOCK` of that folder. The system releases it when the process ends, even after a crash, so there is no file to delete. On a network share without locks, the server only logs a warning.
 - **A data file (`INDEX`, `WAL` or `.seg`) cannot be opened**: wrong permissions, too many open files or, on Windows, another program that holds it. Fix the cause, then start the server again.
+- **Another program uses `DBPort`.** If it uses `WebPort`, the server only logs an error and runs without its HTTP server.
 - **An `INDEX` or a `.seg` is missing or cut since a graceful stop**: the folder is an incomplete copy. Copy it again. If the file is lost, delete `shards/CLEAN` in `DbPath` to start without its keys; for a missing `INDEX`, delete the folder of its shard too. After a crash, only an `INDEX` that is missing while its shard still holds values stops the server, as the crash can explain the rest.
 
 ## Stopping
@@ -23,11 +24,14 @@ It logs the reason and stops at once, without losing anything, when:
 1. The server stops accepting connections.
 2. Idle sessions are closed at once.
 3. A session processing a request finishes it, runs every command of the batch and sends the reply, then closes. Sessions still busy after 5 seconds are closed without their reply.
-4. Every shard is flushed to disk. The file `shards/CLEAN` then tells the next start that nothing may be missing.
+4. A `save` or an automatic archive in progress is abandoned: its unfinished file is deleted, and `save` gets code `504`.
+5. Every shard is flushed to disk. The file `shards/CLEAN` then tells the next start that nothing may be missing.
 
 A client that loses its connection without a reply cannot know whether its last request was applied. The writes of a request that ran are in the WAL either way, so retry it only if it is safe to apply twice.
 
 After a crash, the server needs free disk space to replay the WAL. If the disk is full, it logs `the WAL cannot be replayed` or `a file of shards/flushing is damaged`, and does not start. The WAL is kept: free some space, then start it again.
+
+If a WAL is damaged (a bad disk, for example), the server replays it up to the damage, then starts. The writes after it are not replayed, as they may depend on the lost one. The server logs an error and keeps a copy of the file in `<DbPath>/damaged/`, where the commands can be read with `strings`. It never deletes this copy.
 
 If the disk fills up while the server runs, the writes cannot be confirmed: the server closes the connections that write. The others can still read. Once there is space again, clients can write without a restart.
 
@@ -78,6 +82,7 @@ docker run -it -p 7321:7321 -p 1237:1237 \
 - Automatic archiving at a configurable `ArchiveCreationDelay` (in seconds), resuming from the most recent archive on restart. It can be disabled entirely with `AutoArchiveSaving`.
 - Manual archiving on demand via the `save` command (admin role).
 - Commands are blocked only while the last writes are flushed and the file sizes recorded: a first flush runs before that, without blocking them. Compaction is paused while the flushed files are copied to a snapshot, and the zip is built from that copy.
+- At startup, the server deletes what a crash during an archive or a restore left in `ArchiveStoragePath` and `DbPath`. Two servers must not share the same `ArchiveStoragePath`.
 - `ArchiveRetention` keeps the N most recent archives and deletes the older ones, once the new one is on disk.
 - `lsaves` (admin role) lists the available archives, oldest first.
 - `restore <archive.zip>` (admin role) replaces the database with an archive of `ArchiveStoragePath`.
@@ -229,6 +234,6 @@ Set `AuditLogPath` in `config.yaml` to record every admin command, one JSON obje
 
 ## Logging
 
-- Multi-level colored logging (`INFO`, `DEBUG`, `WARNING`, `ERROR`, `CRITICAL`) with timestamps. Control characters in messages are escaped.
+- Multi-level logging (`INFO`, `DEBUG`, `WARNING`, `ERROR`, `CRITICAL`) with timestamps, on the standard output. The lines are colored in a terminal only, and each one is written at once. Control characters in messages are escaped.
 - Debug level can be enabled/disabled at runtime through the configuration (`isDebug`).
 - Scripts write to the same log with `print` and `zest.log` (see [scripting](scripting.md#api)).

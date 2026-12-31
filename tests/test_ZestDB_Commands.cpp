@@ -2254,6 +2254,7 @@ TEST_CASE("ZestDB info reports the keys, the size on disk, the cache hit ratio a
     db.execCmd("g k0");
     db.execCmd("g k0");
     db.execCmd("exists k1");
+    db.execCmd("getby sw k");
     db.execCmd("f", Role::Admin);
     REQUIRE(db.execCmd("save", Role::Admin).code == ResultType::Code::Success);
 
@@ -2262,11 +2263,132 @@ TEST_CASE("ZestDB info reports the keys, the size on disk, the cache hit ratio a
     info = nlohmann::json::parse(res.response);
     REQUIRE(info["keys"] == 10);
     REQUIRE(info["diskBytes"].get<uint64_t>() > 0);
-    // exists never reads the cache: only the two gets count
+    // exists and getby never use the cache: only the two gets count
     const double ratio = info["cacheHitRatio"].get<double>();
     REQUIRE((ratio == 0.0 || ratio == 0.5 || ratio == 1.0));
     REQUIRE(info["lastArchive"]["name"].get<std::string>().starts_with("zestdb_archive_"));
     REQUIRE(std::regex_match(info["lastArchive"]["date"].get<std::string>(), std::regex(R"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)")));
+}
+
+TEST_CASE_METHOD(ZestDBCmdFixture, "getby reports a value that cannot be read, with the others", "[commands][getby]") {
+    REQUIRE(db->execCmd(R"(set k:bad "damaged value")").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd(R"(set k:good "v")").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd("flush", Role::Admin).code == ResultType::Code::Success);
+    bool damaged = false;
+    for (const auto& entry : fs::recursive_directory_iterator(testDir / "db" / "shards")) {
+        if (entry.path().extension() == ".seg") {
+            std::fstream file(entry.path(), std::ios::in | std::ios::out | std::ios::binary);
+            const std::string content(std::istreambuf_iterator<char>(file), {});
+            if (const size_t pos = content.find("damaged value"); pos != std::string::npos) {
+                file.clear();
+                file.seekp(static_cast<std::streamoff>(pos));
+                file.put('D');
+                damaged = true;
+            }
+        }
+    }
+    REQUIRE(damaged);
+    for (const char* cmd : { "getby sw k:", "getby sw k: lim 10" }) {
+        INFO(cmd);
+        const ResultType r = db->execCmd(cmd);
+        REQUIRE(r.code == ResultType::Code::ReadFailed);
+        REQUIRE(r.affectedRows == 1);
+        REQUIRE(r.response == R"([{"k:good":"v"}])");
+    }
+    REQUIRE(db->execCmd("getby sw k:g").code == ResultType::Code::Success);
+}
+
+TEST_CASE_METHOD(ZestDBCmdFixture, "save gives up once the server stops, and leaves no file", "[commands][archive]") {
+    REQUIRE(db->execCmd(R"(set k "v")").code == ResultType::Code::Success);
+    db->stop();
+    REQUIRE(db->execCmd("save", Role::Admin).code == ResultType::Code::ArchiveFailed);
+    REQUIRE(fs::is_empty(testDir / "archive"));
+}
+
+TEST_CASE_METHOD(ZestDBCmdFixture, "scfg refuses the values that the next start would refuse", "[commands][config]") {
+    for (const char* cmd : { "scfg SegSize 9223372036854775808", "scfg MaxKeySize 0", "scfg MaxValueSize 0" }) {
+        INFO(cmd);
+        REQUIRE(db->execCmd(cmd, Role::Admin).code == ResultType::Code::InvalidConfigValue);
+    }
+}
+
+TEST_CASE("The unknown settings are reported, and a size of 0 is refused", "[config]") {
+    TempDbDir tmp("zestdb_test_typos", "MaxValuSize: 5\nusers:\n  - user: bob\n    password: b\n    rol: admin\nreplication:\n  historySise: 5\n", 29681);
+    std::ostringstream captured;
+    auto* old = std::cout.rdbuf(captured.rdbuf());
+    {
+        ZestDB db;
+    }
+    std::cout.rdbuf(old);
+    const std::string log = captured.str();
+    REQUIRE(log.find("config.yaml: unknown setting 'MaxValuSize'") != std::string::npos);
+    REQUIRE(log.find("user bob: unknown setting 'rol'") != std::string::npos);
+    REQUIRE(log.find("replication: unknown setting 'historySise'") != std::string::npos);
+    size_t warnings = 0;
+    for (size_t pos = log.find("unknown setting"); pos != std::string::npos; pos = log.find("unknown setting", pos + 1)) {
+        warnings++;
+    }
+    REQUIRE(warnings == 3);
+
+    for (const char* setting : { "MaxValueSize: 0", "ArchiveCreationDelay: 0" }) {
+        tmp.writeConfig(std::format("DbPath: {}\nDBPort: 29681\nWebPort: 29682\n{}\n", (tmp.dir / "db").string(), setting));
+        REQUIRE_THROWS(ZestDB());
+    }
+    tmp.writeConfig(std::format("DbPath: {}\nDBPort: 29681\nWebPort: 29682\nMaxKeySize: 0\n", (tmp.dir / "db").string()));
+    REQUIRE_THROWS(ZestDB());
+}
+
+TEST_CASE("The files left by an interrupted archive or restore are deleted at startup, and no other", "[archive]") {
+    TempDbDir tmp("zestdb_test_leftovers", "", 29683);
+    {
+        ZestDB db;
+        REQUIRE(db.execCmd(R"(set k "v")").code == ResultType::Code::Success);
+    }
+    const std::vector<fs::path> leftovers = {
+        "db/.restore/shards/0/WAL", "db/.restore-previous/0/WAL", "archive/.snapshot/shards/0/WAL", "archive/.replication/snapshot_1.zip", "archive/zestdb_archive_2026.zip.aB3xYz.part", "archive/zestdb_archive_2026.zip.0123abcd"
+    };
+    const std::vector<fs::path> others = { "archive/zestdb_archive_2026.zip", "archive/zestdb_archive_2026.zip.bak", "archive/zestdb_archive_2026.zip.sha256", "archive/mine.zip.aB3xYz.part" };
+    for (const auto& files : { leftovers, others }) {
+        for (const fs::path& file : files) {
+            fs::create_directories((tmp.dir / file).parent_path());
+            std::ofstream(tmp.dir / file) << "x";
+        }
+    }
+    ZestDB db;
+    for (const fs::path& file : leftovers) {
+        INFO(file.string());
+        REQUIRE_FALSE(fs::exists(tmp.dir / *file.begin() / *std::next(file.begin())));
+    }
+    for (const fs::path& file : others) {
+        INFO(file.string());
+        REQUIRE(fs::exists(tmp.dir / file));
+    }
+    REQUIRE(db.execCmd("get k").response == "v");
+}
+
+TEST_CASE("Two servers cannot listen on the same port", "[server]") {
+    TempDbDir first("zestdb_test_port_1", "", 29685);
+    TempDbDir second("zestdb_test_port_2", "", 29687);
+    second.writeConfig(std::format("DbPath: {}\nDBPort: 29687\nWebPort: 29686\nAutoArchiveSaving: false\n", (second.dir / "db").string()));
+    TempDbDir third("zestdb_test_port_3", "", 29689);
+    third.writeConfig(std::format("DbPath: {}\nDBPort: 29685\nWebPort: 29690\nAutoArchiveSaving: false\n", (third.dir / "db").string()));
+
+    ZestDB a(first.dir);
+    ZestDB b(second.dir);
+    std::thread http([&a] { a.serveHttp(); });
+    a.waitForHttp();
+    auto shared = std::async(std::launch::async, [&b] { return b.serveHttp(); });
+    const bool refused = shared.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    b.stop();
+    a.stop();
+    http.join();
+    REQUIRE(refused);
+    REQUIRE_FALSE(shared.get());
+
+    TempDbDir again("zestdb_test_port_4", "", 29691);
+    ZestDB d(again.dir);
+    third.writeConfig(std::format("DbPath: {}\nDBPort: 29691\nWebPort: 29690\nAutoArchiveSaving: false\n", (third.dir / "db").string()));
+    REQUIRE_THROWS(ZestDB(third.dir));
 }
 
 TEST_CASE("ZestDB manages users at runtime and saves them in config.yaml", "[commands][users]") {

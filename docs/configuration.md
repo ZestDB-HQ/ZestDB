@@ -12,7 +12,7 @@ Configuration is provided through `config.yaml` in the working directory. The fi
 | --- | --- | --- |
 | `DbPath` | current dir | Folder containing the database files. |
 | `SegSize` | 128000 | Maximum size of a data segment (bytes). |
-| `MaxKeySize` | 64 | Maximum key length. |
+| `MaxKeySize` | 64 | Maximum key length, from 1 to 256. |
 | `MaxValueSize` | 10000 | Maximum value length. |
 | `CacheSize` | 1000 | Maximum number of values in the LRU cache of each shard; `0` turns the cache off. |
 | `CacheMemory` | 256MB | Approximate maximum memory of the cache, shared equally between the 32 shards: a byte count, or a number with a `KB`, `MB` or `GB` suffix. The first of the two limits reached applies. A value larger than its shard's share (8 MB by default) is not cached. |
@@ -46,7 +46,7 @@ Configuration is provided through `config.yaml` in the working directory. The fi
 
 The server refuses to start when:
 
-- `MaxValueSize` is not smaller than `SegSize`.
+- `MaxKeySize` or `MaxValueSize` is `0`, or `MaxValueSize` is not smaller than `SegSize`.
 - An interval, a timeout or `MaxConnections` is `0`.
 - `DBPort` equals `WebPort`, or one of them is not between 1 and 65535.
 - `useSSL` is set without `SSLCertPath` and `SSLKeyPath`.
@@ -56,7 +56,7 @@ The server refuses to start when:
 - A replica has no `primary`, `user` or `password`.
 - Another ZestDB uses `DbPath`, or a data file cannot be opened, is missing or is cut (see [running the server](operations.md#running-the-server)).
 
-A `MaxKeySize` above 256 is lowered to 256.
+A `MaxKeySize` above 256 is lowered to 256. An unknown setting, such as a misspelled name, is ignored with a warning in the log.
 
 The provided `config.yaml` contains a development account (`bob`/`bob`, admin) and only accepts local connections: replace the account before widening `NetworkValidation`.
 

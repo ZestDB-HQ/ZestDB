@@ -170,6 +170,62 @@ TEST_CASE_METHOD(ShardManagerFixture, "ShardManager replays the WALs of an unfin
     REQUIRE(sm.getShards()[0]->getWAL().getCmds().empty());
 }
 
+TEST_CASE_METHOD(ShardManagerFixture, "ShardManager keeps a copy of the records that follow a damaged one", "[shardmanager][wal]") {
+    const fs::path shards = testDir / "shards";
+    const fs::path flushed = shards / "flushing" / "00000000000000000001" / "0" / "WAL";
+    const fs::path current = shards / "0" / "WAL";
+    const auto contentOf = [](const fs::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    {
+        ShardManager sm(settings, 1);
+    }
+    fs::remove(shards / "CLEAN");
+    for (const fs::path& file : { flushed, current }) {
+        fs::create_directories(file.parent_path());
+        WAL wal(settings, file);
+        REQUIRE(wal.append("first"));
+        REQUIRE(wal.append("second"));
+        REQUIRE(wal.append("third"));
+    }
+    const std::string damage = GENERATE("none", "cut", "current", "flushed");
+    const fs::path file = damage == "flushed" ? flushed : current;
+    if (damage == "cut") { // as a crash leaves it: nothing follows
+        fs::resize_file(file, fs::file_size(file) - 1);
+    } else if (damage != "none") {
+        std::fstream f(file, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekp(static_cast<std::streamoff>(contentOf(file).find("second")) - 5); // its length: the end of the record is unknown
+        f.put('\x7f');
+    }
+    std::vector<std::string> expected = { contentOf(current) };
+    if (damage == "flushed") {
+        expected.push_back(contentOf(flushed)); // nothing of the current one is replayed either
+    }
+
+    ShardManager sm(settings, 1);
+    size_t replayed = 0;
+    sm.replayAllWAL([&replayed](const std::string&) {
+        replayed++;
+        return "ok";
+    });
+    REQUIRE(replayed == (damage == "none" ? 6 : damage == "cut" ? 5 : damage == "current" ? 4 : 1));
+    REQUIRE(fs::file_size(current) == WAL::HEADER_SIZE);
+    std::vector<std::string> kept;
+    if (fs::exists(testDir / "damaged")) {
+        for (const auto& entry : fs::directory_iterator(testDir / "damaged")) {
+            kept.push_back(contentOf(entry.path()));
+        }
+    }
+    if (damage == "none" || damage == "cut") {
+        REQUIRE(kept.empty());
+    } else {
+        std::ranges::sort(kept);
+        std::ranges::sort(expected);
+        REQUIRE(kept == expected);
+    }
+}
+
 TEST_CASE_METHOD(ShardManagerFixture, "ShardManager keeps the moved WALs until a flush succeeds", "[shardmanager][wal]") {
     const fs::path flushing = testDir / "shards" / "flushing";
     ShardManager sm(settings, 2);

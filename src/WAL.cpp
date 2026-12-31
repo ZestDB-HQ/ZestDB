@@ -1,8 +1,10 @@
 #include "WAL.hpp"
 
 #include <atomic>
+#include <cstring>
 #include <format>
 #include <iostream>
+#include <sstream>
 #include <string_view>
 #include <utility>
 
@@ -17,6 +19,7 @@ namespace Zest {
         constexpr size_t MAX_PENDING = 262144;                              // more records are written before the sync
         constexpr size_t MAX_KEPT_BUFFER = 65536;                           // a larger buffer is freed: there is one per shard
         constexpr size_t RECORD_OVERHEAD = 16;                              // the length, the checksum and the sequence number
+        constexpr size_t MAX_CHECKED = size_t{ 1 } << 30;                   // bytes read to find a record after a damaged one
 
         uint32_t recordCrc(uint32_t size, std::string_view cmd, uint64_t seq) {
             uint32_t crc = crc32Of(std::string_view(reinterpret_cast<const char*>(&size), sizeof(size)));
@@ -184,11 +187,15 @@ namespace Zest {
         return nextSeq.load();
     }
 
-    std::vector<WalEntry> WAL::getCmds() {
+    std::vector<WalEntry> WAL::getCmds(bool* whole) {
         std::lock_guard<std::mutex> lock(this->mtx);
         std::vector<WalEntry> res;
         this->writePending();
-        if (!read(this->WalPath, res)) {
+        const bool ended = read(this->WalPath, res);
+        if (whole) {
+            *whole = ended;
+        }
+        if (!ended) {
             // Cut before the next record is written, or before the file is moved
             this->wal.close();
             this->torn = true;
@@ -199,6 +206,46 @@ namespace Zest {
             }
         }
         return res;
+    }
+
+    bool WAL::holdsLostRecords(const std::filesystem::path& path, bool wasRead) {
+        std::ifstream in(path, std::ios::binary);
+        std::ostringstream content;
+        content << in.rdbuf();
+        const std::string data = std::move(content).str();
+        size_t checked = 0;
+        // Size of the whole record at `pos`, 0 if there is none
+        const auto recordAt = [&](size_t pos) -> size_t {
+            uint32_t size = 0;
+            uint32_t crc = 0;
+            uint64_t seq = 0;
+            if (pos + RECORD_OVERHEAD > data.size()) {
+                return 0;
+            }
+            std::memcpy(&size, &data[pos], sizeof(size));
+            if (size > data.size() - pos - RECORD_OVERHEAD) {
+                return 0;
+            }
+            std::memcpy(&crc, &data[pos + sizeof(size)], sizeof(crc));
+            const std::string_view cmd = std::string_view(data).substr(pos + sizeof(size) + sizeof(crc), size);
+            std::memcpy(&seq, cmd.data() + size, sizeof(seq));
+            checked += size;
+            return recordCrc(size, cmd, seq) == crc ? RECORD_OVERHEAD + size : 0;
+        };
+        size_t pos = HEADER_SIZE;
+        if (wasRead) {
+            while (const size_t size = recordAt(pos)) {
+                pos += size;
+            }
+            pos++;
+        }
+        checked = 0;
+        for (; pos < data.size(); pos++) {
+            if (recordAt(pos) > 0 || checked > MAX_CHECKED) { // rather keep a file for nothing than search for minutes
+                return true;
+            }
+        }
+        return false;
     }
 
     bool WAL::read(const std::filesystem::path& path, std::vector<WalEntry>& entries) {

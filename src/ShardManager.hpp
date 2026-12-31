@@ -53,6 +53,7 @@ namespace Zest {
 
         /// Runs getBy on every shard in parallel and merges their JSON arrays, in no particular order.
         /// With a limit, the `limit` smallest matching keys, sorted. PayloadTooLarge past MAX_REPLY_SIZE.
+        /// ReadFailed, with the other entries, if a value cannot be read.
         ResultType getBy(const ValidationRule& valid);
         /// Without a limit, runs setBy on every shard in parallel. With a limit, writes the `limit` smallest matching keys,
         /// so replaying the same command from the WAL of an earlier version picks the same keys.
@@ -116,6 +117,9 @@ namespace Zest {
     private:
         /// Index of the shard that owns `key`.
         int getShardId(const std::string& key) const;
+        /// Copies the file `wal` to `<DbPath>/damaged/` if it holds writes that the replay leaves out, before a flush deletes it.
+        /// `wasRead`: see WAL::holdsLostRecords(). Throws if it cannot.
+        void keepLostRecords(const std::filesystem::path& wal, int shardId, bool wasRead) const;
         /// Sets `hashKey` to the hash that finds the keys already in the shards.
         void chooseHash();
 

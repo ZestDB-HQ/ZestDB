@@ -941,7 +941,7 @@ public:
         std::optional<std::string> text;
         do {
             REQUIRE(std::chrono::steady_clock::now() < deadline);
-            text = line();
+            text = line(std::chrono::seconds(20)); // a busy computer can take more than 5 s to prepare 16 MB of events
             REQUIRE(text.has_value());
         } while (text->empty());
         return nlohmann::json::parse(*text);
@@ -1611,4 +1611,23 @@ TEST_CASE_METHOD(SessionFixture, "A replica that loses its role loses its link",
         static_cast<void>(c.sock.read_some(asio::buffer(buf), ec)); // the snapshot, the heartbeats, then the end
     }
     REQUIRE(ec);
+}
+
+TEST_CASE_METHOD(SessionFixture, "The reply to a request sent in advance does not wait for the client", "[session]") {
+    Client c;
+    REQUIRE(login(c, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    const std::string request = be32(7) + be32(3) + "g k";
+    std::vector<std::chrono::steady_clock::duration> times;
+    for (int i = 0; i < 41; i++) {
+        const auto start = std::chrono::steady_clock::now();
+        asio::write(c.sock, asio::buffer(request + request));
+        std::string replies;
+        while (std::ranges::count(replies, '\n') < 2) {
+            char buf[1024];
+            replies.append(buf, c.sock.read_some(asio::buffer(buf)));
+        }
+        times.push_back(std::chrono::steady_clock::now() - start);
+    }
+    std::ranges::sort(times);
+    REQUIRE(times[20] < std::chrono::milliseconds(30)); // the delayed acknowledgement of the first one takes 40 ms on Linux
 }

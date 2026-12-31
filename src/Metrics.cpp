@@ -48,9 +48,9 @@ namespace Zest {
         uint64_t misses = 0;
         for (const auto& shard : this->shardManager->getShards()) {
             keys += shard->keyCount();
-            // Only the reads of values can miss the cache: exists, count and keys read the index alone
+            // Only a get uses the cache: a getby reads the disk
             for (const auto& [op, stats] : shard->getPerfMonitoring().operations()) {
-                if (std::string_view(op) == "get" || std::string_view(op) == "getby") {
+                if (std::string_view(op) == "get") {
                     reads += stats->nbRequests.load();
                     misses += stats->nbCacheMisses.load();
                 }

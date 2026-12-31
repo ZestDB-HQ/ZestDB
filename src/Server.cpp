@@ -940,6 +940,18 @@ namespace Zest {
         return !ec;
     }
 
+    void claimPort(tcp::acceptor::native_handle_type socket) {
+#ifdef _WIN32
+        constexpr int option = SO_EXCLUSIVEADDRUSE; // SO_REUSEADDR lets two servers share the port there
+#else
+        constexpr int option = SO_REUSEADDR;
+#endif
+        const int on = 1;
+        if (::setsockopt(socket, SOL_SOCKET, option, reinterpret_cast<const char*>(&on), sizeof(on)) != 0) {
+            ZestLog(LogLevel::Warning, "Server: cannot keep the port for this server only");
+        }
+    }
+
     std::string clientAddress(std::string address) {
         constexpr std::string_view mapped = "::ffff:";
         if (address.starts_with(mapped) && address.find('.') != std::string::npos) {
@@ -960,7 +972,7 @@ namespace Zest {
             // Off by default on Windows: without it, an IPv6 socket refuses IPv4 clients
             acceptor.set_option(asio::ip::v6_only(false));
         }
-        acceptor.set_option(tcp::acceptor::reuse_address(true));
+        claimPort(acceptor.native_handle());
         acceptor.bind(endpoint);
         acceptor.listen();
         return acceptor;
@@ -1105,6 +1117,9 @@ namespace Zest {
                 std::error_code ignored;
                 static_cast<void>(socket.close(ignored));
             } else {
+                // Or a reply waits for the client to acknowledge the one before, up to 40 ms on Linux
+                std::error_code ignored;
+                static_cast<void>(socket.set_option(tcp::no_delay(true), ignored));
                 auto executor = socket.get_executor();
                 std::shared_ptr<Session> session;
                 if (this->useSSL_) {

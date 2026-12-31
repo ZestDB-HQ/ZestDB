@@ -47,3 +47,19 @@ TEST_CASE("ZestLog escapes control characters", "[logger]") {
     REQUIRE(out.find("\\x1b[2J\\x0aforged line") != std::string::npos);
     REQUIRE(out.find("\x1b[2J") == std::string::npos);
 }
+
+TEST_CASE("ZestLog sends each line at once", "[logger]") {
+    struct Counter : std::stringbuf {
+        int flushes = 0;
+
+        int sync() override {
+            return ++this->flushes, 0;
+        }
+    } counter;
+
+    auto* old = std::cout.rdbuf(&counter);
+    ZestLog(LogLevel::Info, "one");
+    ZestLog(LogLevel::Info, "two");
+    std::cout.rdbuf(old);
+    REQUIRE(counter.flushes == 2);
+}

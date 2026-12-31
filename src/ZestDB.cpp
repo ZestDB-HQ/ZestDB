@@ -72,6 +72,7 @@ namespace Zest {
         this->scriptEngine->loadAll();
 
         this->replayWAL();
+        this->removeLeftovers();
         this->socket = std::make_unique<Server>(this->ioCtx, this->settings.DBPort, *this);
         if (this->settings.replication.replica) {
             this->replicator = std::make_unique<Replicator>(*this, this->settings);
@@ -175,7 +176,8 @@ namespace Zest {
             ZestLog(LogLevel::Info, "Server mode: Plain");
         }
 
-        this->srv->set_payload_max_length(1024); // no request needs a body, and anyone may send one: no password here
+        this->srv->set_socket_options(claimPort); // the default lets two servers share the port on Linux
+        this->srv->set_payload_max_length(1024);  // no request needs a body, and anyone may send one: no password here
         this->srv->set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
             if (this->isAddressAllowed(clientAddress(req.remote_addr))) {
                 return httplib::Server::HandlerResponse::Unhandled;

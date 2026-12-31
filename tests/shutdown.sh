@@ -58,6 +58,8 @@ kill -0 $pid 2>/dev/null || fail "the end of input stopped the server"
 kill -TERM $pid
 expect_exit "SIGTERM after the end of input"
 
+grep -q $'\x1b' log && fail "colors in a log that is not a terminal"
+
 echo quit > early # read before the HTTP server listens
 "$bin" < early > log 2>&1 & pid=$!
 expect_exit "quit at startup"

@@ -547,7 +547,9 @@ namespace Zest {
             [&](const std::vector<IndexEntry>& page) {
                 for (const IndexEntry& entry : page) {
                     const std::string value = this->storageManager->read(entry);
-                    if (!value.empty() && !addRow(reply, entry.key, value, valid)) {
+                    if (value.empty()) {
+                        reply.code = ResultType::Code::ReadFailed; // with the rows that can be read
+                    } else if (!addRow(reply, entry.key, value, valid)) {
                         reply.code = ResultType::Code::PayloadTooLarge;
                         return false;
                     }

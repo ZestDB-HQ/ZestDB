@@ -1164,7 +1164,7 @@ namespace Zest {
                 result.code = ResultType::Code::InvalidConfigValue;
                 return result;
             }
-            if (ulongVal <= this->settings.MaxValueSize) {
+            if (ulongVal <= this->settings.MaxValueSize || std::cmp_greater(ulongVal, INT64_MAX)) { // read back from config.yaml as a signed integer
                 result.code = ResultType::Code::InvalidConfigValue;
                 return result;
             }
@@ -1175,7 +1175,7 @@ namespace Zest {
                 result.code = ResultType::Code::InvalidConfigValue;
                 return result;
             }
-            if (uintVal > MAX_KEY_SIZE) {
+            if (uintVal == 0 || uintVal > MAX_KEY_SIZE) {
                 result.code = ResultType::Code::InvalidConfigValue;
                 return result;
             }
@@ -1186,7 +1186,7 @@ namespace Zest {
                 result.code = ResultType::Code::InvalidConfigValue;
                 return result;
             }
-            if (uintVal >= this->settings.SegSize) {
+            if (uintVal == 0 || uintVal >= this->settings.SegSize) {
                 result.code = ResultType::Code::InvalidConfigValue;
                 return result;
             }

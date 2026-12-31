@@ -472,6 +472,10 @@ namespace Zest {
         /// Adds the expiry of every key whose date has passed to the replication log.
         void logExpiries();
 
+        /// Deletes what a crash during an archive or a restore left. Only once the database is open: `.restore-previous` may be
+        /// the only good copy until then.
+        void removeLeftovers() const;
+
         /// Parses config.yaml into Settings and fills `usersOut`; throws on a missing file or an invalid setting.
         Settings loadConfig(std::unordered_map<std::string, UserEntry>& usersOut);
         /// `reload`: rereads config.yaml. Refuses changes to the paths, ports, SSL and connection limits.
@@ -488,6 +492,7 @@ namespace Zest {
         /// Flushes, then zips the database to `<ArchiveStoragePath>/<subfolder>/<name>` (see createArchive()). `seq`, if
         /// not null, receives the sequence number of the first write the archive does not hold. The caller holds the
         /// `archiving` flag.
+        /// It stops as soon as the server does.
         bool writeArchive(const std::filesystem::path& subfolder, const std::string& name, std::filesystem::path& written, uint64_t* seq);
 
         // Declared first so they are built before, and destroyed after, everything that uses them

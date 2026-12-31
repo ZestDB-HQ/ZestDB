@@ -225,7 +225,7 @@ The branch must be up to date with its target, and only merge commits are allowe
 │   ├── JsonPointer.{hpp,cpp}     # reads and changes one part of a JSON text
 │   ├── PerfMonitoring.{hpp,cpp}  # statistics counters
 │   ├── ThreadPool.{hpp,cpp}      # parallel task execution
-│   ├── Logger.{hpp,cpp}          # multi-level colored logging
+│   ├── Logger.{hpp,cpp}          # multi-level logging
 │   ├── File.hpp                  # open, lock and fsync helpers
 │   ├── Checksum.hpp              # CRC-32 helper (zlib)
 │   ├── main.cpp                  # entry point, REPL, signal handling

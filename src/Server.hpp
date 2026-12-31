@@ -32,6 +32,9 @@ namespace Zest {
 
     /// True if this host can listen on IPv6 and IPv4 with one socket (false where IPv6 is disabled, as in some containers).
     bool dualStackAvailable();
+    /// Keeps every other program off the port that `socket` is about to listen on. On Linux and macOS, it can also listen again
+    /// right after a restart.
+    void claimPort(tcp::acceptor::native_handle_type socket);
     /// The address of a client as the logs and allow-lists show it: an IPv4 client of a dual-stack socket arrives as
     /// `::ffff:10.0.0.1`, which gives `10.0.0.1`. Other addresses are returned as is.
     std::string clientAddress(std::string address);

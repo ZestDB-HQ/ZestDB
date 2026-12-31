@@ -55,11 +55,16 @@ namespace Zest {
 
         /// Reads every record of the file up to the first one that is cut by a crash or fails its checksum. What follows is cut
         /// from the file by the next append(), sync() or moveTo().
-        std::vector<WalEntry> getCmds();
+        /// @param whole  receives whether it read the whole file, if not null.
+        std::vector<WalEntry> getCmds(bool* whole = nullptr);
         /// Adds the records of the file at `path` to `entries`, as getCmds() does. A missing file has none. Throws if it cannot
         /// be opened: going on without its records would lose them.
         /// @return false if the reading stopped before the end of the file.
         static bool read(const std::filesystem::path& path, std::vector<WalEntry>& entries);
+
+        /// True if whole records follow the first damaged one in the file at `path`: a crash leaves none after the record it cut.
+        /// Any record counts if the file was not read at all (`wasRead` is false).
+        static bool holdsLostRecords(const std::filesystem::path& path, bool wasRead);
 
         /// Makes the next sequence numbers start at `next` or above, so new records come after the replayed ones.
         static void advanceSequence(uint64_t next);

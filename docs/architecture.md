@@ -90,7 +90,7 @@ ZestDB follows a layered design where each layer is independently testable:
 - A flush first moves the WAL of every shard to `shards/flushing/`, and the next writes go to new files. It then syncs the segments and the index, and deletes the moved files. If a step fails, they stay there until a flush succeeds; after a crash, they are replayed before the current ones.
 - The WALs are all moved at the same moment, under every write order lock, and deleted by a single rename (to `shards/flushed/`): a `multi` is logged in one shard only, so keeping a part of the older records could bring back an old value of another shard's key.
 - The records are kept in memory until they are written to the file. If a write fails (full disk), the next one first cuts what the failed one left, then writes them all again.
-- The WAL file starts with a versioned header (`ZWAL`), and every record carries a CRC-32. The replay of a shard's WAL stops at the first record that is cut short or fails its checksum, since the records after it may depend on it.
+- The WAL file starts with a versioned header (`ZWAL`), and every record carries a CRC-32. The replay of a shard's WAL stops at the first record that is cut short or fails its checksum, since the records after it may depend on it. If whole records follow the damage, the file is first copied to `damaged/`.
 - Once the replay is over, the rest of that file is cut before anything else is written: a later replay would stop there again and miss the new records. If the file was already in `shards/flushing/`, the server refuses to start until a flush can delete it.
 
 ## Replication
@@ -129,6 +129,7 @@ The database directory (`DbPath`) is organized as follows:
 ```
 <DbPath>/
   LOCK               # empty, locked by the server that uses the folder
+  damaged/           # copies of the WALs that could not be replayed to the end
   replication.state  # on a replica: its position in the primary's writes
   scripts/
     <name>.lua     # Lua scripts, loaded at startup

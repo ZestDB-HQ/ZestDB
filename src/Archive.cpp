@@ -31,20 +31,43 @@ namespace Zest {
     using json = nlohmann::json;
 
     /// Copies the first `size` bytes of `from` to `to`. Used by archiving: the files keep growing while they are copied,
-    /// and only the part that was flushed when the snapshot was taken is consistent.
-    static bool copyPrefix(const fs::path& from, const fs::path& to, std::uintmax_t size) {
+    /// and only the part that was flushed when the snapshot was taken is consistent. Fails once `running` is false.
+    static bool copyPrefix(const fs::path& from, const fs::path& to, std::uintmax_t size, const std::atomic<bool>& running) {
         std::ifstream in(from, std::ios::binary);
         std::ofstream out(to, std::ios::binary | std::ios::trunc);
         std::vector<char> buffer(1 << 20);
         while (size > 0) {
             const auto chunk = static_cast<std::streamsize>(std::min<std::uintmax_t>(size, buffer.size()));
-            if (!in.read(buffer.data(), chunk) || !out.write(buffer.data(), chunk)) {
+            if (!running || !in.read(buffer.data(), chunk) || !out.write(buffer.data(), chunk)) {
                 return false;
             }
             size -= static_cast<std::uintmax_t>(chunk);
         }
         return static_cast<bool>(out.flush());
     }
+
+#ifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wnon-virtual-dtor" // the one of libzippp
+#endif
+    /// Cancels the writing of a zip file once `running` is false.
+    struct StopListener final : libzippp::ZipProgressListener {
+        const std::atomic<bool>& running;
+
+        explicit StopListener(const std::atomic<bool>& flag)
+            : running(flag) {
+        }
+
+        void progression(double /*p*/) override {
+        }
+
+        int cancel() override {
+            return this->running ? 0 : 1;
+        }
+    };
+#ifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif
 
     /// Clears `flag` when it goes out of scope, on every return path (the `archiving` flag of save and restore).
     struct ResetFlag {
@@ -108,6 +131,17 @@ namespace Zest {
     bool ZestDB::writeArchive(const fs::path& subfolder, const std::string& name, fs::path& written, uint64_t* seq) {
         fs::path snapshot;
         std::error_code ec;
+        const auto fail = [&](const std::string& reason) {
+            if (this->running) {
+                ZestLog(LogLevel::Error, reason);
+            } else {
+                ZestLog(LogLevel::Warning, "The archive is abandoned, the server is stopping");
+            }
+            if (!snapshot.empty()) {
+                fs::remove_all(snapshot, ec);
+            }
+            return false;
+        };
         try {
             fs::path folder_to_zip;
             fs::path archivePath;
@@ -159,29 +193,25 @@ namespace Zest {
             }
 
             for (const auto& [source, size] : toCopy) {
-                if (!copyPrefix(source, snapshot / fs::relative(source, folder_to_zip), size)) {
-                    ZestLog(LogLevel::Error, std::format("Error while copying : {}", source.string()));
-                    fs::remove_all(snapshot, ec);
-                    return false;
+                if (!copyPrefix(source, snapshot / fs::relative(source, folder_to_zip), size, this->running)) {
+                    return fail(std::format("Error while copying : {}", source.string()));
                 }
             }
             compactionLocks.clear();
 
             fs::create_directories(archivePath / subfolder);
             fs::path archive_full_path = archivePath / subfolder / name;
+            StopListener stopListener(this->running);
             libzippp::ZipArchive archive(archive_full_path.string());
             if (!archive.open(libzippp::ZipArchive::New)) {
-                ZestLog(LogLevel::Error, std::format("Impossible to create the archive : {}", archive_full_path.string()));
-                fs::remove_all(snapshot, ec);
-                return false;
+                return fail(std::format("Impossible to create the archive : {}", archive_full_path.string()));
             }
+            archive.addProgressListener(&stopListener);
             if (fs::exists(snapshot)) {
                 for (const auto& entry : fs::recursive_directory_iterator(snapshot)) {
                     if (entry.is_regular_file() && !archive.addFile(fs::relative(entry.path(), snapshot).generic_string(), entry.path().string())) {
-                        ZestLog(LogLevel::Error, std::format("Error while adding : {}", entry.path().string()));
-                        archive.close();
-                        fs::remove_all(snapshot, ec);
-                        return false;
+                        archive.discard();
+                        return fail(std::format("Error while adding : {}", entry.path().string()));
                     }
                 }
             }
@@ -190,19 +220,35 @@ namespace Zest {
                 entry.setCompressionLevel(6);
             }
             int close_result = archive.close();
-            fs::remove_all(snapshot, ec);
             if (close_result != LIBZIPPP_OK) {
-                ZestLog(LogLevel::Error, std::format("Error while saving the archive : Error code : {}", close_result));
-                return false;
+                archive.discard(); // or its destructor writes it again
+                return fail(std::format("Error while saving the archive : Error code : {}", close_result));
             }
+            fs::remove_all(snapshot, ec);
             written = archive_full_path;
             return true;
         } catch (const std::exception& e) {
-            ZestLog(LogLevel::Error, std::format("Error while creating the archive : {}", e.what()));
-            if (!snapshot.empty()) {
-                fs::remove_all(snapshot, ec);
+            return fail(std::format("Error while creating the archive : {}", e.what()));
+        }
+    }
+
+    void ZestDB::removeLeftovers() const {
+        const fs::path& archives = this->settings.ArchiveStoragePath;
+        std::vector<fs::path> leftovers = { this->settings.DbPath / ".restore", this->settings.DbPath / ".restore-previous", archives / ".snapshot", archives / ".replication" };
+        // The name libzip gives to a zip file until it is whole: `.<6 characters>.part`, or `.<8 digits>` on Windows
+        static const std::regex unfinished(R"(zestdb_archive_.*\.zip\.(\w{6}\.part|[0-9a-f]{8}))");
+        std::error_code ec;
+        for (auto it = fs::directory_iterator(archives, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            if (std::regex_match(it->path().filename().string(), unfinished)) {
+                leftovers.push_back(it->path());
             }
-            return false;
+        }
+        for (const fs::path& path : leftovers) {
+            if (fs::remove_all(path, ec) > 0 && !ec) {
+                ZestLog(LogLevel::Info, std::format("Deleted {}, left by an archive or a restore that was interrupted", path.string()));
+            } else if (ec) {
+                ZestLog(LogLevel::Warning, std::format("Cannot delete {}, left by an archive or a restore that was interrupted: {}", path.string(), ec.message()));
+            }
         }
     }
 

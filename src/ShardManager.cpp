@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "File.hpp"
 #include "Logger.hpp"
 
 namespace Zest {
@@ -136,7 +137,9 @@ namespace Zest {
                 }
                 for (const auto& key : keys) {
                     const ResultType r = this->peek(key);
-                    if (r.code == ResultType::Code::Success && !Shard::addRow(reply, key, r.response, rule)) {
+                    if (r.code == ResultType::Code::ReadFailed) {
+                        reply.code = r.code;
+                    } else if (r.code == ResultType::Code::Success && !Shard::addRow(reply, key, r.response, rule)) {
                         return { ResultType::Code::PayloadTooLarge };
                     }
                 }
@@ -157,15 +160,16 @@ namespace Zest {
         // Each shard returns a JSON array: concatenate their contents rather than parsing and re-serialising them
         for (auto& f : futures) {
             const ResultType r = f.get();
-            if (r.code != ResultType::Code::Success) {
+            if (r.code == ResultType::Code::PayloadTooLarge || (r.code == ResultType::Code::ReadFailed && reply.code == ResultType::Code::Success)) {
                 reply.code = r.code;
-            } else if (r.affectedRows > 0) {
+            }
+            if (r.affectedRows > 0 && reply.code != ResultType::Code::PayloadTooLarge) {
                 reply.response += reply.affectedRows > 0 ? "," : "";
                 reply.response.append(r.response, 1, r.response.size() - 2);
                 reply.affectedRows += r.affectedRows;
             }
         }
-        if (reply.code != ResultType::Code::Success) {
+        if (reply.code == ResultType::Code::PayloadTooLarge) {
             return { reply.code };
         }
         reply.response += ']';
@@ -499,6 +503,21 @@ namespace Zest {
         return logged;
     }
 
+    void ShardManager::keepLostRecords(const fs::path& wal, int shardId, bool wasRead) const {
+        if (!WAL::holdsLostRecords(wal, wasRead)) {
+            return;
+        }
+        const fs::path folder = this->settings.DbPath / "damaged";
+        std::error_code ec;
+        fs::create_directories(folder, ec);
+        // The same name at each start: a server that restarts in a loop must not fill the disk
+        const fs::path copy = folder / std::format("WAL-{}-{}-{}", shardId, fs::last_write_time(wal).time_since_epoch().count(), wal.parent_path().parent_path().filename().string());
+        if (!fs::copy_file(wal, copy, fs::copy_options::overwrite_existing, ec) || !sync_to_disk(copy)) {
+            throw std::runtime_error(std::format("the WAL of shard {} is damaged and could not be copied to {} (disk full?). Free some space, then start again", shardId, folder.string()));
+        }
+        ZestLog(LogLevel::Error, std::format("The WAL of shard {} is damaged: the writes after the damage are not replayed. They are kept in {}", shardId, copy.string()));
+    }
+
     void ShardManager::replayAllWAL(const std::function<std::string(const std::string&)>& execCmdFunc) {
         this->keepWAL = true;             // until the end: anything below may throw
         std::vector<fs::path> unfinished; // the oldest flush first
@@ -515,12 +534,21 @@ namespace Zest {
         for (auto& shard : this->shards) {
             std::vector<WalEntry> cmds;
             bool whole = true; // as in a single file, nothing is replayed after a damaged record
+            const std::string id = std::to_string(shard->getShardId());
             for (const fs::path& flush : unfinished) {
-                whole = whole && WAL::read(flush / std::to_string(shard->getShardId()) / "WAL", cmds);
+                const bool wasRead = whole;
+                whole = whole && WAL::read(flush / id / "WAL", cmds);
+                if (!whole) {
+                    this->keepLostRecords(flush / id / "WAL", shard->getShardId(), wasRead);
+                }
             }
+            bool wholeCurrent = false;
             if (whole) {
-                std::vector<WalEntry> current = shard->getWAL().getCmds();
+                std::vector<WalEntry> current = shard->getWAL().getCmds(&wholeCurrent);
                 cmds.insert(cmds.end(), std::make_move_iterator(current.begin()), std::make_move_iterator(current.end()));
+            }
+            if (!wholeCurrent) {
+                this->keepLostRecords(this->flushingPath.parent_path() / id / "WAL", shard->getShardId(), whole);
             }
             damaged = damaged || !whole;
 

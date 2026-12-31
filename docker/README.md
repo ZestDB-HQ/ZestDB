@@ -114,7 +114,7 @@ The replica gets a full sync on its first link, then streams the primary's write
 
 ## Stopping
 
-`docker stop zestdb` sends `SIGTERM`. ZestDB stops accepting connections, lets each session finish its current request and send the reply (up to 5 seconds), then flushes every shard before exiting. Docker kills the container after 10 seconds, which leaves time for both steps.
+`docker stop zestdb` sends `SIGTERM`. ZestDB stops accepting connections, lets each session finish its current request and send the reply (up to 5 seconds), then flushes every shard before exiting. An archive in progress is abandoned. Docker kills the container after 10 seconds, which leaves time for both steps.
 
 ## Tags
 

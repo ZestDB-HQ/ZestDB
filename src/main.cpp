@@ -8,6 +8,12 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <algorithm>
+#include <climits>
+#include <sys/resource.h>
+#endif
+
 #include "Logger.hpp"
 #include "ZestDB.hpp"
 
@@ -68,6 +74,20 @@ void cmd(Zest::ZestDB* db) {
     }
 }
 
+/// Lets the process open as many files as the system allows it: each segment takes one, and so does each connection.
+static void raiseFileLimit() {
+#ifndef _WIN32
+    rlimit files{};
+    if (getrlimit(RLIMIT_NOFILE, &files) == 0) {
+        files.rlim_cur = files.rlim_max;
+#ifdef __APPLE__
+        files.rlim_cur = std::min<rlim_t>(OPEN_MAX, files.rlim_max); // it refuses more
+#endif
+        setrlimit(RLIMIT_NOFILE, &files);
+    }
+#endif
+}
+
 /// Starts the database, the console, the signal handler and the HTTP stats server.
 /// Threads: the console reads stdin, `ioThread` runs the signal handler and stop(), and the main thread serves HTTP
 /// until stop().
@@ -113,6 +133,7 @@ int main(int argc, char** argv) {
         std::cout << "ZestDB " ZESTDB_VERSION "\n";
         return 0;
     }
+    raiseFileLimit();
     try {
         const int code = run(argc, argv);
         std::cout.flush();

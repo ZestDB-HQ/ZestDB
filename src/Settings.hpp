@@ -206,7 +206,7 @@ namespace Zest {
         unsigned int SlowLogThreshold = 100; // in ms; 0: no slow log
         std::filesystem::path ArchiveStoragePath;
 
-        unsigned long SegSize = 128000;
+        unsigned long SegSize = 64UL * 1024 * 1024;
         unsigned int MaxKeySize = 64;
         unsigned int MaxValueSize = 10000;
         unsigned int CacheSize = 1000;               // in keys, for each shard

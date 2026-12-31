@@ -188,6 +188,21 @@ namespace Zest {
         ZestLog(LogLevel::Info, "IndexManager - Loaded entries into memory tree.");
     }
 
+    void IndexManager::dropExpired(uint64_t date) {
+        std::vector<std::string> expired;
+        this->memoryTree.scan("", [&expired, date](std::string_view key, const Location& loc) {
+            if (loc.expiresAt != 0 && loc.expiresAt <= date) {
+                expired.emplace_back(key);
+            }
+            return true;
+        });
+        for (const auto& key : expired) {
+            this->memoryTree.erase(key);
+        }
+        this->memoryTree.shrink();
+        this->recomputeSizes();
+    }
+
     void IndexManager::recomputeSizes() {
         uint64_t total = 0;
         this->memoryTree.scan("", [&total](std::string_view, const Location& loc) {
@@ -289,7 +304,14 @@ namespace Zest {
         {
             static std::mutex oneAtATime; // a rebuild copies the keys of its shard: never all the shards at once
             std::lock_guard<std::mutex> turn(oneAtATime);
-            this->memoryTree.squeeze();
+            if (const auto now = std::chrono::steady_clock::now(); now >= this->nextDrop) { // it reads every key
+                // Not those of the last second: a command may be giving one of them a new date
+                this->dropExpired(nowMs() - 1000);
+                this->nextDrop = now + std::chrono::seconds(1);
+            }
+            if (!this->memoryTree.fits(key)) {
+                this->memoryTree.squeeze();
+            }
         }
         this->treeMemory = this->memoryTree.memory();
         return this->treeMemory < limit || this->memoryTree.fits(key);
@@ -423,18 +445,7 @@ namespace Zest {
 
         this->pending = std::string(); // the new file has them
         this->canSync = !added.empty();
-        std::vector<std::string> expired;
-        this->memoryTree.scan("", [&expired, now = nowMs()](std::string_view key, const Location& loc) {
-            if (loc.expiresAt != 0 && loc.expiresAt <= now) {
-                expired.emplace_back(key);
-            }
-            return true;
-        });
-        for (const auto& key : expired) {
-            this->memoryTree.erase(key);
-        }
-        this->memoryTree.shrink();
-        this->recomputeSizes();
+        this->dropExpired(nowMs());
         ZestLog(LogLevel::Debug, "Index compaction completed successfully.");
         return used;
     }

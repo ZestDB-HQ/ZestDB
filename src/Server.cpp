@@ -21,6 +21,7 @@ namespace Zest {
         }
 
         constexpr uint32_t DISCARD_CHUNK = 64 * 1024;
+        constexpr uint32_t READ_CHUNK = 64 * 1024;
     } // namespace
 
     Session::Session(ZestStream stream, ZestDB& db, Limits limits, std::shared_ptr<std::atomic<size_t>> activeSessions, std::shared_ptr<ObserverHub> hub, Aside& aside)
@@ -201,17 +202,18 @@ namespace Zest {
         auto self(this->shared_from_this());
         std::visit(
             [this, self, payload_size](auto& stream) {
-                asio::async_read(stream, this->buffer_, this->touching(asio::transfer_exactly(payload_size)), [this, self, payload_size](std::error_code ec, std::size_t length) {
+                // Into the batch, which is freed after its reply: `buffer_` never shrinks. A piece at a time: the system only gives
+                // the reserved memory once it is written, so a client cannot take it with a request that it does not send.
+                this->batch_ = {};
+                this->batch_.payload.reserve(payload_size);
+                const auto nextPiece = [payload_size](const std::error_code& ec, std::size_t done) { return ec ? 0 : std::min<std::size_t>(payload_size - done, READ_CHUNK); };
+                asio::async_read(stream, asio::dynamic_buffer(this->batch_.payload), this->touching(nextPiece), [this, self, payload_size](std::error_code ec, std::size_t length) {
                     if (ec || length != payload_size) {
                         this->close_stream();
                         return;
                     }
 
-                    this->batch_ = {};
-                    this->batch_.payload.resize(payload_size);
                     this->batch_.observing = this->pushOnly_;
-                    std::istream is(&this->buffer_);
-                    is.read(this->batch_.payload.data(), payload_size);
 
                     // The tokens of the whole batch are taken at once: the first `allowed` commands run, the others are
                     // refused without being parsed. A batch sent before authentication is not limited, but it is capped
@@ -614,6 +616,13 @@ namespace Zest {
 
     bool ObserverHub::add(const std::shared_ptr<Session>& session) {
         ReplicationLog& log = this->db_.getReplicationLog();
+        // run() only sees at the next write that the last observer has left, and the log may have been stopped since
+        if (std::ranges::all_of(this->observers_, [](const auto& weak) {
+                const auto other = weak.lock();
+                return !other || other->observers_.empty();
+            })) {
+            this->unsubscribe();
+        }
         if (this->subscription_ != 0 ? session->cursor_ < this->cursor_ : log.nextSeq() - session->cursor_ > MAX_EVENTS_PER_RUN) {
             return false;
         }

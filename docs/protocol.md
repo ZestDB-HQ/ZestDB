@@ -57,7 +57,7 @@ replicate <historyId> <fromSeq>
 - The primary refuses the replica with code `310` if its address does not match `allowedReplicas`, and with code `311` if it is itself a replica. Any other user gets code `301`.
 - On success, the response is `{"mode":"stream"|"fullsync","historyId":"...","nextSeq":N}`:
   - `stream` when the primary still holds every write of that history from `fromSeq` on.
-  - `fullsync` otherwise: a new replica, a primary that restarted (each run has a new `historyId`, since the sequence numbers start over once the WAL is cleared), or a replica that fell too far behind (`historySize`).
+  - `fullsync` otherwise: a new replica, a primary that restarted (each run has a new `historyId`, since the sequence numbers start over once the WAL is cleared), or a replica that fell too far behind (`historySize`) or came back after an hour without any replica or observer connected.
 - The session then stays open for the replication stream, and the idle timeout no longer applies to it. The replica sends nothing more on it: any request closes the link.
 
 The `replica` role runs no other command (code `301`).

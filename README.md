@@ -4,7 +4,7 @@
 
 # ZestDB
 
-ZestDB is a high-performance, disk-persistent key-value store written in modern C++ (C++20).
+ZestDB is a fast, persistent key-value store written in C++20.
 
 ## Features
 

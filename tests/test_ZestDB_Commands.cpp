@@ -376,7 +376,7 @@ TEST_CASE("ZestDB missing config fields fall back to defaults", "[commands]") {
         db.stop();
         REQUIRE(cfg["MaxKeySize"] == 64);
         REQUIRE(cfg["MaxValueSize"] == 10000);
-        REQUIRE(cfg["SegSize"] == 128000);
+        REQUIRE(cfg["SegSize"] == 67108864);
         REQUIRE(cfg["CacheSize"] == 1000);
         REQUIRE(cfg["FlushInterval"] == 120);
         REQUIRE(cfg["fsyncOnWrite"] == true);
@@ -2210,6 +2210,28 @@ TEST_CASE("New keys are refused once the index reaches IndexMemory", "[commands]
     REQUIRE(put(db, refused) == ResultType::Code::Success);
     REQUIRE(db.execCmd("reload", Role::Admin).code == ResultType::Code::Success); // reads the 0 written by scfg
     REQUIRE(db.getSettings().IndexMemory == 0);
+}
+
+TEST_CASE("The expired keys make room for new ones once the index reaches IndexMemory", "[commands]") {
+    TempDbDir tmp("zestdb_test_index_expired", "IndexMemory: 256KB\nfsyncOnWrite: false\n", 29693);
+    ZestDB db;
+    REQUIRE(db.execCmd(R"(set kept "v")").code == ResultType::Code::Success);
+    std::vector<std::string> refused;
+    for (int i = 0; i < 25000; i++) {
+        const std::string key = "session:" + std::to_string(i);
+        if (db.execCmd("setex " + key + " 2 \"v\"").code == ResultType::Code::IndexFull) {
+            refused.push_back(key);
+        }
+    }
+    REQUIRE(refused.size() > 1000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(3500)); // CompactingInterval is one hour
+    refused.resize(1000);
+    for (const std::string& key : refused) {
+        INFO(key);
+        REQUIRE(db.execCmd("set " + key + " \"w\"").code == ResultType::Code::Success);
+    }
+    REQUIRE(db.execCmd("count").response == "1001");
+    REQUIRE(db.execCmd("get kept").response == "v");
 }
 
 TEST_CASE("ZestDB refuses an invalid limit in config.yaml", "[commands][ratelimit]") {

@@ -230,15 +230,15 @@ observe sw sensor: from 5f0c...e1 1043    # also the changes made since number 1
 - Several `observe` can share a connection, up to 64 (code `111` past that), sent together or later. A change that several of them want is sent once. To stop one, close the connection.
 - Without `from`, only the changes made after the reply are sent.
 - It works on a replica too, with the writes it receives from its primary.
-- The first `observe` makes the server keep its last `historySize` writes in memory, until it restarts. From then on, `setby` and `delby` are logged key by key, which makes them slower on many keys.
-- The first `on expire` reads the TTL of every key, about 1.5 seconds for a million keys that have one. The other connections go on meanwhile. The dates then stay in memory, about 200 bytes per key with a TTL, until the server restarts or a `restore`.
+- The first `observe` makes the server keep its last `historySize` writes in memory. Meanwhile, `setby` and `delby` are logged key by key, which makes them slower on many keys. Both stop once no `observe` nor replica has been connected for an hour.
+- The first `on expire` reads the TTL of every key, about 1.5 seconds for a million keys that have one. The other connections go on meanwhile. The dates then stay in memory, about 200 bytes per key with a TTL, until then or a `restore`.
 
 ### Resuming after a disconnection
 
 The reply of `observe` gives `{"historyId":"5f0c...e1","nextSeq":1043}`, and each event has its `seq`. To get what was missed, send the same command with `from`, the `historyId` and a number:
 
 - The number is the `seq` of the last event received, or the `nextSeq` of the reply if none came. The events of that number are sent again: those of a `multi` share theirs, and the connection may have been cut between two of them.
-- Code `214` means that the changes cannot all be given: the server restarted, a `restore` replaced the data, more than `historySize` writes (or 256 MB of them) were made since, or, with `on expire`, nobody was following the expiries yet. Observe again without `from`, then read the keys again.
+- Code `214` means that the changes cannot all be given: the server restarted, a `restore` replaced the data, no `observe` nor replica was connected for an hour, more than `historySize` writes (or 256 MB of them) were made since, or, with `on expire`, nobody was following the expiries yet. Observe again without `from`, then read the keys again.
 - `historySize` counts the writes to every key, not only those observed: with a pattern that rarely matches, the last `seq` received can be too old even after a short cut.
 - A replica has its own `historyId` and numbers: resume on the server that gave them.
 

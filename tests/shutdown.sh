@@ -42,6 +42,10 @@ expect_exit() {
 start
 echo 's key "kept"' >&3
 wait_log '"code":0'
+if [ -r /proc/$pid/limits ]; then # started with fewer files than the system allows
+    read -r soft hard < <(awk '/open files/ { print $4, $5 }' /proc/$pid/limits)
+    [ "$soft" = "$hard" ] || fail "the limit of open files is $soft, not $hard"
+fi
 kill -TERM $pid
 expect_exit "SIGTERM with stdin open"
 

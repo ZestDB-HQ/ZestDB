@@ -23,7 +23,7 @@ namespace Zest {
 
     /// The last `capacity` writes, or fewer past MAX_BYTES, shared by every replica sender and observer, which each keep their own cursor.
     ///
-    /// Inactive (and free) until a replica or an observer needs it. Once active, every WAL record is kept here too, in sequence
+    /// Inactive (and free) until a replica or an observer needs it, and again once none has for long. While active, every WAL record is kept here too, in sequence
     /// order: the caller holds lock() from the numbering of the record to push().
     class ReplicationLog {
     public:
@@ -38,6 +38,10 @@ namespace Zest {
         /// Starts keeping the writes numbered from `nextSeq`. No write may be logged meanwhile (the caller holds every
         /// shard's write order lock).
         void activate(uint64_t nextSeq);
+
+        /// Stops keeping the writes, until the next activate(). No write may be logged meanwhile. @return the events it held, for
+        /// the caller to free without a lock.
+        std::deque<ReplicationEvent> deactivate();
 
         std::mutex& lock() {
             return this->mtx;

@@ -1631,3 +1631,57 @@ TEST_CASE_METHOD(SessionFixture, "The reply to a request sent in advance does no
     std::ranges::sort(times);
     REQUIRE(times[20] < std::chrono::milliseconds(30)); // the delayed acknowledgement of the first one takes 40 ms on Linux
 }
+
+static void waitUntilNoClient(ZestDB& db) {
+    for (int i = 0; i < 1000 && db.execCmd("clients", Role::Admin).response != "[]"; i++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
+
+TEST_CASE_METHOD(SessionFixture, "The replication log stops once nobody has used it for long", "[session][observe]") {
+    const std::string what = "sw k on set expire";
+    uint64_t next = 0;
+    {
+        ReplicaClient c;
+        loginReader(c);
+        next = observeReply(c, what)["nextSeq"];
+        db->stopIdleReplicationLog(std::chrono::seconds(0));
+        REQUIRE(db->getReplicationLog().active()); // it is in use
+    }
+    waitUntilNoClient(*db);
+    db->stopIdleReplicationLog(std::chrono::hours(1));
+    REQUIRE(db->getReplicationLog().active());
+    db->stopIdleReplicationLog(std::chrono::seconds(0));
+    REQUIRE_FALSE(db->getReplicationLog().active());
+
+    // It starts again with the next observer, which cannot resume even without a write: expiries may be missing
+    ReplicaClient late;
+    loginReader(late);
+    REQUIRE(observeReply(late, std::format("{} from {} {}", what, db->getHistoryId(), next)) == 214);
+    REQUIRE(observeReply(late, what)["nextSeq"] > next);
+    REQUIRE(db->execCmd(R"(setex k:new 1 "v")").code == ResultType::Code::Success);
+    REQUIRE(late.event()["event"] == "set");
+    REQUIRE(late.event()["event"] == "expire");
+}
+
+TEST_CASE_METHOD(SessionFixture, "An observer follows the writes after the replication log stopped and started again", "[session][observe]") {
+    {
+        ReplicaClient first;
+        loginReader(first);
+        observeReply(first, "sw k");
+        REQUIRE(db->execCmd(R"(s k1 "v")").code == ResultType::Code::Success);
+        REQUIRE(first.event()["key"] == "k1");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50)); // so that its thread waits for a write when it leaves
+    }
+    waitUntilNoClient(*db);
+    db->stopIdleReplicationLog(std::chrono::seconds(0));
+    REQUIRE_FALSE(db->getReplicationLog().active());
+    REQUIRE(db->execCmd("del k1").code == ResultType::Code::Success);
+
+    skipOtherThreads(); // the thread of the first observer still follows the log from where it was
+    ReplicaClient second;
+    loginReader(second);
+    observeReply(second, "sw k");
+    REQUIRE(db->execCmd(R"(s k2 "v")").code == ResultType::Code::Success);
+    REQUIRE(second.event()["key"] == "k2");
+}

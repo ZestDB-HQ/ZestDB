@@ -192,6 +192,17 @@ namespace Zest {
                 }
             }
 
+            // The copy, then the zip: as large when nothing compresses. And a tenth more for the clients: on a full disk, their writes
+            // would fail too.
+            std::uintmax_t needed = 0;
+            for (const auto& [source, size] : toCopy) {
+                needed += 2 * size;
+            }
+            needed += needed / 10;
+            if (const fs::space_info disk = fs::space(archivePath, ec); !ec && disk.available < needed) {
+                return fail(std::format("No archive: {} has {} MB free, and it may take {} MB", archivePath.string(), disk.available >> 20, (needed >> 20) + 1));
+            }
+
             for (const auto& [source, size] : toCopy) {
                 if (!copyPrefix(source, snapshot / fs::relative(source, folder_to_zip), size, this->running)) {
                     return fail(std::format("Error while copying : {}", source.string()));

@@ -117,7 +117,7 @@ namespace Zest {
         }
 
         /// True if `key` can be inserted within `IndexMemory`: always for a key that exists. Near the limit, it may first
-        /// rebuild the tree to take back the memory of the deleted keys.
+        /// drop the expired keys, then rebuild the tree to take back the memory of the deleted ones.
         bool hasRoom(const std::string& key);
 
         /// Number of keys in memory, without scanning them: expired keys count until the next compaction drops them.
@@ -147,12 +147,17 @@ namespace Zest {
             size_t synced = 0; // how many of these bytes sync() has synced: the WAL may have forgotten them
         };
 
-        std::optional<Changes> changes; // set while compact() writes the new file
+        std::chrono::steady_clock::time_point nextDrop; // when hasRoom() may look for expired keys again
+        std::optional<Changes> changes;                 // set while compact() writes the new file
 
         /// Replays the INDEX file into memory. A record whose checksum fails is skipped up to the next valid one,
         /// and an unreadable tail (a record cut by a crash) is truncated. A crash can also keep a record but not its value:
         /// the key then keeps its previous record, which also replaces the other one in the file.
         void loadIndexIntoMemory(const std::function<bool(const IndexEntry&)>& isStored, bool cleanStop);
+
+        /// Forgets the keys that expired before `date`, then frees the pages that this empties; the caller holds `mtx`. The INDEX
+        /// keeps their records until the next compaction: they are still expired when it is read again.
+        void dropExpired(uint64_t date);
 
         /// Sets `liveSize` and `treeMemory` from memoryTree; the caller holds `mtx`.
         void recomputeSizes();

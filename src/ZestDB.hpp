@@ -252,8 +252,12 @@ namespace Zest {
         void stop();
 
         /// Starts keeping the writes for the replicas and the observers (see ReplicationLog), from the next one on.
-        /// Does nothing the second time.
+        /// Does nothing if it already does.
         void startReplicationLog();
+
+        /// Stops it, and the expiry events, if no replica nor observer has been connected for `idle`: it takes memory, and makes
+        /// `setby` and `delby` slower. One that comes back later cannot resume.
+        void stopIdleReplicationLog(std::chrono::seconds idle);
 
         /// Also adds an event to the replication log when a key expires, until a restore. It first reads the expiry dates of
         /// every key, unless it is already on. @return the sequence number from which the log has every expiry.
@@ -538,11 +542,13 @@ namespace Zest {
         std::atomic<bool> archiving{ false }; // an archive or a restore is in progress: only one at a time
         std::unique_ptr<ShardManager> shardManager;
         std::unique_ptr<ReplicationLog> replicationLog;
-        ExpiryQueue expiries;                   // guarded by the replication log's lock, like the next one
-        bool followsExpiries = false;           // `expiries` follows the writes
-        std::mutex expiryStartMtx;              // held by a whole startExpiryEvents()
-        std::optional<uint64_t> expiriesSince;  // what startExpiryEvents() returned; guarded by expiryStartMtx or an exclusive writeMtx
-        std::unique_ptr<Replicator> replicator; // on a replica only
+        std::mutex replicationUseMtx;                          // held while the replication log starts or stops; taken before writeMtx
+        std::chrono::steady_clock::time_point replicationUsed; // when a replica or an observer was last seen; guarded by replicationUseMtx
+        ExpiryQueue expiries;                                  // guarded by the replication log's lock, like the next one
+        bool followsExpiries = false;                          // `expiries` follows the writes
+        std::mutex expiryStartMtx;                             // held by a whole startExpiryEvents()
+        std::optional<uint64_t> expiriesSince;                 // what startExpiryEvents() returned; guarded by expiryStartMtx or an exclusive writeMtx
+        std::unique_ptr<Replicator> replicator;                // on a replica only
         std::filesystem::path configDir;
         std::string historyId;
         mutable std::mutex historyMtx;

@@ -50,7 +50,7 @@ namespace Zest {
         std::string user; // empty before the authentication
         std::string ip;
         uint16_t port = 0;
-        const char* kind = "client"; // or "observer", "replica"
+        std::string_view kind = "client"; // or "observer", "replica"
         std::chrono::steady_clock::time_point since;
     };
 

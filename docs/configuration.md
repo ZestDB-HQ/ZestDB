@@ -11,7 +11,7 @@ Configuration is provided through `config.yaml` in the working directory. The fi
 | Key | Default | Description |
 | --- | --- | --- |
 | `DbPath` | current dir | Folder containing the database files. |
-| `SegSize` | 128000 | Maximum size of a data segment (bytes). |
+| `SegSize` | 67108864 | Maximum size of a data segment (bytes), 64 MB by default. The server keeps every segment open: with small ones, a large database can reach the system's limit of [open files](operations.md#open-files). |
 | `MaxKeySize` | 64 | Maximum key length, from 1 to 256. |
 | `MaxValueSize` | 10000 | Maximum value length. |
 | `CacheSize` | 1000 | Maximum number of values in the LRU cache of each shard; `0` turns the cache off. |
@@ -68,10 +68,10 @@ Every key stays in memory, whatever the size of its value: about 25 bytes for a 
 
 - A write that would add a key is refused with the code `506`. Near the limit, some new keys still fit in the pages already allocated.
 - Writes to existing keys, `incr` and `setby` included, and deletes keep working.
-- The room of the deleted keys is used again at once. That of expired keys comes back at the next compaction (`CompactingInterval`).
+- The room of the deleted keys is used again at once. That of expired keys comes back when a write needs it, a few seconds after they expire.
 - Nothing already stored is lost: a restart, a `restore` and the writes a replica receives ignore the limit.
 
-The server also needs `CacheMemory`, about 20 MB of its own and, once a replica or an `observe` has connected, the last `historySize` writes with their values, up to 256 MB. An `observe … on expire` adds about 200 bytes per key that has a TTL. Keep the total under the memory of the machine or the container. The metric `zestdb_index_bytes` shows how much the keys take.
+The server also needs `CacheMemory`, about 20 MB of its own and, once a replica or an `observe` has connected, the last `historySize` writes with their values, up to 256 MB, until none has been connected for an hour. An `observe … on expire` adds about 200 bytes per key that has a TTL. Keep the total under the memory of the machine or the container. The metric `zestdb_index_bytes` shows how much the keys take.
 
 ## Users and roles
 

@@ -35,6 +35,10 @@ If a WAL is damaged (a bad disk, for example), the server replays it up to the d
 
 If the disk fills up while the server runs, the writes cannot be confirmed: the server closes the connections that write. The others can still read. Once there is space again, clients can write without a restart.
 
+### Open files
+
+The server keeps one file open per segment, and one per connection. On Linux and macOS, it raises its limit at startup as far as the system allows it (the hard limit, `ulimit -Hn`). If that is still too low, the log shows `too many open files`: raise it with `LimitNOFILE` in a systemd unit or `--ulimit nofile` for Docker, or choose a larger `SegSize`.
+
 ### Moving to another system
 
 A database folder (once the server is stopped) or an archive can go from Windows to Linux, or the other way. The versions before 1.0.1 opened it without an error but did not find most of its keys: they are still there, and 1.0.1 finds them.
@@ -83,6 +87,7 @@ docker run -it -p 7321:7321 -p 1237:1237 \
 - Manual archiving on demand via the `save` command (admin role).
 - Commands are blocked only while the last writes are flushed and the file sizes recorded: a first flush runs before that, without blocking them. Compaction is paused while the flushed files are copied to a snapshot, and the zip is built from that copy.
 - At startup, the server deletes what a crash during an archive or a restore left in `ArchiveStoragePath` and `DbPath`. Two servers must not share the same `ArchiveStoragePath`.
+- An archive needs free space in `ArchiveStoragePath`: 2.2 times the size of the database, for the snapshot, the zip and the writes made meanwhile. With less, `save` changes nothing and returns code `504`, and the log gives both sizes.
 - `ArchiveRetention` keeps the N most recent archives and deletes the older ones, once the new one is on disk.
 - `lsaves` (admin role) lists the available archives, oldest first.
 - `restore <archive.zip>` (admin role) replaces the database with an archive of `ArchiveStoragePath`.

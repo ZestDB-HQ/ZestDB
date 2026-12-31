@@ -33,6 +33,9 @@ namespace Zest {
 
     using json = nlohmann::json;
 
+    /// Long enough for a replica or an observer to come back after a restart, and resume.
+    static constexpr std::chrono::hours REPLICATION_IDLE(1);
+
     std::string ZestDB::responseToJson(const ResultType& resp) {
         std::string out;
         out.reserve(resp.response.size() + 64);
@@ -97,6 +100,7 @@ namespace Zest {
 
                 lock.unlock();
                 this->flush();
+                this->stopIdleReplicationLog(REPLICATION_IDLE);
                 lock.lock();
             }
         });
@@ -550,6 +554,8 @@ namespace Zest {
     }
 
     void ZestDB::startReplicationLog() {
+        std::lock_guard<std::mutex> use(this->replicationUseMtx);
+        this->replicationUsed = std::chrono::steady_clock::now();
         if (this->replicationLog->active()) {
             return;
         }
@@ -557,6 +563,33 @@ namespace Zest {
         std::shared_lock<std::shared_mutex> lock(this->writeMtx);
         auto order = this->shardManager->lockAllWrites();
         this->replicationLog->activate(WAL::nextSequence());
+    }
+
+    void ZestDB::stopIdleReplicationLog(std::chrono::seconds idle) {
+        std::lock_guard<std::mutex> use(this->replicationUseMtx);
+        if (!this->replicationLog->active()) {
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (std::ranges::any_of(this->socket->clients(), [](const ClientInfo& client) { return client.kind != "client"; })) {
+            this->replicationUsed = now;
+            return;
+        }
+        if (now - this->replicationUsed < idle) {
+            return;
+        }
+        std::deque<ReplicationEvent> events; // freed after the lock, like the dates
+        ExpiryQueue dates;
+        {
+            const std::unique_lock<std::shared_mutex> lock = this->lockAlone();
+            events = this->replicationLog->deactivate();
+            if (std::exchange(this->followsExpiries, false)) {
+                std::swap(dates, this->expiries);
+                this->expiriesSince.reset();
+                WAL::takeSequence(); // or an observer could resume from the next number, without the expiries missed meanwhile
+            }
+        }
+        ZestLog(LogLevel::Info, "Replication: no replica nor observer for a while, the writes are no longer kept in memory");
     }
 
     uint64_t ZestDB::startExpiryEvents() {

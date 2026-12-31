@@ -69,7 +69,7 @@ ZestDB follows a layered design where each layer is independently testable:
 - A `lim` stops each shard after that many matching keys.
 - The index file is an append-only log: a set appends the new entry, a delete appends a tombstone, and loading replays the log in order (the last record for a key wins). Writes are sequential and buffered, with no seek.
 - The new records stay in memory, up to about 1 MiB for each shard, until the WAL is synced. With `fsyncOnWrite`, the index file is thus never ahead of the WAL on disk: after a power cut, the replay could otherwise give the expiry of an old value to a newer one that the WAL has lost.
-- Periodic compaction rewrites the index file, dropping tombstones, expired keys and unreachable entries. Commands go on meanwhile: what they change is added to the new file before it replaces the old one. It also rebuilds the tree when most of its keys are gone, to free their memory.
+- Periodic compaction rewrites the index file, dropping tombstones, expired keys and unreachable entries. A write that finds `IndexMemory` reached also drops the expired keys, from memory only. Commands go on meanwhile: what they change is added to the new file before it replaces the old one. It also rebuilds the tree when most of its keys are gone, to free their memory.
 - The index file starts with a versioned header (`ZIDX`), and every record carries a CRC-32 of its content, plus the CRC-32 of the value bytes it points to. A record that fails its checksum is skipped up to the next valid one (its key is lost, the others are kept), and a value that fails its checksum is reported as a read error instead of being returned wrong.
 
 ## LRU cache
@@ -97,7 +97,7 @@ ZestDB follows a layered design where each layer is independently testable:
 
 - **Primary side.**
   - The writes go to a `ReplicationLog`, an in-memory circular buffer of `historySize` WAL records, fewer if they take more than 256 MB. Each record carries its WAL sequence number.
-  - The log stays off until a replica or an observer first connects. Then every write is pushed to it in `appendToWAL`, under the write order lock, so the log keeps the WAL's order.
+  - The log stays off until a replica or an observer connects, and stops once none has been connected for an hour. While it is on, every write is pushed to it in `appendToWAL`, under the write order lock, so the log keeps the WAL's order.
   - Each replica's session sends the records from its own cursor and is woken after each push. A slow replica only delays itself. A replica that falls out of the buffer is disconnected.
   - Pushing a record never waits for the network.
 - **Full sync.** A new or lagging replica gets a fresh archive, made like `save`, along with the sequence number of the first write it does not hold. The stream then starts from that number.

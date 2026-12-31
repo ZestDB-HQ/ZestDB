@@ -11,8 +11,8 @@ Configuration is provided through `config.yaml` in the working directory. The fi
 | Key | Default | Description |
 | --- | --- | --- |
 | `DbPath` | current dir | Folder containing the database files. |
-| `SegSize` | 128000 | Maximum size of a data segment (bytes). |
-| `MaxKeySize` | 64 | Maximum key length. |
+| `SegSize` | 67108864 | Maximum size of a data segment (bytes), 64 MB by default. The server keeps every segment open: with small ones, a large database can reach the system's limit of [open files](operations.md#open-files). |
+| `MaxKeySize` | 64 | Maximum key length, from 1 to 256. |
 | `MaxValueSize` | 10000 | Maximum value length. |
 | `CacheSize` | 1000 | Maximum number of values in the LRU cache of each shard; `0` turns the cache off. |
 | `CacheMemory` | 256MB | Approximate maximum memory of the cache, shared equally between the 32 shards: a byte count, or a number with a `KB`, `MB` or `GB` suffix. The first of the two limits reached applies. A value larger than its shard's share (8 MB by default) is not cached. |
@@ -25,7 +25,7 @@ Configuration is provided through `config.yaml` in the working directory. The fi
 | `isDebug` | false | Enable debug logging. |
 | `jsonOnly` | false | Accept only JSON values. |
 | `readOnly` | false | Block write operations. |
-| `fsyncOnWrite` | true | Force fsync on every write. |
+| `fsyncOnWrite` | true | Force fsync on every write, before it is acknowledged. Reads do not wait for it: they can show a write that is not on disk yet. |
 | `useSSL` | false | Enable TLS on the servers. |
 | `SSLCertPath` | "" | Path to the TLS certificate (PEM). |
 | `SSLKeyPath` | "" | Path to the TLS private key (PEM). |
@@ -46,7 +46,7 @@ Configuration is provided through `config.yaml` in the working directory. The fi
 
 The server refuses to start when:
 
-- `MaxValueSize` is not smaller than `SegSize`.
+- `MaxKeySize` or `MaxValueSize` is `0`, or `MaxValueSize` is not smaller than `SegSize`.
 - An interval, a timeout or `MaxConnections` is `0`.
 - `DBPort` equals `WebPort`, or one of them is not between 1 and 65535.
 - `useSSL` is set without `SSLCertPath` and `SSLKeyPath`.
@@ -54,8 +54,9 @@ The server refuses to start when:
 - A role is unknown, or a [`keyPrefix`](#limiting-a-user-to-a-key-prefix) is empty, holds a space or belongs to an `admin` or a `replica`.
 - A rate limit, `CacheMemory` or `historySize` is not positive (`burst` must be at least 1).
 - A replica has no `primary`, `user` or `password`.
+- Another ZestDB uses `DbPath`, or a data file cannot be opened, is missing or is cut (see [running the server](operations.md#running-the-server)).
 
-A `MaxKeySize` above 256 is lowered to 256.
+A `MaxKeySize` above 256 is lowered to 256. An unknown setting, such as a misspelled name, is ignored with a warning in the log.
 
 The provided `config.yaml` contains a development account (`bob`/`bob`, admin) and only accepts local connections: replace the account before widening `NetworkValidation`.
 
@@ -67,10 +68,10 @@ Every key stays in memory, whatever the size of its value: about 25 bytes for a 
 
 - A write that would add a key is refused with the code `506`. Near the limit, some new keys still fit in the pages already allocated.
 - Writes to existing keys, `incr` and `setby` included, and deletes keep working.
-- The room of the deleted keys is used again at once. That of expired keys comes back at the next compaction (`CompactingInterval`).
+- The room of the deleted keys is used again at once. That of expired keys comes back when a write needs it, a few seconds after they expire.
 - Nothing already stored is lost: a restart, a `restore` and the writes a replica receives ignore the limit.
 
-The server also needs `CacheMemory`, about 20 MB of its own and, once a replica or an `observe` has connected, the last `historySize` writes with their values, up to 256 MB. An `observe … on expire` adds about 200 bytes per key that has a TTL. Keep the total under the memory of the machine or the container. The metric `zestdb_index_bytes` shows how much the keys take.
+The server also needs `CacheMemory`, about 20 MB of its own and, once a replica or an `observe` has connected, the last `historySize` writes with their values, up to 256 MB, until none has been connected for an hour. An `observe … on expire` adds about 200 bytes per key that has a TTL. Keep the total under the memory of the machine or the container. The metric `zestdb_index_bytes` shows how much the keys take.
 
 ## Users and roles
 

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
-# Change it for the next minor or major version. The last number is not here: docker.yml takes the next one on each push to
-# main, and gives the whole version in ZESTDB_VERSION. Any other build is a <VERSION>-dev.
+# Change it for the next minor or major version. The last number is not here: release.yml takes the next one on each push to
+# main that changes the server, and gives the whole version in ZESTDB_VERSION. Any other build is a <VERSION>-dev.
 project(ZestDB VERSION 1.0 LANGUAGES C CXX)
 set(ZESTDB_VERSION "" CACHE STRING "Version that `zestdb --version` prints, instead of ${PROJECT_VERSION}-dev")
 
@@ -200,7 +200,7 @@ if(ZESTDB_BUILD_TESTS)
     target_link_libraries(zestdb_tests PRIVATE zestcore Catch2::Catch2WithMain)
     if(NOT MSVC)
         # The test files only: they compile 3 times faster, and the code they test stays optimized
-        target_compile_options(zestdb_tests PRIVATE $<$<CONFIG:Release>:-O0>)
+        target_compile_options(zestdb_tests PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:-O0>)
     endif()
     list(APPEND CMAKE_MODULE_PATH ${catch2_SOURCE_DIR}/extras)
     include(Catch)

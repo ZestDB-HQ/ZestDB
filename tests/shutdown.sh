@@ -30,6 +30,7 @@ expect_exit() {
         if ! kill -0 $pid 2>/dev/null; then
             wait $pid; code=$?
             [ $code = 0 ] || fail "$1: exit code $code"
+            [ -f db/shards/CLEAN ] || fail "$1: the stop was not clean"
             exec 3>&-
             return
         fi
@@ -41,6 +42,10 @@ expect_exit() {
 start
 echo 's key "kept"' >&3
 wait_log '"code":0'
+if [ -r /proc/$pid/limits ]; then # started with fewer files than the system allows
+    read -r soft hard < <(awk '/open files/ { print $4, $5 }' /proc/$pid/limits)
+    [ "$soft" = "$hard" ] || fail "the limit of open files is $soft, not $hard"
+fi
 kill -TERM $pid
 expect_exit "SIGTERM with stdin open"
 
@@ -56,6 +61,8 @@ sleep 0.5
 kill -0 $pid 2>/dev/null || fail "the end of input stopped the server"
 kill -TERM $pid
 expect_exit "SIGTERM after the end of input"
+
+grep -q $'\x1b' log && fail "colors in a log that is not a terminal"
 
 echo quit > early # read before the HTTP server listens
 "$bin" < early > log 2>&1 & pid=$!

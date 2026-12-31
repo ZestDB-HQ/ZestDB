@@ -160,20 +160,16 @@ namespace Zest {
     IndexEntry StorageManager::appendStored(const std::string& value, bool mayOpen) {
         std::lock_guard<std::mutex> lock(this->mtx);
 
-        uint32_t currentId = this->latestSegmentId.load();
         DataSegment* seg = nullptr;
 
-        auto it = this->segments.find(currentId);
+        auto it = this->segments.find(this->latestSegmentId.load());
         if (it != this->segments.end() && !it->second->isFull()) {
             seg = it->second.get();
-        } else if (!mayOpen) {
+        } else if (mayOpen) {
+            seg = this->openNextSegment();
+        }
+        if (!seg) {
             return { "", INVALID_OFFSET, INVALID_SEGMENT_ID, 0, false };
-        } else {
-            uint32_t nextId = currentId + 1;
-
-            this->segments[nextId] = std::make_shared<DataSegment>(this->settings, nextId);
-            this->latestSegmentId.store(nextId);
-            seg = this->segments[nextId].get();
         }
 
         IndexEntry result = this->appendToSegment(seg, value);
@@ -182,14 +178,24 @@ namespace Zest {
         // A value is never split across two segments, so the end of the previous one stays unused.
         if (result.segmentId == INVALID_SEGMENT_ID && mayOpen) {
             ZestLog(LogLevel::Debug, std::format("StorageManager::append - segment {} full, creating new segment", seg->getSegmentId()));
-            uint32_t nextId = this->latestSegmentId.load() + 1;
-
-            this->segments[nextId] = std::make_shared<DataSegment>(this->settings, nextId);
-            this->latestSegmentId.store(nextId);
-            result = this->appendToSegment(this->segments[nextId].get(), value);
+            if (DataSegment* next = this->openNextSegment()) {
+                result = this->appendToSegment(next, value);
+            }
         }
 
         return result;
+    }
+
+    DataSegment* StorageManager::openNextSegment() {
+        const uint32_t id = this->latestSegmentId.load() + 1;
+        try {
+            const auto it = this->segments.emplace(id, std::make_shared<DataSegment>(this->settings, id)).first;
+            this->latestSegmentId.store(id);
+            return it->second.get();
+        } catch (const std::system_error& e) {
+            ZestLog(LogLevel::Error, std::format("StorageManager - no new segment: {}", e.what()));
+            return nullptr;
+        }
     }
 
     bool StorageManager::contains(const IndexEntry& entry) const {
@@ -218,27 +224,19 @@ namespace Zest {
 
     void StorageManager::removeUnusedSegments(const std::unordered_set<uint32_t>& used, uint32_t end) {
         std::lock_guard<std::mutex> lock(this->mtx);
-
-        std::vector<uint32_t> toRemove;
-        for (const auto& [id, seg] : this->segments) {
-            if (id < end && !used.contains(id)) {
-                toRemove.push_back(id);
+        std::erase_if(this->segments, [&](const auto& segment) {
+            const uint32_t id = segment.first;
+            if (id >= end || used.contains(id)) {
+                return false;
             }
-        }
-
-        for (uint32_t id : toRemove) {
-            auto it = this->segments.find(id);
-            if (it != this->segments.end()) {
-                std::filesystem::path segPath = this->settings.DbPath / "seg" / std::format("{}.seg", id);
-                it = this->segments.erase(it);
-
-                if (std::filesystem::exists(segPath)) {
-                    if (!std::filesystem::remove(segPath)) {
-                        ZestLog(LogLevel::Error, std::format("StorageManager - Failed to remove file: {}", segPath.string()));
-                    }
-                }
+            const std::filesystem::path path = this->settings.DbPath / "seg" / std::format("{}.seg", id);
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+            if (ec) {
+                ZestLog(LogLevel::Error, std::format("StorageManager - cannot delete {}, trying again at the next compaction: {}", path.string(), ec.message()));
             }
-        }
+            return !ec;
+        });
     }
 
     bool StorageManager::flush(const std::unordered_set<uint32_t>* ids) {

@@ -34,7 +34,9 @@ ZestDB follows a layered design where each layer is independently testable:
 
 - Main thread: runs the HTTP stats server, which has its own worker threads.
 - Console thread: reads the commands typed in the interactive REPL.
-- Asio IO threads (one `io_context` per CPU core, the first one also accepts connections): each TCP/SSL session stays on one thread, which parses and executes its commands, scripts included.
+- Asio IO threads (one `io_context` per CPU core): each TCP/SSL session stays on one thread, which reads its requests, runs its quick commands and sends its replies. One more thread only accepts the connections.
+- Slow command threads (one per CPU core): they run `getby`, `setby`, `delby`, `count`, `keys`, `flush`, `save`, `restore`, `user`, `script`, the `call` of a function whose last run took 5 ms or more (or that has not run yet), the writes to a key watched by such a trigger, and `multi` with `fsyncOnWrite`. They also read the TTLs for an `observe … on expire`, and archive the database for a new replica. The other sessions of the IO thread go on meanwhile, while the rest of the batch waits for its turn. A function or a trigger that was quick and becomes slow still holds the IO thread once.
+- WAL sync threads (64), with `fsyncOnWrite`: they sync the WALs at the end of a request that writes, so that the IO threads never wait for the disk.
 - Per-shard compactor threads: index and segment compaction.
 - Global flush thread: periodic disk synchronization.
 - Global archive (save) thread: periodic database zipping.
@@ -56,7 +58,7 @@ ZestDB follows a layered design where each layer is independently testable:
 - Small writes are grouped in memory, up to 8 KB per segment, before they go to the file; the WAL covers them until the next flush. A read takes its value from there if it is not in the file yet. Otherwise it reads the file at the value's offset, without a lock, so several threads can read the same segment at once.
 - When a segment reaches the configured capacity (`SegSize`), a new segment is automatically created (segment rotation).
 - Deletes are implemented as tombstones rather than physical removal, keeping the append-only model.
-- Unused (fully obsolete) segments are physically removed during compaction.
+- Unused (fully obsolete) segments are physically removed during compaction. One that cannot be deleted (on Windows, another program may be reading it) stays until the next compaction.
 
 ## In-memory index
 
@@ -67,7 +69,7 @@ ZestDB follows a layered design where each layer is independently testable:
 - A `lim` stops each shard after that many matching keys.
 - The index file is an append-only log: a set appends the new entry, a delete appends a tombstone, and loading replays the log in order (the last record for a key wins). Writes are sequential and buffered, with no seek.
 - The new records stay in memory, up to about 1 MiB for each shard, until the WAL is synced. With `fsyncOnWrite`, the index file is thus never ahead of the WAL on disk: after a power cut, the replay could otherwise give the expiry of an old value to a newer one that the WAL has lost.
-- Periodic compaction rewrites the index file, dropping tombstones, expired keys and unreachable entries. Commands go on meanwhile: what they change is added to the new file before it replaces the old one. It also rebuilds the tree when most of its keys are gone, to free their memory.
+- Periodic compaction rewrites the index file, dropping tombstones, expired keys and unreachable entries. A write that finds `IndexMemory` reached also drops the expired keys, from memory only. Commands go on meanwhile: what they change is added to the new file before it replaces the old one. It also rebuilds the tree when most of its keys are gone, to free their memory.
 - The index file starts with a versioned header (`ZIDX`), and every record carries a CRC-32 of its content, plus the CRC-32 of the value bytes it points to. A record that fails its checksum is skipped up to the next valid one (its key is lost, the others are kept), and a value that fails its checksum is reported as a read error instead of being returned wrong.
 
 ## LRU cache
@@ -82,19 +84,20 @@ ZestDB follows a layered design where each layer is independently testable:
 
 - Every successful write is appended to a WAL file, which guarantees durability across unexpected shutdowns.
 - Writes are journaled as their effect, not as the command: `setex` / `expire` as an absolute date (`setexat` / `expireat`), and `incr`, `setnx`, `cas`, `getset`, `jset`, `jdel` and values changed by a script trigger as the value they wrote (with its expiry date), and `delif` and `getdel` as a `del`. A `multi` is one record holding the effects of all its writes, in the WAL of one of its shards, so a replay applies all of them or none. Replaying the WAL therefore gives the same state, without running any trigger again.
-- Optional `fsyncOnWrite` to force a synchronous fsync after every write. The commands of a batch share one fsync per shard they wrote to, and these run at the same time.
+- Optional `fsyncOnWrite` to force a synchronous fsync after every write. The commands of a batch share one fsync per shard, and these run at the same time. So do the clients: the writes go on during an fsync, and the next one covers all those made meanwhile, so 16 clients that write to the same shard get about 8 times the throughput of one. A request that writes waits for every shard changed since its last sync, by any client: its write may depend on a value it has read, which must not be lost alone. `call` always counts as a write. A request that only reads does not wait: it can show a value that another client has just written and that a power cut would still lose.
 - Each shard has a write order lock, held from a write until its record is appended. So the records of one key are numbered in the order its writes were applied, even when they come from several threads. A `setby` / `delby` holds the locks of every shard and is logged as one record (or key by key, when a `lim`, a trigger, a replica, an observer or a user's key prefix needs it), and a `multi` those of its shards, always taken in the same order. A `multi` also syncs its record before it changes the index, as the other shards do not sync that WAL before they write their index file: a crash cannot leave a part of it without the record that completes it. Triggers run after the lock is released.
 - On startup, WAL entries are collected, sorted by sequence number, and replayed to rebuild the in-memory state, after which the WAL is cleared. If a value cannot be written during the replay (full disk), the server refuses to start and keeps the WAL: nothing is lost, start it again once there is space.
 - A flush first moves the WAL of every shard to `shards/flushing/`, and the next writes go to new files. It then syncs the segments and the index, and deletes the moved files. If a step fails, they stay there until a flush succeeds; after a crash, they are replayed before the current ones.
 - The WALs are all moved at the same moment, under every write order lock, and deleted by a single rename (to `shards/flushed/`): a `multi` is logged in one shard only, so keeping a part of the older records could bring back an old value of another shard's key.
 - The records are kept in memory until they are written to the file. If a write fails (full disk), the next one first cuts what the failed one left, then writes them all again.
-- The WAL file starts with a versioned header (`ZWAL`), and every record carries a CRC-32. The replay of a shard's WAL stops at the first record that is cut short or fails its checksum, since the records after it may depend on it.
+- The WAL file starts with a versioned header (`ZWAL`), and every record carries a CRC-32. The replay of a shard's WAL stops at the first record that is cut short or fails its checksum, since the records after it may depend on it. If whole records follow the damage, the file is first copied to `damaged/`.
+- Once the replay is over, the rest of that file is cut before anything else is written: a later replay would stop there again and miss the new records. If the file was already in `shards/flushing/`, the server refuses to start until a flush can delete it.
 
 ## Replication
 
 - **Primary side.**
   - The writes go to a `ReplicationLog`, an in-memory circular buffer of `historySize` WAL records, fewer if they take more than 256 MB. Each record carries its WAL sequence number.
-  - The log stays off until a replica or an observer first connects. Then every write is pushed to it in `appendToWAL`, under the write order lock, so the log keeps the WAL's order.
+  - The log stays off until a replica or an observer connects, and stops once none has been connected for an hour. While it is on, every write is pushed to it in `appendToWAL`, under the write order lock, so the log keeps the WAL's order.
   - Each replica's session sends the records from its own cursor and is woken after each push. A slow replica only delays itself. A replica that falls out of the buffer is disconnected.
   - Pushing a record never waits for the network.
 - **Full sync.** A new or lagging replica gets a fresh archive, made like `save`, along with the sequence number of the first write it does not hold. The stream then starts from that number.
@@ -114,9 +117,10 @@ ZestDB follows a layered design where each layer is independently testable:
 
 ## Durability and background maintenance
 
-- A flush thread periodically syncs in-memory changes (index and segments) to disk at a configurable `FlushInterval`. The commands go on during the syncs: the writes only wait while the WALs are moved, which takes a few milliseconds (more with `fsyncOnWrite`, as their last records must be synced first). The commands that need the server for themselves (`reload`, `scfg`, `user`, `save` and `restore`) wait for the flush to end, and the others go on meanwhile.
+- A flush thread periodically syncs in-memory changes (index and segments) to disk at a configurable `FlushInterval`. The commands go on during the syncs: the writes only wait while the WALs are moved, which takes a few milliseconds (more with `fsyncOnWrite`, as their last records must be synced first). The commands that need the server for themselves (`reload`, `scfg`, `user`, `save` and `restore`, the last three only for a part of their work) wait for the flush to end, and the others go on meanwhile.
 - A compactor thread per shard checks every second how much of its segment data is dead (overwritten or deleted values). It compacts the index and the segments once half of the data is dead, or after `CompactingInterval` seconds at most, which also drops the expired keys. Only one shard compacts at a time, to spare the disk. Its commands go on meanwhile: they only wait for short steps in memory, a few milliseconds each on 1 million keys, and never for its disk syncs (with `fsyncOnWrite`, the writes wait once for the sync of the last WAL records). A slow disk that these syncs keep busy can still delay their own writes.
-- On boot, an index record whose value did not reach the disk before a crash is ignored: its key keeps its previous value, then the WAL replays the writes it holds.
+- On boot, an index record whose value did not reach the disk before a crash is ignored: its key keeps its previous value, then the WAL replays the writes it holds. The record is also replaced in the file, in place, so that this works on a full disk too: it could otherwise point to another value later. A file that exists but cannot be opened stops the server instead, as its keys would be dropped for good. So does a missing `INDEX` whose shard still holds values.
+- A graceful stop leaves everything on disk, then creates the file `CLEAN`. The next start deletes it once every shard is open. While it is there, no crash can explain a missing or cut `INDEX` or segment: it stops the server too, before the `INDEX` is rewritten without its keys.
 
 ## Data storage model
 
@@ -124,10 +128,14 @@ The database directory (`DbPath`) is organized as follows:
 
 ```
 <DbPath>/
+  LOCK               # empty, locked by the server that uses the folder
+  damaged/           # copies of the WALs that could not be replayed to the end
   replication.state  # on a replica: its position in the primary's writes
+  .snapshot/         # during an archive: hard links to the files it reads
   scripts/
     <name>.lua     # Lua scripts, loaded at startup
   shards/
+    CLEAN          # there from a graceful stop to the next start
     <shard_id>/
       INDEX        # binary index of key -> (segment, offset, size)
       WAL          # write-ahead log of mutating commands

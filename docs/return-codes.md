@@ -88,7 +88,7 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | Code | Name | Meaning |
 | ---: | --- | --- |
 | 400 | `UnknownConfigParam` | `scfg` parameter does not exist. |
-| 401 | `InvalidConfigValue` | `scfg` value is invalid or out of range (e.g. `SegSize` not greater than `MaxValueSize`, `MaxKeySize` above 256, interval of 0, invalid regex). |
+| 401 | `InvalidConfigValue` | `scfg` value is invalid or out of range (e.g. `SegSize` not greater than `MaxValueSize`, `MaxKeySize` of 0 or above 256, interval of 0, invalid regex). |
 | 402 | `ConfigNotReloadable` | The setting cannot change at runtime (paths, ports, SSL, connection limits, the `replication` block): edit `config.yaml` and restart. |
 | 403 | `ReloadFailed` | `reload` could not read or parse `config.yaml`; the current configuration is kept. |
 
@@ -97,10 +97,10 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | Code | Name | Meaning |
 | ---: | --- | --- |
 | 500 | `InternalError` | The command raised an unexpected exception. |
-| 501 | `ReadFailed` | The value could not be read from its data segment, failed its checksum (corrupted on disk) or could not be decompressed. |
+| 501 | `ReadFailed` | The value could not be read from its data segment, failed its checksum (corrupted on disk) or could not be decompressed. For a `getby`, `response` still holds the entries that could be read, and the server's log says where the damaged ones are. |
 | 502 | `WriteFailed` | The value could not be written to a data segment (for a `multi`, nothing was applied; for a `setby`, `affectedRows` counts the keys that were written), or a script file could not be written or removed. Or `config.yaml` could not be written: a `user` command then changes nothing, and a `scfg` setting applies until the next restart. |
 | 503 | `WalWriteFailed` | The write was applied but could not be logged in the WAL. For `getdel` / `getset`, `response` still holds the previous value. |
-| 504 | `ArchiveFailed` | `save` could not create the archive (or an archive or a restore is already in progress). |
+| 504 | `ArchiveFailed` | `save` could not create the archive (or there is not enough free space for it, an archive or a restore is already in progress, or the server is stopping). |
 | 505 | `RestoreFailed` | `restore` could not extract or swap the files, or an archive or a restore is already in progress. The database keeps its previous data. |
 | 506 | `IndexFull` | The key is new and the index has reached [`IndexMemory`](configuration.md#memory). Existing keys can still be changed and deleted. For a `multi`, nothing was applied. |
 
@@ -112,4 +112,4 @@ The values are part of the protocol: a code is never renumbered or reused. They 
 | 601 | `ScriptNotFound` | `script del`: no script has this name; `script reload <name>`: `<DbPath>/scripts/<name>.lua` does not exist. |
 | 602 | `FunctionNotFound` | `call`: no registered function has this name. |
 | 603 | `TriggerRejected` | A `before` trigger rejected the write; nothing was written. |
-| 604 | `ScriptLimitExceeded` | A script exceeded its instruction or memory limit, or functions (`zest.call`) and triggers were nested more than 16 levels deep. |
+| 604 | `ScriptLimitExceeded` | A script exceeded its instruction, time or memory limit, or functions (`zest.call`) and triggers were nested more than 16 levels deep. |

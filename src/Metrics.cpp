@@ -48,9 +48,9 @@ namespace Zest {
         uint64_t misses = 0;
         for (const auto& shard : this->shardManager->getShards()) {
             keys += shard->keyCount();
-            // Only the reads of values can miss the cache: exists, count and keys read the index alone
+            // Only a get uses the cache: a getby reads the disk
             for (const auto& [op, stats] : shard->getPerfMonitoring().operations()) {
-                if (std::string_view(op) == "get" || std::string_view(op) == "getby") {
+                if (std::string_view(op) == "get") {
                     reads += stats->nbRequests.load();
                     misses += stats->nbCacheMisses.load();
                 }
@@ -64,7 +64,9 @@ namespace Zest {
         std::error_code ec;
         for (auto it = fs::recursive_directory_iterator(this->settings.DbPath, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
             std::error_code sizeEc;
-            if (it->is_regular_file(sizeEc)) {
+            if (it->path().filename() == ".snapshot") { // links to files already counted
+                it.disable_recursion_pending();
+            } else if (it->is_regular_file(sizeEc)) {
                 const auto size = it->file_size(sizeEc);
                 diskBytes += sizeEc ? 0 : size;
             }

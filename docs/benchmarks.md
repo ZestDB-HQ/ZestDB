@@ -273,7 +273,7 @@ Run on 100,000 keys. Each scenario runs 5 times, except `delby`, `save` and `res
 | delby prefix, all | `db sw bench_` | 99,000 | 64.65 | — |
 | save | `save` | — | 259.07 | — |
 | lsaves | `lsaves` | 1 | 0.16 | 0.21 |
-| restore | `restore <archive>` | — | 225.27 | — |
+| restore | `restore <archive>` | — | 365.83 | — |
 
 ### Other commands (`bench_server.py`)
 
@@ -341,7 +341,7 @@ Each scenario runs 20 times, except `script del`, which runs once. Most of the t
 
     A regex, or a `getby` that returns 500,000 rows, takes the same time with both.
 - **Changing many keys**: `setby` takes 6 ms for 50,000 keys, and `delby` 65 ms for 99,000 keys, under 1 µs per key. With a `lim`, which writes each key on its own, they take 3 to 4 µs per key. Both also take longer once a replica or an `observe` has connected.
-- **Archives**: a `save` or a `restore` of 100,000 keys takes about 0.25 s. A `save` takes longer just after many writes, because it also archives the old data that the compaction has not removed yet.
+- **Archives**: on 100,000 keys, a `save` takes about 0.25 s, and a `restore` 0.4 s. A `save` takes longer just after many writes, because it also archives the old data that the compaction has not removed yet.
 
 **Other commands**
 

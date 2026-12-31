@@ -4,9 +4,12 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <future>
+#include <memory>
 #include <mutex>
 
 #include "IndexManager.hpp"
+#include "testPort.hpp"
 
 using namespace Zest;
 namespace fs = std::filesystem;
@@ -17,7 +20,7 @@ public:
     fs::path testDir;
 
     IndexManagerFixture() {
-        testDir = fs::temp_directory_path() / ("zestdb_test_im_" + std::to_string(reinterpret_cast<uintptr_t>(this)));
+        testDir = fs::temp_directory_path() / ("zestdb_test_im_" + std::to_string(testPort()));
         fs::create_directories(testDir);
         settings.DbPath = testDir;
         settings.IndexPath = testDir / "INDEX";
@@ -222,6 +225,31 @@ TEST_CASE_METHOD(IndexManagerFixture, "IndexManager keeps the current INDEX when
     }
     IndexManager reloaded(settings);
     REQUIRE(reloaded.size() == 3);
+}
+
+TEST_CASE_METHOD(IndexManagerFixture, "IndexManager forgets the records whose value is not on disk, even if it cannot rewrite the file", "[indexmanager][compaction]") {
+    settings.IndexPath = testDir / "index" / "INDEX"; // apart from DbPath, where the constructor deletes INDEX.tmp
+    fs::create_directories(settings.IndexPath.parent_path());
+    {
+        IndexManager im(settings);
+        im.insert(makeEntry("changed", 1));
+        im.insert(makeEntry("changed", 2));
+        im.insert(makeEntry("new", 2));
+        im.insert(makeEntry("other", 1));
+    }
+    const auto before = fs::file_size(settings.IndexPath);
+    fs::create_directories(testDir / "index" / "INDEX.tmp" / "full"); // the INDEX cannot be rewritten, as on a full disk
+    {
+        IndexManager im(settings, [](const IndexEntry& entry) { return entry.segmentId == 1; });
+        REQUIRE(im.search("changed").segmentId == 1);
+        REQUIRE(im.size() == 2);
+    }
+    REQUIRE(fs::file_size(settings.IndexPath) == before);
+
+    IndexManager next(settings); // as if other values now took the place of the missing ones
+    REQUIRE(next.search("changed").segmentId == 1);
+    REQUIRE(next.search("new").segmentId == INVALID_SEGMENT_ID);
+    REQUIRE(next.search("other").segmentId == 1);
 }
 
 TEST_CASE_METHOD(IndexManagerFixture, "IndexManager flush with changes", "[indexmanager]") {
@@ -447,6 +475,35 @@ TEST_CASE_METHOD(IndexManagerFixture, "IndexManager keeps the value checksum of 
     }
     IndexManager im(settings);
     REQUIRE(im.search("k").valueCrc == 0xDEADBEEF);
+}
+
+TEST_CASE_METHOD(IndexManagerFixture, "IndexManager does not hold the writes while a regex runs", "[indexmanager]") {
+    IndexManager index(settings);
+    for (int i = 0; i < 3000; i++) {
+        index.insert({ std::format("k{:04}", i), 0, 1, 1, false });
+    }
+    ValidationRule rule;
+    rule.timeLeft = std::make_shared<std::atomic<int64_t>>(INT64_MAX);
+    int calls = 0;
+    int waited = 0;
+    std::vector<std::future<void>> writes;
+    rule.func = [&](std::string_view key) { // stands for the regex: another command writes while it runs
+        if (calls++ % 1500 == 0) {
+            writes.push_back(std::async(std::launch::async, [&index] { index.insert({ "a", 0, 1, 1, false }); }));
+            waited += writes.back().wait_for(std::chrono::seconds(2)) == std::future_status::timeout;
+        }
+        return key.ends_with('7');
+    };
+    REQUIRE(index.count(rule) == 300); // over several pages
+    REQUIRE(index.keys(rule).size() == 300);
+    rule.limit = 250;
+    const std::vector<std::string> first = index.keys(rule);
+    REQUIRE(first.size() == 250);
+    REQUIRE(first.front() == "k0007");
+    REQUIRE(first.back() == "k2497");
+    rule.limit = 0;
+    REQUIRE(index.keys(rule).empty());
+    REQUIRE(waited == 0);
 }
 
 TEST_CASE_METHOD(IndexManagerFixture, "IndexManager lists no more keys than the reply holds", "[indexmanager]") {

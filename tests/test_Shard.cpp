@@ -7,6 +7,7 @@
 #include <thread>
 
 #include "Shard.hpp"
+#include "testPort.hpp"
 
 using namespace Zest;
 namespace fs = std::filesystem;
@@ -17,7 +18,7 @@ public:
     fs::path testDir;
 
     ShardFixture() {
-        testDir = fs::temp_directory_path() / ("zestdb_test_shard_" + std::to_string(reinterpret_cast<uintptr_t>(this)));
+        testDir = fs::temp_directory_path() / ("zestdb_test_shard_" + std::to_string(testPort()));
         fs::create_directories(testDir);
         settings.DbPath = testDir;
         settings.SegSize = 100000;
@@ -545,7 +546,7 @@ TEST_CASE_METHOD(ShardFixture, "Shard compaction frees the dead segments even if
         check(shard);
     }
     fs::remove_all(tmpPath);
-    Shard reopened(settings, 0);
+    Shard reopened(settings, 0, true); // the old records of the INDEX point to deleted segments: no value is missing
     check(reopened);
 }
 

@@ -40,22 +40,27 @@ namespace Zest {
         }
     }
 
-    Shard::Shard(Settings& baseSettings, int shardIdNum)
+    Shard::Shard(Settings& baseSettings, int shardIdNum, bool cleanStop)
         : settings(baseSettings),
           shardId(shardIdNum) {
-        this->boot();
+        this->boot(cleanStop);
     }
 
     Shard::~Shard() {
         this->stop();
     }
 
-    void Shard::boot() {
+    void Shard::boot(bool cleanStop) {
         fs::path shardPath = this->settings.DbPath / "shards" / std::to_string(shardId);
         fs::path indexPath = shardPath / "INDEX";
         fs::path walPath = shardPath / "WAL";
 
         if (!fs::exists(indexPath)) {
+            // With a new INDEX, the next compaction would delete the segments as unused
+            const auto holdsValues = [](const fs::directory_entry& segment) { return segment.is_regular_file() && segment.file_size() > 0; };
+            if (fs::exists(shardPath / "seg") && std::ranges::any_of(fs::directory_iterator(shardPath / "seg"), holdsValues)) {
+                throw std::runtime_error(std::format("{} is missing, but its shard holds values: is this copy of the database complete?", indexPath.string()));
+            }
             ZestLog(LogLevel::Info, std::format("Creating INDEX for shard {} at {}", shardId, indexPath.string()));
 
             if (auto parent = indexPath.parent_path(); !fs::exists(parent)) {
@@ -95,7 +100,7 @@ namespace Zest {
         this->settings.WalPath = walPath;
 
         this->storageManager = std::make_unique<StorageManager>(this->settings);
-        this->indexManager = std::make_unique<IndexManager>(this->settings, [this](const IndexEntry& entry) { return this->storageManager->contains(entry); }, [this] { return this->wal->sync(); });
+        this->indexManager = std::make_unique<IndexManager>(this->settings, [this](const IndexEntry& entry) { return this->storageManager->contains(entry); }, [this] { return this->wal->sync(); }, cleanStop);
 
         this->cache = std::make_unique<LRUCache>(this->settings.CacheSize, this->settings.CacheMemory / NUM_SHARDS);
 
@@ -145,7 +150,11 @@ namespace Zest {
                 if (!turn.owns_lock()) {
                     continue; // another shard is compacting: try again at the next check
                 }
-                this->compact();
+                try {
+                    this->compact();
+                } catch (const std::exception& e) { // which would end the whole server
+                    ZestLog(LogLevel::Error, std::format("Compactor - shard {} was not compacted: {}", this->shardId, e.what()));
+                }
                 turn.unlock();
                 lastCompaction = std::chrono::steady_clock::now();
                 deadAfterLast = this->deadBytes();
@@ -530,15 +539,29 @@ namespace Zest {
 
     ResultType Shard::getBy(const ValidationRule& valid) {
         auto start = std::chrono::high_resolution_clock::now();
-        std::shared_lock<std::shared_mutex> lock(this->readMtx);
+        std::shared_lock<std::shared_mutex> lock(this->readMtx); // waits for a transaction that has its number but is not in the index yet
+        if (valid.timeLeft) {                                    // a regex is slow: the writes go on meanwhile
+            lock.unlock();
+        }
 
         ResultType reply = { ResultType::Code::Success, "[" };
         // By pages: the entries of a large shard would take more memory than the largest reply
         this->indexManager->forEachPage(
             [&](const std::vector<IndexEntry>& page) {
                 for (const IndexEntry& entry : page) {
-                    const std::string value = this->storageManager->read(entry);
-                    if (!value.empty() && !addRow(reply, entry.key, value, valid)) {
+                    std::string value;
+                    if (lock.owns_lock()) {
+                        value = this->storageManager->read(entry);
+                    } else {
+                        ResultType current = this->peek(entry.key); // the value may have moved, or changed
+                        if (current.code == ResultType::Code::KeyNotFound) {
+                            continue;
+                        }
+                        value = std::move(current.response);
+                    }
+                    if (value.empty()) {
+                        reply.code = ResultType::Code::ReadFailed; // with the rows that can be read
+                    } else if (!addRow(reply, entry.key, value, valid)) {
                         reply.code = ResultType::Code::PayloadTooLarge;
                         return false;
                     }
@@ -720,7 +743,10 @@ namespace Zest {
 
     size_t Shard::count(const ValidationRule& valid) {
         auto start = std::chrono::high_resolution_clock::now();
-        std::shared_lock<std::shared_mutex> lock(this->readMtx);
+        std::shared_lock<std::shared_mutex> lock(this->readMtx); // waits for a transaction that has its number but is not in the index yet
+        if (valid.timeLeft) {                                    // a regex is slow: the writes go on meanwhile
+            lock.unlock();
+        }
         const size_t n = this->indexManager->count(valid);
         auto end = std::chrono::high_resolution_clock::now();
         this->perfMonitor.addCountStats(false, std::chrono::duration<double, std::milli>(end - start).count());
@@ -729,7 +755,10 @@ namespace Zest {
 
     std::vector<std::string> Shard::matchingKeys(const ValidationRule& valid, AddStats addStats) {
         auto start = std::chrono::high_resolution_clock::now();
-        std::shared_lock<std::shared_mutex> lock(this->readMtx);
+        std::shared_lock<std::shared_mutex> lock(this->readMtx); // waits for a transaction that has its number but is not in the index yet
+        if (valid.timeLeft) {                                    // a regex is slow: the writes go on meanwhile
+            lock.unlock();
+        }
         std::vector<std::string> keys = this->indexManager->keys(valid);
         if (addStats) {
             auto end = std::chrono::high_resolution_clock::now();

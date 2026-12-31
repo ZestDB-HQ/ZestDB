@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -44,20 +45,27 @@ namespace Zest {
         /// @return false if the file is not open or the write failed.
         bool append(const std::string& cmd, uint64_t* seq = nullptr);
 
-        /// Pushes the buffered records to the file, with an fsync when `fsyncOnWrite` is set. Several appends can share
-        /// one sync (group commit). @return false if the write failed.
+        /// Pushes the records appended before the call to the file, with an fsync when `fsyncOnWrite` is set. The appends go on
+        /// during the fsync, and the calls made meanwhile share the next one (group commit). @return false if the write failed.
         bool sync();
 
-        /// True if records were appended since the last sync().
+        /// True if records are not synced yet, even if a sync() is running for them.
         bool needsSync() const {
-            return this->dirty;
+            return this->synced < this->appended;
         }
 
-        /// Reads every record of the file up to the first one that is cut by a crash or fails its checksum.
-        std::vector<WalEntry> getCmds();
-        /// Adds the records of the file at `path` to `entries`, as getCmds() does. A missing file has none.
+        /// Reads every record of the file up to the first one that is cut by a crash or fails its checksum. What follows is cut
+        /// from the file by the next append(), sync() or moveTo().
+        /// @param whole  receives whether it read the whole file, if not null.
+        std::vector<WalEntry> getCmds(bool* whole = nullptr);
+        /// Adds the records of the file at `path` to `entries`, as getCmds() does. A missing file has none. Throws if it cannot
+        /// be opened: going on without its records would lose them.
         /// @return false if the reading stopped before the end of the file.
         static bool read(const std::filesystem::path& path, std::vector<WalEntry>& entries);
+
+        /// True if whole records follow the first damaged one in the file at `path`: a crash leaves none after the record it cut.
+        /// Any record counts if the file was not read at all (`wasRead` is false).
+        static bool holdsLostRecords(const std::filesystem::path& path, bool wasRead);
 
         /// Makes the next sequence numbers start at `next` or above, so new records come after the replayed ones.
         static void advanceSequence(uint64_t next);
@@ -71,18 +79,20 @@ namespace Zest {
         std::fstream wal;
         std::filesystem::path WalPath;
         std::mutex mtx;
-        bool hasRecords = false;         // the file holds records
-        std::atomic<bool> dirty = false; // records were appended since the last sync
-        std::string pending;             // the records not in the file yet, kept there until a write succeeds
-        std::uintmax_t writtenSize = 0;  // size of the file up to its last whole record
-        bool torn = false;               // a write failed (full disk): the file may end with a part of `pending`
+        bool hasRecords = false;            // the file holds records
+        std::atomic<uint64_t> appended = 0; // records appended so far
+        std::atomic<uint64_t> synced = 0;   // how many of them are synced
+        uint64_t failed = 0;                // how many the last failed sync() was for
+        bool syncing = false;               // a sync() runs its fsync, without `mtx`: the file must not be moved
+        std::condition_variable syncDone;
+        std::string pending;            // the records not in the file yet, kept there until a write succeeds
+        std::uintmax_t writtenSize = 0; // size of the file up to its last whole record
+        bool torn = false;              // the file may go on after `writtenSize`, with a part of a record (full disk, crash)
 
-        /// Opens the file, emptied if it has no whole header.
+        /// Opens the file, emptied if it has no whole header. If it cannot, `wal` stays closed.
         void open();
-        /// Moves `pending` to the file. After a failure, the next call first cuts what the failed one left.
+        /// Moves `pending` to the file, after a cut to `writtenSize` if it is torn.
         bool writePending();
-        /// sync(), for a caller that holds `mtx`.
-        bool syncLocked();
     };
 
 } // namespace Zest

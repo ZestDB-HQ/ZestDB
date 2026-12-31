@@ -16,7 +16,7 @@ public:
 
     ZestDBValidationFixture() {
         originalCwd = fs::current_path();
-        testDir = fs::temp_directory_path() / ("zestdb_test_val_" + std::to_string(reinterpret_cast<uintptr_t>(this)));
+        testDir = fs::temp_directory_path() / ("zestdb_test_val_" + std::to_string(testPort()));
         fs::create_directories(testDir);
         fs::create_directories(testDir / "archive");
 

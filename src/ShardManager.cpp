@@ -3,12 +3,15 @@
 #include <algorithm>
 #include <chrono>
 #include <format>
+#include <fstream>
 #include <future>
 #include <map>
 #include <regex>
 #include <set>
+#include <stdexcept>
 #include <thread>
 
+#include "File.hpp"
 #include "Logger.hpp"
 
 namespace Zest {
@@ -21,12 +24,21 @@ namespace Zest {
     ShardManager::ShardManager(Settings& baseSettings, int numShardsCount)
         : settings(baseSettings),
           flushingPath(baseSettings.DbPath / "shards" / "flushing"),
+          cleanPath(baseSettings.DbPath / "shards" / "CLEAN"),
           numShards(numShardsCount),
           threadPool(std::make_unique<ThreadPool>(std::thread::hardware_concurrency() > 0 ? std::thread::hardware_concurrency() : 8)),
           syncPool(static_cast<size_t>(numShardsCount)) {
+        // `CLEAN` can be out of date, as the older versions leave it there. If the server has crashed since, there is something to replay
+        std::error_code ec;
+        bool cleanStop = fs::exists(this->cleanPath) && !fs::exists(this->flushingPath);
         for (int i = 0; i < this->numShards; ++i) {
-            this->shards.push_back(std::make_unique<Shard>(baseSettings, i));
+            const std::uintmax_t walSize = fs::file_size(baseSettings.DbPath / "shards" / std::to_string(i) / "WAL", ec);
+            cleanStop = cleanStop && (ec || walSize <= WAL::HEADER_SIZE);
         }
+        for (int i = 0; i < this->numShards; ++i) {
+            this->shards.push_back(std::make_unique<Shard>(baseSettings, i, cleanStop));
+        }
+        fs::remove(this->cleanPath, ec); // only now, so that a start that failed fails again
         this->chooseHash();
     }
 
@@ -125,7 +137,9 @@ namespace Zest {
                 }
                 for (const auto& key : keys) {
                     const ResultType r = this->peek(key);
-                    if (r.code == ResultType::Code::Success && !Shard::addRow(reply, key, r.response, rule)) {
+                    if (r.code == ResultType::Code::ReadFailed) {
+                        reply.code = r.code;
+                    } else if (r.code == ResultType::Code::Success && !Shard::addRow(reply, key, r.response, rule)) {
                         return { ResultType::Code::PayloadTooLarge };
                     }
                 }
@@ -146,15 +160,16 @@ namespace Zest {
         // Each shard returns a JSON array: concatenate their contents rather than parsing and re-serialising them
         for (auto& f : futures) {
             const ResultType r = f.get();
-            if (r.code != ResultType::Code::Success) {
+            if (r.code == ResultType::Code::PayloadTooLarge || (r.code == ResultType::Code::ReadFailed && reply.code == ResultType::Code::Success)) {
                 reply.code = r.code;
-            } else if (r.affectedRows > 0) {
+            }
+            if (r.affectedRows > 0 && reply.code != ResultType::Code::PayloadTooLarge) {
                 reply.response += reply.affectedRows > 0 ? "," : "";
                 reply.response.append(r.response, 1, r.response.size() - 2);
                 reply.affectedRows += r.affectedRows;
             }
         }
-        if (reply.code != ResultType::Code::Success) {
+        if (reply.code == ResultType::Code::PayloadTooLarge) {
             return { reply.code };
         }
         reply.response += ']';
@@ -290,9 +305,9 @@ namespace Zest {
         return reply;
     }
 
-    void ShardManager::flush() {
+    bool ShardManager::flush() {
         if (this->keepWAL) {
-            return;
+            return false;
         }
         std::lock_guard<std::mutex> turn(this->flushMtx);
         this->syncWAL(); // so that little is left to sync under the locks
@@ -319,7 +334,7 @@ namespace Zest {
         }
         if (!ok) {
             ZestLog(LogLevel::Error, "ShardManager - a shard failed to flush, keeping every WAL");
-            return;
+            return false;
         }
         // Renamed first: a crash during the deletion must not leave a part of the records
         const fs::path flushed = this->flushingPath.parent_path() / "flushed";
@@ -332,12 +347,16 @@ namespace Zest {
             }
             fs::remove_all(flushed, ec);
         }
+        return true;
     }
 
     void ShardManager::stop() {
-        this->flush();
+        const bool flushed = this->flush();
         for (auto& shard : this->shards) {
             shard->stop();
+        }
+        if (flushed) {
+            std::ofstream(this->cleanPath) << "The last stop was clean, so no file may be missing at the next start.\n";
         }
     }
 
@@ -484,26 +503,54 @@ namespace Zest {
         return logged;
     }
 
-    void ShardManager::replayAllWAL(const std::function<std::string(const std::string&)>& execCmdFunc) {
-        std::vector<fs::path> unfinished; // the oldest flush first
+    void ShardManager::keepLostRecords(const fs::path& wal, int shardId, bool wasRead) const {
+        if (!WAL::holdsLostRecords(wal, wasRead)) {
+            return;
+        }
+        const fs::path folder = this->settings.DbPath / "damaged";
         std::error_code ec;
-        for (auto it = fs::directory_iterator(this->flushingPath, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
-            unfinished.push_back(it->path());
+        fs::create_directories(folder, ec);
+        // The same name at each start: a server that restarts in a loop must not fill the disk
+        const fs::path copy = folder / std::format("WAL-{}-{}-{}", shardId, fs::last_write_time(wal).time_since_epoch().count(), wal.parent_path().parent_path().filename().string());
+        if (!fs::copy_file(wal, copy, fs::copy_options::overwrite_existing, ec) || !sync_to_disk(copy)) {
+            throw std::runtime_error(std::format("the WAL of shard {} is damaged and could not be copied to {} (disk full?). Free some space, then start again", shardId, folder.string()));
+        }
+        ZestLog(LogLevel::Error, std::format("The WAL of shard {} is damaged: the writes after the damage are not replayed. They are kept in {}", shardId, copy.string()));
+    }
+
+    void ShardManager::replayAllWAL(const std::function<std::string(const std::string&)>& execCmdFunc) {
+        this->keepWAL = true;             // until the end: anything below may throw
+        std::vector<fs::path> unfinished; // the oldest flush first
+        if (fs::exists(this->flushingPath)) {
+            for (const auto& entry : fs::directory_iterator(this->flushingPath)) {
+                unfinished.push_back(entry.path());
+            }
         }
         std::sort(unfinished.begin(), unfinished.end());
 
         std::vector<WalEntry> allWalEntries;
+        bool damaged = false; // one of `unfinished`
 
         for (auto& shard : this->shards) {
             std::vector<WalEntry> cmds;
             bool whole = true; // as in a single file, nothing is replayed after a damaged record
+            const std::string id = std::to_string(shard->getShardId());
             for (const fs::path& flush : unfinished) {
-                whole = whole && WAL::read(flush / std::to_string(shard->getShardId()) / "WAL", cmds);
+                const bool wasRead = whole;
+                whole = whole && WAL::read(flush / id / "WAL", cmds);
+                if (!whole) {
+                    this->keepLostRecords(flush / id / "WAL", shard->getShardId(), wasRead);
+                }
             }
+            bool wholeCurrent = false;
             if (whole) {
-                std::vector<WalEntry> current = shard->getWAL().getCmds();
+                std::vector<WalEntry> current = shard->getWAL().getCmds(&wholeCurrent);
                 cmds.insert(cmds.end(), std::make_move_iterator(current.begin()), std::make_move_iterator(current.end()));
             }
+            if (!wholeCurrent) {
+                this->keepLostRecords(this->flushingPath.parent_path() / id / "WAL", shard->getShardId(), whole);
+            }
+            damaged = damaged || !whole;
 
             allWalEntries.insert(allWalEntries.end(), std::make_move_iterator(cmds.begin()), std::make_move_iterator(cmds.end()));
         }
@@ -514,7 +561,6 @@ namespace Zest {
             WAL::advanceSequence(allWalEntries.back().seq + 1);
         }
 
-        this->keepWAL = true;
         for (const auto& entry : allWalEntries) {
             ZestLog(LogLevel::Debug, std::format("WAL replay command: {}", entry.cmd));
             std::string result = execCmdFunc(entry.cmd);
@@ -522,7 +568,10 @@ namespace Zest {
         }
         this->keepWAL = false;
 
-        this->flush();
+        if (!this->flush() && damaged) { // the damaged file is still there: another replay would stop at it, before the next writes
+            this->keepWAL = true;
+            throw std::runtime_error("a file of shards/flushing is damaged and could not be deleted (disk full?), so a crash would lose the next writes. Free some space, then start again");
+        }
     }
 
     bool ShardManager::syncWAL() {

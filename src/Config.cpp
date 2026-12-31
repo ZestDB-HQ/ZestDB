@@ -63,6 +63,19 @@ namespace Zest {
         return number * found->second;
     }
 
+    /// Warns about the settings of `node` that are not in `known`: a typo would otherwise leave the default without a word.
+    static void warnUnknown(const fkyaml::node& node, const std::string& where, const std::vector<std::string>& known) {
+        if (!node.is_mapping()) {
+            return;
+        }
+        for (const auto& [key, value] : node.as_map()) {
+            const std::string name = key.is_string() ? key.get_value<std::string>() : fkyaml::node::serialize(key);
+            if (std::ranges::find(known, name) == known.end()) {
+                ZestLog(LogLevel::Warning, std::format("{}: unknown setting '{}', ignored", where, name));
+            }
+        }
+    }
+
     /// The rateLimit, burst and bandwidthLimit set in `node` (the top level, or one user), each absent when not set.
     static UserLimits parseLimits(const fkyaml::node& node, const std::string& where) {
         const auto number = [&](const char* key) -> std::optional<double> {
@@ -119,6 +132,7 @@ namespace Zest {
             return r;
         }
         fkyaml::node& block = node["replication"];
+        warnUnknown(block, "replication", { "role", "allowedReplicas", "historySize", "primary", "primaryCA", "user", "password" });
         const std::string role = getOr<std::string>(block, "role", "primary");
         if (role != "primary" && role != "replica") {
             throw std::runtime_error(std::format("replication: unknown role '{}' (use primary or replica)", role));
@@ -306,6 +320,13 @@ namespace Zest {
 
             auto node = fkyaml::node::deserialize(buffer.str());
 
+            std::vector<std::string> known = { "users", "replication", "rateLimit", "burst", "bandwidthLimit" };
+            const json settable = json::parse(this->getConfig());
+            for (const auto& [name, value] : settable.items()) {
+                known.push_back(name);
+            }
+            warnUnknown(node, configName, known);
+
             const Settings defaults;
             result.DbPath = getOr<std::string>(node, "DbPath", current_path.string());
             result.SegSize = getOr<unsigned long>(node, "SegSize", defaults.SegSize);
@@ -380,6 +401,7 @@ namespace Zest {
             if (node.contains("users") && node["users"].is_sequence()) {
                 for (const auto& user_node : node["users"]) {
                     std::string username = user_node["user"].get_value<std::string>();
+                    warnUnknown(user_node, "user " + username, { "user", "role", "password", "tokenHash", "keyPrefix", "rateLimit", "burst", "bandwidthLimit" });
                     std::string roleName = user_node.contains("role") ? user_node["role"].get_value<std::string>() : "write";
                     std::optional<Role> role = parseRole(roleName);
                     if (!role) {
@@ -424,8 +446,8 @@ namespace Zest {
             result.MaxKeySize = MAX_KEY_SIZE;
         }
 
-        if (result.FlushInterval == 0 || result.CompactingInterval == 0 || result.ArchiveCreationDelay == 0 || result.AuthTimeout == 0 || result.IdleTimeout == 0 || result.MaxConnections == 0) {
-            ZestLog(LogLevel::Critical, "FlushInterval, CompactingInterval, ArchiveCreationDelay, AuthTimeout, IdleTimeout and MaxConnections must be at least 1");
+        if (result.FlushInterval == 0 || result.CompactingInterval == 0 || result.ArchiveCreationDelay == 0 || result.AuthTimeout == 0 || result.IdleTimeout == 0 || result.MaxConnections == 0 || result.MaxKeySize == 0 || result.MaxValueSize == 0) {
+            ZestLog(LogLevel::Critical, "FlushInterval, CompactingInterval, ArchiveCreationDelay, AuthTimeout, IdleTimeout, MaxConnections, MaxKeySize and MaxValueSize must be at least 1");
             throw std::runtime_error("Setting of 0");
         }
 
@@ -500,6 +522,7 @@ namespace Zest {
 
     ResultType ZestDB::changeUsers(const std::string& name, bool revoke, const std::function<ResultType(std::unordered_map<std::string, UserEntry>&)>& change) {
         {
+            const std::unique_lock<std::shared_mutex> alone = this->lockAlone(); // `reload` and `scfg` use config.yaml too
             std::unique_lock<std::shared_mutex> usersLock(this->usersMtx);
             std::unordered_map<std::string, UserEntry> updated = this->users;
             ResultType result = change(updated);

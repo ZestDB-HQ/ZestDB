@@ -26,7 +26,9 @@ namespace Zest {
     class Shard {
     public:
         /// Opens or creates the shard's files, checks the index against the segments, warms the cache and starts the compactor.
-        Shard(Settings& baseSettings, int shardIdNum);
+        /// Throws if the INDEX is missing but not the values. With `cleanStop` (the last stop left everything on disk, so no crash
+        /// can explain it), also throws if the INDEX or a segment is missing or cut.
+        Shard(Settings& baseSettings, int shardIdNum, bool cleanStop = false);
         /// Stops the compactor and flushes the data.
         ~Shard();
 
@@ -119,7 +121,7 @@ namespace Zest {
         /// Stops the compactor thread and flushes the data. Safe to call twice.
         void stop();
 
-        /// Held in shared mode by archiving, so no compaction rewrites the files while they are copied.
+        /// Held in shared mode by archiving, so no compaction deletes the files before they are linked (or zipped, without links).
         std::shared_mutex& compactionMutex() {
             return this->compactionMtx;
         }
@@ -172,7 +174,7 @@ namespace Zest {
 
     private:
         /// Creates the folder and files if needed, opens the components and starts the compactor thread.
-        void boot();
+        void boot(bool cleanStop);
         /// Warms the cache with up to `CacheSize` values on startup.
         void fillCache();
         /// First half of compact(): copies the live values of the segments before `current` that are less than half live to the
@@ -192,7 +194,7 @@ namespace Zest {
         std::unique_ptr<LRUCache> cache;
 
         std::shared_mutex readMtx;       // shared by reads, exclusive for writes and the short steps of a compaction
-        std::shared_mutex compactionMtx; // exclusive during compaction, shared while an archive copies the files
+        std::shared_mutex compactionMtx; // exclusive during compaction, shared while an archive needs the files
         std::mutex writeOrderMtx;        // taken before `readMtx`, by everything that changes the index
 
         std::atomic<bool> isStopped = false;

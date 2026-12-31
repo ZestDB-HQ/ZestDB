@@ -326,6 +326,15 @@ TEST_CASE("Replication over TLS checks the primary's certificate", "[replication
         // A certificate its CA did not sign: the handshake fails, and nothing is replicated
         CHECK_FALSE(wary.db->getReplicator()->connected());
         CHECK(wary.db->execCmd("g a").code == ResultType::Code::KeyNotFound);
+
+        // A client that never starts its handshake does not hold the stop
+        asio::io_context io;
+        asio::ip::tcp::socket silent(io);
+        silent.connect({ asio::ip::address_v4::loopback(), 29661 });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        const auto start = std::chrono::steady_clock::now();
+        primary.stop();
+        CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(3));
     }
     fs::remove_all(root);
 }
@@ -390,6 +399,40 @@ TEST_CASE("A full sync that is cut keeps the replica's old position and history 
             CHECK(frame(link) == "replicate OLD 5000");
             asio::write(link, asio::buffer(std::string(R"({"affectedRows":0,"code":0,"response":{"mode":"fullsync","historyId":"NEW","nextSeq":9}})") + "\n" + item("9 snapshot 1000")));
         }
+    }
+    fs::remove_all(root);
+}
+
+TEST_CASE("A heartbeat right behind a write does not hold the position of a replica", "[replication][e2e]") {
+    const fs::path root = fs::temp_directory_path() / "zestdb_test_replica_heartbeat";
+    fs::remove_all(root);
+    {
+        asio::io_context ctx;
+        asio::ip::tcp::acceptor acceptor(ctx, { asio::ip::make_address("127.0.0.1"), 29749 });
+        Node replica(root / "replica", 29751, "  role: replica\n  primary: 127.0.0.1:29749\n  user: repl\n  password: p\n");
+        fs::create_directories(replica.dir / "db");
+        std::ofstream(replica.dir / "db" / "replication.state") << "HISTORY 41\n";
+        replica.start();
+
+        const auto be32 = [](size_t n) { return std::string{ static_cast<char>(n >> 24), static_cast<char>(n >> 16), static_cast<char>(n >> 8), static_cast<char>(n) }; };
+        asio::ip::tcp::socket link = acceptor.accept();
+        for (const std::string reply : { R"({"code":0,"response":"ok"})", R"({"code":0,"response":{"mode":"stream","historyId":"HISTORY","nextSeq":41}})" }) {
+            uint32_t size = 0;
+            asio::read(link, asio::buffer(&size, sizeof(size)));
+            std::string request(ntohl(size), '\0');
+            asio::read(link, asio::buffer(request));
+            asio::write(link, asio::buffer(reply + "\n"));
+        }
+        const std::string item = "41 s k \"v\"";
+        const std::string heartbeat(4, '\0');
+        asio::write(link, asio::buffer(be32(item.size() + 4) + be32(item.size()) + item + heartbeat));
+        CHECK(replica.eventuallyHas("k", "v"));
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3); // before the link times out
+        while (replica.db->getReplicator()->nextSeq() != 42 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(replica.db->getReplicator()->nextSeq() == 42);
     }
     fs::remove_all(root);
 }

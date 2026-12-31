@@ -275,9 +275,40 @@ namespace Zest {
         return commands;
     }
 
-    uint64_t ZestDB::commandCost(std::string_view command) {
+    /// Removes the blanks before the first word of `command`, and returns this word.
+    static std::string_view firstWord(std::string_view& command) {
         command.remove_prefix(std::min(command.find_first_not_of(" \t\r\n"), command.size()));
-        if (toLowerStr(command.substr(0, command.find_first_of(" \t\r\n"))) != "multi") {
+        return command.substr(0, command.find_first_of(" \t\r\n"));
+    }
+
+    bool ZestDB::runsAside(std::string_view command) {
+        static const std::unordered_set<std::string_view> slow = { "getby", "gb", "setby", "sb", "delby", "db", "count", "keys", "flush", "f", "save", "restore", "user", "script" };
+        const std::string name = toLowerStr(firstWord(command));
+        if (name == "multi") {
+            return this->waitsForDisk() || (this->scripted() && std::ranges::any_of(splitTransaction(command), [this](std::string_view c) { return this->firesSlowTrigger(c); })); // with fsyncOnWrite, it syncs its record itself
+        }
+        if (name != "call") {
+            return slow.contains(name) || (this->scripted() && this->firesSlowTrigger(command));
+        }
+        command.remove_prefix(name.size());
+        std::shared_lock<std::shared_mutex> lock(this->quickCallsMtx);
+        return !this->quickCalls.contains(firstWord(command)); // the change of thread would slow down the quick ones
+    }
+
+    bool ZestDB::firesSlowTrigger(std::string_view command) const {
+        using enum TriggerEvent;
+        static const std::unordered_map<std::string_view, TriggerEvent> writes = {
+            { "set", Set },  { "s", Set },    { "setex", Set }, { "setexat", Set }, { "setnx", Set }, { "cas", Set },   { "getset", Set }, { "incr", Set },
+            { "decr", Set }, { "jset", Set }, { "jdel", Set },  { "del", Del },     { "d", Del },     { "delif", Del }, { "getdel", Del },
+        };
+        const std::string_view name = firstWord(command);
+        const auto write = writes.find(toLowerStr(name));
+        command.remove_prefix(name.size());
+        return write != writes.end() && this->scriptEngine->maySlowDown(write->second, firstWord(command));
+    }
+
+    uint64_t ZestDB::commandCost(std::string_view command) {
+        if (toLowerStr(firstWord(command)) != "multi") {
             return 1;
         }
         return std::max<uint64_t>(1, splitTransaction(command).size());
@@ -420,7 +451,7 @@ namespace Zest {
             { "keys", { &ZestDB::cmdKeys, Access::Read, Locking::Shared } },
             { "h", { &ZestDB::cmdHelp, Access::Read, Locking::Shared } },
             { "info", { &ZestDB::cmdInfo, Access::Read, Locking::Shared, 1 } },
-            { "user", { &ZestDB::cmdUser, Access::Admin, Locking::Exclusive } },
+            { "user", { &ZestDB::cmdUser, Access::Admin, Locking::None } },
             { "slowlog", { &ZestDB::cmdSlowlog, Access::Admin, Locking::Shared } },
             { "clients", { &ZestDB::cmdClients, Access::Admin, Locking::Shared } },
             { "f", { &ZestDB::cmdFlush, Access::Admin, Locking::None, 1 } },
@@ -517,7 +548,7 @@ namespace Zest {
             return { ResultType::Code::ReplicaReadOnly };
         }
 
-        // `reload` and `scfg` replace the settings: no other command may run meanwhile. `flush`, `save` and `restore`
+        // `reload` and `scfg` replace the settings: no other command may run meanwhile. `flush`, `save`, `restore` and `user`
         // take writeMtx themselves, so they must not hold it already. Every other command shares it.
         std::shared_lock<std::shared_mutex> sharedLock(this->writeMtx, std::defer_lock);
         std::unique_lock<std::shared_mutex> uniqueLock;
@@ -566,6 +597,8 @@ namespace Zest {
             order.clear();
             if (syncWal) {
                 walOk = this->shardManager->syncWAL() && walOk;
+            } else {
+                unsyncedWrites = true; // even if it changed nothing: it may confirm a write that is not on disk yet (`del` twice)
             }
             if (!walOk && result.code == ResultType::Code::Success) {
                 result = { ResultType::Code::WalWriteFailed, "", result.affectedRows };
@@ -1131,7 +1164,7 @@ namespace Zest {
                 result.code = ResultType::Code::InvalidConfigValue;
                 return result;
             }
-            if (ulongVal <= this->settings.MaxValueSize) {
+            if (ulongVal <= this->settings.MaxValueSize || std::cmp_greater(ulongVal, INT64_MAX)) { // read back from config.yaml as a signed integer
                 result.code = ResultType::Code::InvalidConfigValue;
                 return result;
             }
@@ -1142,7 +1175,7 @@ namespace Zest {
                 result.code = ResultType::Code::InvalidConfigValue;
                 return result;
             }
-            if (uintVal > MAX_KEY_SIZE) {
+            if (uintVal == 0 || uintVal > MAX_KEY_SIZE) {
                 result.code = ResultType::Code::InvalidConfigValue;
                 return result;
             }
@@ -1153,7 +1186,7 @@ namespace Zest {
                 result.code = ResultType::Code::InvalidConfigValue;
                 return result;
             }
-            if (uintVal >= this->settings.SegSize) {
+            if (uintVal == 0 || uintVal >= this->settings.SegSize) {
                 result.code = ResultType::Code::InvalidConfigValue;
                 return result;
             }
@@ -1346,7 +1379,23 @@ namespace Zest {
                 argsOk = readQuoted(sv, argPos, arg);
                 args.push_back(std::move(arg));
             }
-            result = argsOk ? this->call(std::string(words[1]), args) : ResultType{ ResultType::Code::InvalidValueFormat };
+            if (!argsOk) {
+                return { ResultType::Code::InvalidValueFormat };
+            }
+            const std::string name(words[1]);
+            const auto start = std::chrono::steady_clock::now();
+            result = this->call(name, args);
+            const bool quick = std::chrono::steady_clock::now() - start < ScriptEngine::QUICK_RUN;
+            std::shared_lock<std::shared_mutex> known(this->quickCallsMtx);
+            if (result.code != ResultType::Code::FunctionNotFound && quick != this->quickCalls.contains(name)) {
+                known.unlock();
+                std::unique_lock<std::shared_mutex> lock(this->quickCallsMtx);
+                if (quick) {
+                    this->quickCalls.insert(name);
+                } else {
+                    this->quickCalls.erase(name);
+                }
+            }
         }
         return result;
     }

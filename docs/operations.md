@@ -10,6 +10,13 @@ make run            # or ./bin/zestdb
 
 The process also starts the HTTP monitoring server and an interactive REPL. Type `q` / `quit` to exit gracefully.
 
+It logs the reason and stops at once, without losing anything, when:
+
+- **Another ZestDB uses the same `DbPath`.** The server holds a lock on the file `LOCK` of that folder. The system releases it when the process ends, even after a crash, so there is no file to delete. On a network share without locks, the server only logs a warning.
+- **A data file (`INDEX`, `WAL` or `.seg`) cannot be opened**: wrong permissions, too many open files or, on Windows, another program that holds it. Fix the cause, then start the server again.
+- **Another program uses `DBPort`.** If it uses `WebPort`, the server only logs an error and runs without its HTTP server.
+- **An `INDEX` or a `.seg` is missing or cut since a graceful stop**: the folder is an incomplete copy. Copy it again. If the file is lost, delete `shards/CLEAN` in `DbPath` to start without its keys; for a missing `INDEX`, delete the folder of its shard too. After a crash, only an `INDEX` that is missing while its shard still holds values stops the server, as the crash can explain the rest.
+
 ## Stopping
 
 `q` in the REPL, `Ctrl+C` (`SIGINT`) and `SIGTERM` all stop the server gracefully:
@@ -17,13 +24,20 @@ The process also starts the HTTP monitoring server and an interactive REPL. Type
 1. The server stops accepting connections.
 2. Idle sessions are closed at once.
 3. A session processing a request finishes it, runs every command of the batch and sends the reply, then closes. Sessions still busy after 5 seconds are closed without their reply.
-4. Every shard is flushed to disk.
+4. A `save` or an automatic archive in progress is abandoned: its unfinished file is deleted, and `save` gets code `504`.
+5. Every shard is flushed to disk. The file `shards/CLEAN` then tells the next start that nothing may be missing.
 
 A client that loses its connection without a reply cannot know whether its last request was applied. The writes of a request that ran are in the WAL either way, so retry it only if it is safe to apply twice.
 
-After a crash, the server needs free disk space to replay the WAL. If the disk is full, it logs `the WAL cannot be replayed` and does not start. The WAL is kept: free some space, then start it again.
+After a crash, the server needs free disk space to replay the WAL. If the disk is full, it logs `the WAL cannot be replayed` or `a file of shards/flushing is damaged`, and does not start. The WAL is kept: free some space, then start it again.
 
-If the disk fills up while the server runs, the writes cannot be confirmed: the server closes the connections, new ones included. Once there is space again, clients can reconnect without a restart.
+If a WAL is damaged (a bad disk, for example), the server replays it up to the damage, then starts. The writes after it are not replayed, as they may depend on the lost one. The server logs an error and keeps a copy of the file in `<DbPath>/damaged/`, where the commands can be read with `strings`. It never deletes this copy.
+
+If the disk fills up while the server runs, the writes cannot be confirmed: the server closes the connections that write. The others can still read. Once there is space again, clients can write without a restart.
+
+### Open files
+
+The server keeps one file open per segment, and one per connection. On Linux and macOS, it raises its limit at startup as far as the system allows it (the hard limit, `ulimit -Hn`). If that is still too low, the log shows `too many open files`: raise it with `LimitNOFILE` in a systemd unit or `--ulimit nofile` for Docker, or choose a larger `SegSize`.
 
 ### Moving to another system
 
@@ -53,7 +67,7 @@ On Windows, the versions before 1.0.1 do not find most keys of a database that 1
 
 ## Docker
 
-An image is published on Docker Hub as `benahmedadam/zestdb`: `latest`, `<version>` (such as `1.0.0`) and `sha-<commit>` for each merge into `main`, `dev` and `dev-sha-<commit>` for each merge into `dev`. To build it locally: `docker build -t zestdb .` The Docker Hub page is [`docker/README.md`](https://github.com/ZestDB-HQ/ZestDB/blob/main/docker/README.md): update it with the image. Docker Compose examples (an app, monitoring, replication, and a full stack with all three) are in [`examples/`](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples).
+An image is published on Docker Hub as `benahmedadam/zestdb`: `latest`, `<version>` (such as `1.0.0`) and `sha-<commit>` for each release, on amd64 and arm64, then `dev` and `dev-sha-<commit>` for each merge into `dev` that changes the server, on amd64 only. To build it locally: `docker build -t zestdb .` The Docker Hub page is [`docker/README.md`](https://github.com/ZestDB-HQ/ZestDB/blob/main/docker/README.md): update it with the image. Docker Compose examples (an app, monitoring, replication, and a full stack with all three) are in [`examples/`](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples).
 ```bash
 docker run -it -p 7321:7321 -p 1237:1237 \
   -v zestdb-data:/data/db -v zestdb-archive:/data/archive \
@@ -71,12 +85,14 @@ docker run -it -p 7321:7321 -p 1237:1237 \
 - The data and the scripts (`shards/` and `scripts/` in `DbPath`) can be zipped into an archive stored in a separate `ArchiveStoragePath`, named after its creation time in UTC (`zestdb_archive_2026-11-15_10-00-00.123456789.zip`).
 - Automatic archiving at a configurable `ArchiveCreationDelay` (in seconds), resuming from the most recent archive on restart. It can be disabled entirely with `AutoArchiveSaving`.
 - Manual archiving on demand via the `save` command (admin role).
-- Commands are blocked only while the last writes are flushed and the file sizes recorded: a first flush runs before that, without blocking them. Compaction is paused while the flushed files are copied to a snapshot, and the zip is built from that copy.
-- `ArchiveRetention` keeps the N most recent archives and deletes the older ones.
+- Commands are blocked only while the last writes are flushed and the file sizes recorded: a first flush runs before that, without blocking them. The zip then reads the files of the database themselves, up to those sizes, through hard links in `<DbPath>/.snapshot`: nothing is copied, and the compactions go on. On Windows, and on a file system without hard links, the compactions wait for the end of the archive.
+- At startup, the server deletes what a crash during an archive or a restore left in `ArchiveStoragePath` and `DbPath`. Two servers must not share the same `ArchiveStoragePath`.
+- An archive needs free space in `ArchiveStoragePath`: 1.1 times the size of the database, for the zip and the writes made meanwhile. The files that a compaction replaces during an archive are only deleted at its end. With less, `save` changes nothing and returns code `504`, and the log gives both sizes.
+- `ArchiveRetention` keeps the N most recent archives and deletes the older ones, once the new one is on disk.
 - `lsaves` (admin role) lists the available archives, oldest first.
 - `restore <archive.zip>` (admin role) replaces the database with an archive of `ArchiveStoragePath`.
   - The archive is extracted first while the database keeps serving; commands are then blocked only while the shards are closed, swapped and reopened.
-  - If anything fails, the previous data is kept. If the server stops in the middle, the next start goes back to it.
+  - If anything fails, the previous data is kept. If the server stops in the middle, the next start goes back to it. The restored files are on disk before the previous ones are deleted, so a power cut leaves one of the two, whole.
   - The archive's WAL is not replayed (archives are taken right after a flush, so it is empty).
   - Only the data is restored: the scripts currently loaded are kept.
 
@@ -223,6 +239,6 @@ Set `AuditLogPath` in `config.yaml` to record every admin command, one JSON obje
 
 ## Logging
 
-- Multi-level colored logging (`INFO`, `DEBUG`, `WARNING`, `ERROR`, `CRITICAL`) with timestamps. Control characters in messages are escaped.
+- Multi-level logging (`INFO`, `DEBUG`, `WARNING`, `ERROR`, `CRITICAL`) with timestamps, on the standard output. The lines are colored in a terminal only, and each one is written at once. Control characters in messages are escaped.
 - Debug level can be enabled/disabled at runtime through the configuration (`isDebug`).
 - Scripts write to the same log with `print` and `zest.log` (see [scripting](scripting.md#api)).

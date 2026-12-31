@@ -1794,7 +1794,7 @@ TEST_CASE_METHOD(ScriptFixture, "zest.now, zest.json_decode and zest.json_encode
 }
 
 TEST_CASE_METHOD(ScriptFixture, "an expire trigger runs once a key has expired", "[scripts][triggers][ttl]") {
-    REQUIRE(db->execCmd(R"(setex s:early 1 "v")").code == ResultType::Code::Success); // before the script
+    REQUIRE(db->execCmd(R"(setex s:early 2 "v")").code == ResultType::Code::Success); // before the script
     REQUIRE(load("lib", R"lua(
         zest.register_trigger{ name = "gone", phase = "after", event = "expire", mode = "sw", pattern = "s:",
             fn = function(key)
@@ -1810,18 +1810,18 @@ TEST_CASE_METHOD(ScriptFixture, "an expire trigger runs once a key has expired",
     REQUIRE(eventually("seen", "gone:s:early")); // what it writes fires the other triggers
 
     REQUIRE(db->execCmd(R"(setex s:bad 1 "v")").code == ResultType::Code::Success);
-    REQUIRE(db->execCmd(R"(setex s:deleted 1 "v")").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd(R"(setex s:deleted 2 "v")").code == ResultType::Code::Success);
     REQUIRE(db->execCmd("d s:deleted").code == ResultType::Code::Success);
-    REQUIRE(db->execCmd(R"(setex s:kept 1 "v")").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd(R"(setex s:kept 2 "v")").code == ResultType::Code::Success);
     REQUIRE(db->execCmd("persist s:kept").code == ResultType::Code::Success);
     REQUIRE(db->execCmd(R"(setex other 1 "v")").code == ResultType::Code::Success);
-    REQUIRE(db->execCmd(R"(setex s:last 2 "v")").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd(R"(setex s:last 3 "v")").code == ResultType::Code::Success);
     REQUIRE(eventually("gone:s:last", "1"));  // the error of `s:bad` stopped nothing
     REQUIRE(db->count({}).affectedRows == 4); // s:kept, seen and one gone: for each of the two others
 
     // They stay on after a restart, and after a restore, which forgets the dates
-    REQUIRE(db->execCmd(R"(setex s:restart 2 "v")").code == ResultType::Code::Success);
     restart();
+    REQUIRE(db->execCmd(R"(setex s:restart 1 "v")").code == ResultType::Code::Success);
     REQUIRE(eventually("gone:s:restart", "1"));
     REQUIRE(db->execCmd("save").code == ResultType::Code::Success);
     const std::string archive = nlohmann::json::parse(db->execCmd("lsaves").response).at(0);

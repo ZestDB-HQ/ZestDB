@@ -192,8 +192,8 @@ zensical serve
 
 | Branch | Role | Receives pull requests from |
 | --- | --- | --- |
-| `main` | Released code; each merge that changes the server publishes a version | `release/*` and `hotfix/*` branches (or `dev`) |
-| `dev` | The default branch, which a new pull request targets: integration of the next release; each merge that changes the server publishes the `dev` image | feature branches, and `main` after a hotfix |
+| `main` | The default branch, with the released code; each merge that changes the server publishes a version | `release/*` and `hotfix/*` branches (or `dev`) |
+| `dev` | Integration of the next release; each merge that changes the server publishes the `dev` image | feature branches, and `main` after a hotfix |
 | anything else | Work in progress, no rules | |
 
 `main` and `dev` are protected by two repository rulesets:

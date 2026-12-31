@@ -7,6 +7,7 @@
 #include <fstream>
 #include <future>
 #include <libzippp/libzippp.h>
+#include <memory>
 #include <optional>
 #include <thread>
 #include <vector>
@@ -1375,31 +1376,37 @@ static void loginReader(ReplicaClient& c) {
 
 TEST_CASE_METHOD(SessionFixture, "An observer that asks for it is told when a key expires", "[session][observe]") {
     db->execCmd("setexat s:before " + std::to_string(nowMs() + 1500) + " \"v\"");
-    ReplicaClient c;
-    startObserving(c, "sw s: on set expire");
+    auto c = std::make_unique<ReplicaClient>();
+    startObserving(*c, "sw s: on set expire");
     db->execCmd("setexat s:after " + std::to_string(nowMs() + 1700) + " \"v\"");
-    const auto created = c.event();
+    const auto created = c->event();
     REQUIRE(created["event"] == "set");
-    const auto first = c.event();
+    const auto first = c->event();
     REQUIRE(first["event"] == "expire");
     REQUIRE(first["key"] == "s:before");
     REQUIRE_FALSE(first.contains("value"));
     REQUIRE(db->execCmd("exists s:before").response == "false");
-    const auto second = c.event();
+    const auto second = c->event();
     REQUIRE(second["key"] == "s:after");
     REQUIRE(second["seq"] > first["seq"]);
 
-    // A restore changes every date: the next observer has those of the restored data. It takes 3 s on a busy machine, and
-    // the key must not expire before that observer comes
-    REQUIRE(db->execCmd("setexat s:saved " + std::to_string(nowMs() + 8000) + " \"v\"").code == ResultType::Code::Success);
-    REQUIRE(db->execCmd("save", Role::Admin).code == ResultType::Code::Success);
-    REQUIRE(db->execCmd("setexat s:lost " + std::to_string(nowMs() + 2000) + " \"v\"").code == ResultType::Code::Success);
-    const std::string zipname = nlohmann::json::parse(db->execCmd("lsaves", Role::Admin).response).at(0);
-    REQUIRE(db->execCmd("restore " + zipname, Role::Admin).code == ResultType::Code::Success);
-    REQUIRE(c.closes());
-    ReplicaClient again;
-    startObserving(again, "sw s: on expire");
-    REQUIRE(again.event()["key"] == "s:saved");
+    // A restore changes every date: the next observer has those of the restored data. The key must not expire before that
+    // observer comes, and a busy machine can take more than 10 s until then: it starts over with more time
+    for (uint64_t ttl = 8000;; ttl *= 2) {
+        REQUIRE(ttl <= 32000);
+        REQUIRE(db->execCmd("setexat s:saved " + std::to_string(nowMs() + ttl) + " \"v\"").code == ResultType::Code::Success);
+        REQUIRE(db->execCmd("save", Role::Admin).code == ResultType::Code::Success);
+        REQUIRE(db->execCmd("setexat s:lost " + std::to_string(nowMs() + 2000) + " \"v\"").code == ResultType::Code::Success);
+        const std::string zipname = nlohmann::json::parse(db->execCmd("lsaves", Role::Admin).response).back();
+        REQUIRE(db->execCmd("restore " + zipname, Role::Admin).code == ResultType::Code::Success);
+        REQUIRE(c->closes());
+        c = std::make_unique<ReplicaClient>();
+        startObserving(*c, "sw s: on expire");
+        if (db->execCmd("exists s:saved").response == "true") {
+            break;
+        }
+    }
+    REQUIRE(c->event()["key"] == "s:saved");
 }
 
 TEST_CASE_METHOD(SessionFixture, "A connection takes several observe, at once or later", "[session][observe]") {

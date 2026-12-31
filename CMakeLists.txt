@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 
 # Change it for the next minor or major version. The last number is not here: release.yml takes the next one on each push to
 # main that changes the server, and gives the whole version in ZESTDB_VERSION. Any other build is a <VERSION>-dev.
-project(ZestDB VERSION 1.0 LANGUAGES C CXX)
+project(ZestDB VERSION 1.1 LANGUAGES C CXX)
 set(ZESTDB_VERSION "" CACHE STRING "Version that `zestdb --version` prints, instead of ${PROJECT_VERSION}-dev")
 
 set(CMAKE_CXX_STANDARD 20)

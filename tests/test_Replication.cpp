@@ -88,6 +88,14 @@ TEST_CASE("A replica follows its primary across restarts of both", "[replication
         primary.start();
         replica.start();
 
+        // Neither runs on a replica, which gets what they write from its primary
+        REQUIRE(replica.db
+                    ->loadScript("own", R"lua(
+            zest.register_schedule("tick", 1, function() zest.set("own", "1") end)
+            zest.register_trigger{ name = "gone", phase = "after", event = "expire", fn = function() zest.set("own", "1") end }
+        )lua")
+                    .code == ResultType::Code::Success);
+
         REQUIRE(primary.db->execCmd(R"(s a "one")").code == ResultType::Code::Success);
         CHECK(replica.eventuallyHas("a", "one"));
         REQUIRE(replica.db->getReplicator() != nullptr);
@@ -154,6 +162,7 @@ TEST_CASE("A replica follows its primary across restarts of both", "[replication
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         CHECK(replica.db->getReplicator()->nextSeq() == primary.db->primaryNextSeq());
+        CHECK(replica.db->get("own").code == ResultType::Code::KeyNotFound);
 
         REQUIRE(primary.db->execCmd("d a").code == ResultType::Code::Success);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);

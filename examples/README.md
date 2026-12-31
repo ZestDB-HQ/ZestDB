@@ -2,7 +2,7 @@
 
 | Folder | What it shows |
 | --- | --- |
-| [`lua-scripts/`](lua-scripts/) | Lua functions and triggers for real cases: validation, audit, secondary index, bank transfers, rate limits, sessions, locks, and an API built from them with `zest.call` |
+| [`lua-scripts/`](lua-scripts/) | Lua functions and triggers for real cases: validation, audit, secondary index, bank transfers, stock reservations, rate limits, sessions, locks, and an API built from them with `zest.call` |
 | [`app/`](app/) | A FastAPI web app on ZestDB (a link shortener), with its Docker Compose file |
 | [`observe/`](observe/) | Two short Python scripts on `observe`: print the changes of some keys, and keep a local copy of them up to date |
 | [`recipes/`](recipes/) | Short Python scripts, one per need: a lock, a job queue, JSON fields, an export page by page, several applications on one server |

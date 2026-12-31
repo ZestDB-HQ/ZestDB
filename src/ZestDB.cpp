@@ -174,6 +174,22 @@ namespace Zest {
             }
         });
 
+        if (!this->replicator) { // a replica gets what they write from its primary
+            this->scriptThread = std::jthread([this](const std::stop_token& stopToken) {
+                constexpr std::chrono::milliseconds PERIOD(100); // less than the shortest TTL: no key expires unseen after a `script load`
+                std::mutex mtx;
+                std::unique_lock<std::mutex> lock(mtx);
+                auto last = static_cast<int64_t>(nowMs() / 1000);
+                while (!this->threadCV.wait_for(lock, stopToken, PERIOD, [this, &stopToken] { return stopToken.stop_requested() || !this->isRunning(); }) && this->isRunning()) {
+                    try {
+                        this->runDueScripts(last);
+                    } catch (const std::exception& e) {
+                        ZestLog(LogLevel::Error, std::format("Scripts: {}", e.what()));
+                    }
+                }
+            });
+        }
+
         if (this->settings.useSSL) {
             this->srv = std::make_unique<httplib::SSLServer>(this->settings.SSLCertPath.string().c_str(), this->settings.SSLKeyPath.string().c_str());
             ZestLog(LogLevel::Info, "Server mode: Encrypted");
@@ -601,6 +617,44 @@ namespace Zest {
 
     void ZestDB::pushExpiry(const std::string& key) {
         this->replicationLog->push(WAL::takeSequence(), std::string(EXPIRED) + key);
+        // shortcut: no limit on the keys that wait, to bound if triggers slower than the expiries ever fill the memory
+        if (!this->replicator && this->scriptEngine->hasExpiryTriggers()) {
+            this->expiredKeys.push_back(key);
+        }
+    }
+
+    void ZestDB::runDueScripts(int64_t& last) {
+        if (this->scriptEngine->hasExpiryTriggers()) {
+            this->startExpiryEvents(); // each time: it keeps them on, and a restore stops them
+        }
+        std::vector<std::string> expired;
+        {
+            std::lock_guard<std::mutex> logLock(this->replicationLog->lock());
+            expired.swap(this->expiredKeys);
+        }
+        const auto now = static_cast<int64_t>(nowMs() / 1000);
+        const std::vector<std::string> due = this->scriptEngine->due(std::exchange(last, now), now);
+
+        // One hold of writeMtx for each, as for a command. stop() clears `running` before it takes the lock to stop the shards
+        const auto run = [this](std::string_view what, const std::string& name, const auto& script) {
+            std::shared_lock<std::shared_mutex> lock(this->writeMtx);
+            if (!this->isRunning()) {
+                return;
+            }
+            const ResultType result = script();
+            if (result.code != ResultType::Code::Success) {
+                ZestLog(LogLevel::Error, std::format("Scripts: {} {} failed with code {}: {}", what, name, static_cast<int>(result.code), result.response));
+            }
+        };
+        for (const std::string& key : expired) {
+            run("the expire trigger of", key, [&] { return this->scriptEngine->after(TriggerEvent::Expire, key, ""); });
+        }
+        for (const std::string& name : due) {
+            run("the scheduled function", name, [&] { return this->scriptEngine->call(name, {}); });
+        }
+        if (!expired.empty() || !due.empty()) {
+            run("the WAL sync of", "the scripts", [this] { return ResultType{ this->shardManager->syncWAL() ? ResultType::Code::Success : ResultType::Code::WalWriteFailed }; });
+        }
     }
 
     void ZestDB::logExpiries() {
